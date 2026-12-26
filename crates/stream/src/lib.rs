@@ -1,7 +1,7 @@
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -46,7 +46,12 @@ impl Canvas {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum DropPolicy {
+    /// New packets are rejected when the output queue is full.
     DropNewest,
+    /// The oldest queued packets are evicted to make room for new ones. The
+    /// output must resynchronize on the next valid video keyframe/IDR before
+    /// it resumes delivering packets.
+    DropOldest,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -125,6 +130,44 @@ impl OutputConfig {
     }
 }
 
+/// Why an output dropped a packet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum DropReason {
+    /// The output queue was full.
+    QueueFull,
+    /// The output was resynchronizing after congestion and the packet was not
+    /// a valid video keyframe/IDR.
+    AwaitingKeyframe,
+    /// The sink rejected the packet after exhausting reconnect attempts.
+    SinkFailed,
+    /// The output handle or worker was already closed.
+    OutputClosed,
+}
+
+/// Per-output drop counters broken down by [`DropReason`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DropCounters {
+    pub queue_full: u64,
+    pub awaiting_keyframe: u64,
+    pub sink_failed: u64,
+    pub output_closed: u64,
+}
+
+impl DropCounters {
+    pub fn count(&self, reason: DropReason) -> u64 {
+        match reason {
+            DropReason::QueueFull => self.queue_full,
+            DropReason::AwaitingKeyframe => self.awaiting_keyframe,
+            DropReason::SinkFailed => self.sink_failed,
+            DropReason::OutputClosed => self.output_closed,
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.queue_full + self.awaiting_keyframe + self.sink_failed + self.output_closed
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct OutputStats {
     pub id: u64,
@@ -133,6 +176,9 @@ pub struct OutputStats {
     pub packets_sent: u64,
     pub bytes_sent: u64,
     pub packets_dropped: u64,
+    pub drop_reasons: DropCounters,
+    pub awaiting_keyframe: bool,
+    pub resyncs: u64,
     pub reconnects: u64,
     pub bitrate_bps: u64,
     pub last_error: Option<String>,
@@ -140,11 +186,17 @@ pub struct OutputStats {
 
 struct SharedStats {
     connected: AtomicBool,
-    queued: AtomicU64,
     packets_sent: AtomicU64,
     bytes_sent: AtomicU64,
     packets_dropped: AtomicU64,
+    queue_full_drops: AtomicU64,
+    awaiting_keyframe_drops: AtomicU64,
+    sink_failed_drops: AtomicU64,
+    output_closed_drops: AtomicU64,
     reconnects: AtomicU64,
+    resyncs: AtomicU64,
+    needs_keyframe: AtomicBool,
+    awaiting_keyframe: AtomicBool,
     last_error: Mutex<Option<String>>,
     started: Instant,
 }
@@ -153,26 +205,51 @@ impl SharedStats {
     fn new() -> Self {
         Self {
             connected: AtomicBool::new(false),
-            queued: AtomicU64::new(0),
             packets_sent: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
             packets_dropped: AtomicU64::new(0),
+            queue_full_drops: AtomicU64::new(0),
+            awaiting_keyframe_drops: AtomicU64::new(0),
+            sink_failed_drops: AtomicU64::new(0),
+            output_closed_drops: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
+            resyncs: AtomicU64::new(0),
+            needs_keyframe: AtomicBool::new(false),
+            awaiting_keyframe: AtomicBool::new(false),
             last_error: Mutex::new(None),
             started: Instant::now(),
         }
     }
 
-    fn snapshot(&self, id: u64) -> OutputStats {
+    fn record_drop(&self, reason: DropReason) {
+        self.packets_dropped.fetch_add(1, Ordering::Relaxed);
+        let counter = match reason {
+            DropReason::QueueFull => &self.queue_full_drops,
+            DropReason::AwaitingKeyframe => &self.awaiting_keyframe_drops,
+            DropReason::SinkFailed => &self.sink_failed_drops,
+            DropReason::OutputClosed => &self.output_closed_drops,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self, id: u64, queued: u64) -> OutputStats {
         let bytes = self.bytes_sent.load(Ordering::Relaxed);
         let elapsed = self.started.elapsed().as_secs_f64().max(0.001);
         OutputStats {
             id,
             connected: self.connected.load(Ordering::Relaxed),
-            queued: self.queued.load(Ordering::Relaxed),
+            queued,
             packets_sent: self.packets_sent.load(Ordering::Relaxed),
             bytes_sent: bytes,
             packets_dropped: self.packets_dropped.load(Ordering::Relaxed),
+            drop_reasons: DropCounters {
+                queue_full: self.queue_full_drops.load(Ordering::Relaxed),
+                awaiting_keyframe: self.awaiting_keyframe_drops.load(Ordering::Relaxed),
+                sink_failed: self.sink_failed_drops.load(Ordering::Relaxed),
+                output_closed: self.output_closed_drops.load(Ordering::Relaxed),
+            },
+            awaiting_keyframe: self.awaiting_keyframe.load(Ordering::Acquire),
+            resyncs: self.resyncs.load(Ordering::Relaxed),
             reconnects: self.reconnects.load(Ordering::Relaxed),
             bitrate_bps: (bytes as f64 * 8.0 / elapsed) as u64,
             last_error: self.last_error.lock().ok().and_then(|error| error.clone()),
@@ -231,44 +308,167 @@ pub struct OutputSendResult {
 enum WorkerCommand {
     Packet(EncodedPacket),
     Reconnect,
-    Shutdown,
+}
+
+struct QueueState {
+    commands: VecDeque<WorkerCommand>,
+    closed: bool,
+}
+
+/// Bounded per-output command queue. Unlike `mpsc::sync_channel`, the
+/// producer can evict the oldest queued packet to make room for a newer one
+/// (`DropPolicy::DropOldest`).
+struct OutputQueue {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+    capacity: usize,
+}
+
+enum PushOutcome {
+    Accepted { evicted_packets: u64 },
+    Full,
+    Closed,
+}
+
+impl OutputQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(QueueState {
+                commands: VecDeque::new(),
+                closed: false,
+            }),
+            ready: Condvar::new(),
+            capacity,
+        }
+    }
+
+    fn push_packet(&self, packet: EncodedPacket, policy: DropPolicy) -> PushOutcome {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return PushOutcome::Closed;
+        }
+        let mut evicted_packets = 0_u64;
+        match policy {
+            DropPolicy::DropNewest => {
+                if state.commands.len() >= self.capacity {
+                    return PushOutcome::Full;
+                }
+            }
+            DropPolicy::DropOldest => {
+                while state.commands.len() >= self.capacity {
+                    let Some(evicted) = state.commands.pop_front() else {
+                        break;
+                    };
+                    if matches!(evicted, WorkerCommand::Packet(_)) {
+                        evicted_packets += 1;
+                    }
+                }
+            }
+        }
+        state.commands.push_back(WorkerCommand::Packet(packet));
+        self.ready.notify_one();
+        PushOutcome::Accepted { evicted_packets }
+    }
+
+    fn push_reconnect(&self) -> Result<(), ()> {
+        let mut state = self.state.lock().unwrap();
+        if state.closed || state.commands.len() >= self.capacity {
+            return Err(());
+        }
+        state.commands.push_back(WorkerCommand::Reconnect);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn pop_blocking(&self) -> Option<WorkerCommand> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(command) = state.commands.pop_front() {
+                return Some(command);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.ready.wait(state).unwrap();
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        self.ready.notify_all();
+    }
+
+    fn queued(&self) -> u64 {
+        self.state.lock().unwrap().commands.len() as u64
+    }
+}
+
+/// Closes the queue when the worker exits, including on panic, so producers
+/// observe a closed output instead of filling a queue nobody drains.
+struct CloseOnDrop(Arc<OutputQueue>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// A keyframe is only usable for resynchronization if it carries data, is a
+/// video packet with consistent timestamps.
+fn is_valid_keyframe(packet: &EncodedPacket) -> bool {
+    packet.codec.is_video()
+        && packet.keyframe
+        && !packet.data.is_empty()
+        && packet.validate().is_ok()
 }
 
 struct OutputHandle {
     id: u64,
-    sender: Option<SyncSender<WorkerCommand>>,
+    drop_policy: DropPolicy,
+    queue: Option<Arc<OutputQueue>>,
     stats: Arc<SharedStats>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl OutputHandle {
+    fn queued(&self) -> u64 {
+        self.queue.as_ref().map(|queue| queue.queued()).unwrap_or(0)
+    }
+
     fn send(&self, packet: EncodedPacket) -> OutputSendResult {
-        let Some(sender) = &self.sender else {
+        let Some(queue) = &self.queue else {
+            self.stats.record_drop(DropReason::OutputClosed);
             return OutputSendResult {
                 output_id: self.id,
                 accepted: false,
                 reason: Some("output is closed".into()),
             };
         };
-        self.stats.queued.fetch_add(1, Ordering::Relaxed);
-        match sender.try_send(WorkerCommand::Packet(packet)) {
-            Ok(()) => OutputSendResult {
-                output_id: self.id,
-                accepted: true,
-                reason: None,
-            },
-            Err(TrySendError::Full(_)) => {
-                self.stats.queued.fetch_sub(1, Ordering::Relaxed);
-                self.stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
+        match queue.push_packet(packet, self.drop_policy) {
+            PushOutcome::Accepted { evicted_packets } => {
+                for _ in 0..evicted_packets {
+                    self.stats.record_drop(DropReason::QueueFull);
+                }
+                if evicted_packets > 0 {
+                    self.stats.needs_keyframe.store(true, Ordering::Release);
+                }
+                OutputSendResult {
+                    output_id: self.id,
+                    accepted: true,
+                    reason: None,
+                }
+            }
+            PushOutcome::Full => {
+                self.stats.record_drop(DropReason::QueueFull);
                 OutputSendResult {
                     output_id: self.id,
                     accepted: false,
                     reason: Some("output queue is full".into()),
                 }
             }
-            Err(TrySendError::Disconnected(_)) => {
-                self.stats.queued.fetch_sub(1, Ordering::Relaxed);
-                self.stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
+            PushOutcome::Closed => {
+                self.stats.record_drop(DropReason::OutputClosed);
                 OutputSendResult {
                     output_id: self.id,
                     accepted: false,
@@ -279,8 +479,8 @@ impl OutputHandle {
     }
 
     fn shutdown(&mut self) {
-        if let Some(sender) = self.sender.take() {
-            let _ = sender.try_send(WorkerCommand::Shutdown);
+        if let Some(queue) = self.queue.take() {
+            queue.close();
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -306,18 +506,33 @@ impl MultiStream {
                     "output queue capacity must be non-zero".into(),
                 ));
             }
-            let (sender, receiver) = sync_channel(config.queue_capacity);
+            let queue = Arc::new(OutputQueue::new(config.queue_capacity));
             let stats = Arc::new(SharedStats::new());
+            let worker_queue = Arc::clone(&queue);
             let worker_stats = Arc::clone(&stats);
             let output_id = config.id;
             let policy = config.reconnect.clone();
             let worker = thread::spawn(move || {
+                let _closer = CloseOnDrop(Arc::clone(&worker_queue));
                 let mut sink = sink;
                 let mut backoff_attempt = 0_u32;
-                while let Ok(command) = receiver.recv() {
+                let mut awaiting_keyframe = false;
+                while let Some(command) = worker_queue.pop_blocking() {
                     match command {
                         WorkerCommand::Packet(packet) => {
-                            worker_stats.queued.fetch_sub(1, Ordering::Relaxed);
+                            if worker_stats.needs_keyframe.swap(false, Ordering::AcqRel)
+                                && !awaiting_keyframe
+                            {
+                                awaiting_keyframe = true;
+                                worker_stats
+                                    .awaiting_keyframe
+                                    .store(true, Ordering::Release);
+                                worker_stats.resyncs.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if awaiting_keyframe && !is_valid_keyframe(&packet) {
+                                worker_stats.record_drop(DropReason::AwaitingKeyframe);
+                                continue;
+                            }
                             let mut delivered = false;
                             let mut attempts = 0;
                             loop {
@@ -356,21 +571,28 @@ impl MultiStream {
                                     }
                                 }
                             }
-                            if !delivered {
-                                worker_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
+                            if delivered {
+                                if awaiting_keyframe {
+                                    awaiting_keyframe = false;
+                                    worker_stats
+                                        .awaiting_keyframe
+                                        .store(false, Ordering::Release);
+                                }
+                            } else {
+                                worker_stats.record_drop(DropReason::SinkFailed);
                             }
                         }
                         WorkerCommand::Reconnect => {
                             let _ = sink.reconnect();
                             worker_stats.reconnects.fetch_add(1, Ordering::Relaxed);
                         }
-                        WorkerCommand::Shutdown => break,
                     }
                 }
             });
             handles.push(OutputHandle {
                 id: output_id,
-                sender: Some(sender),
+                drop_policy: config.drop_policy,
+                queue: Some(queue),
                 stats,
                 worker: Some(worker),
             });
@@ -390,7 +612,7 @@ impl MultiStream {
     pub fn stats(&self) -> Vec<OutputStats> {
         self.outputs
             .iter()
-            .map(|output| output.stats.snapshot(output.id))
+            .map(|output| output.stats.snapshot(output.id, output.queued()))
             .collect()
     }
 
@@ -405,7 +627,7 @@ impl MultiStream {
         self.outputs
             .iter()
             .find(|output| output.id == id)
-            .map(|output| output.stats.snapshot(id))
+            .map(|output| output.stats.snapshot(id, output.queued()))
     }
 
     pub fn reconnect(&mut self, id: u64) -> Result<(), StreamError> {
@@ -414,12 +636,12 @@ impl MultiStream {
             .iter()
             .find(|output| output.id == id)
             .ok_or(StreamError::UnknownOutput(id))?;
-        let sender = output
-            .sender
+        let queue = output
+            .queue
             .as_ref()
             .ok_or(StreamError::UnknownOutput(id))?;
-        sender
-            .try_send(WorkerCommand::Reconnect)
+        queue
+            .push_reconnect()
             .map_err(|_| StreamError::UnknownOutput(id))
     }
 }
@@ -585,10 +807,11 @@ mod tests {
     struct BlockingSink {
         entered: Arc<(Mutex<bool>, Condvar)>,
         release: Arc<(Mutex<bool>, Condvar)>,
+        packets: Arc<Mutex<Vec<EncodedPacket>>>,
     }
 
     impl PacketSink for BlockingSink {
-        fn send(&mut self, _packet: &EncodedPacket) -> Result<(), SinkError> {
+        fn send(&mut self, packet: &EncodedPacket) -> Result<(), SinkError> {
             let (lock, cv) = &*self.entered;
             *lock.lock().unwrap() = true;
             cv.notify_all();
@@ -597,6 +820,8 @@ mod tests {
             while !*released {
                 released = release_cv.wait(released).unwrap();
             }
+            drop(released);
+            self.packets.lock().unwrap().push(packet.clone());
             Ok(())
         }
     }
@@ -636,6 +861,21 @@ mod tests {
         )
         .with_track(track_id)
         .with_timebase(1, 90_000)
+        .with_keyframe(true)
+    }
+
+    fn frame(track_id: u64, pts: i64, keyframe: bool) -> EncodedPacket {
+        packet(track_id, pts).with_keyframe(keyframe)
+    }
+
+    fn audio_packet(track_id: u64, pts: i64) -> EncodedPacket {
+        EncodedPacket::new(
+            Codec::Audio(liucast_codec::AudioCodec::AacLc),
+            pts,
+            vec![2; 64],
+        )
+        .with_track(track_id)
+        .with_timebase(1, 48_000)
         .with_keyframe(true)
     }
 
@@ -703,6 +943,7 @@ mod tests {
     fn slow_output_does_not_block_the_other_output() {
         let entered = Arc::new((Mutex::new(false), Condvar::new()));
         let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let slow_packets = Arc::new(Mutex::new(Vec::new()));
         let fast_packets = Arc::new(Mutex::new(Vec::new()));
         let mut slow_config = OutputConfig::new(1, "slow", Canvas::landscape_1080p60());
         slow_config.queue_capacity = 1;
@@ -714,6 +955,7 @@ mod tests {
                 Box::new(BlockingSink {
                     entered: Arc::clone(&entered),
                     release: Arc::clone(&release),
+                    packets: Arc::clone(&slow_packets),
                 }),
             ),
             (
@@ -739,8 +981,203 @@ mod tests {
         *release_lock.lock().unwrap() = true;
         release_cv.notify_all();
         wait_for(|| fast_packets.lock().unwrap().len() == 20);
-        assert!(stream.output_stats(1).unwrap().packets_dropped > 0);
+        let slow_stats = stream.output_stats(1).unwrap();
+        assert!(slow_stats.packets_dropped > 0);
+        assert_eq!(
+            slow_stats.drop_reasons.queue_full,
+            slow_stats.packets_dropped
+        );
+        assert_eq!(slow_stats.drop_reasons.awaiting_keyframe, 0);
+        assert_eq!(slow_stats.drop_reasons.total(), slow_stats.packets_dropped);
         assert_eq!(fast_packets.lock().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn drop_oldest_evicts_old_frames_and_resumes_only_at_keyframe() {
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let slow_packets = Arc::new(Mutex::new(Vec::new()));
+        let fast_packets = Arc::new(Mutex::new(Vec::new()));
+        let mut slow_config = OutputConfig::new(1, "slow 16:9", Canvas::landscape_1080p60());
+        slow_config.queue_capacity = 1;
+        slow_config.drop_policy = DropPolicy::DropOldest;
+        let mut fast_config = OutputConfig::new(2, "fast 9:16", Canvas::portrait_1080x1920_60());
+        fast_config.canvas.fps = 30;
+        fast_config.queue_capacity = 64;
+        let mut stream = MultiStream::start(vec![
+            (
+                slow_config,
+                Box::new(BlockingSink {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                    packets: Arc::clone(&slow_packets),
+                }),
+            ),
+            (
+                fast_config,
+                Box::new(CollectSink {
+                    packets: Arc::clone(&fast_packets),
+                }),
+            ),
+        ])
+        .unwrap();
+
+        // Keyframe 0 blocks inside the slow sink while the fast output runs.
+        assert!(stream.broadcast(&frame(1, 0, true))[0].accepted);
+        {
+            let (lock, cv) = &*entered;
+            let mut seen = lock.lock().unwrap();
+            while !*seen {
+                seen = cv.wait(seen).unwrap();
+            }
+        }
+        // Overflow the capacity-1 slow queue: every push evicts the oldest
+        // packet, including the keyframe at pts=7, an audio frame and pts=8.
+        for pts in 1..=6 {
+            assert!(stream.broadcast(&frame(1, pts, false))[0].accepted);
+        }
+        assert!(stream.broadcast(&frame(1, 7, true))[0].accepted);
+        assert!(stream.broadcast(&audio_packet(2, 7_500))[0].accepted);
+        assert!(stream.broadcast(&frame(1, 8, false))[0].accepted);
+
+        // The fast output never blocks: all 10 broadcasts arrived already.
+        wait_for(|| fast_packets.lock().unwrap().len() == 10);
+        let slow_stats = stream.output_stats(1).unwrap();
+        assert_eq!(slow_stats.drop_reasons.queue_full, 8);
+        assert_eq!(slow_stats.packets_dropped, 8);
+        assert_eq!(slow_stats.drop_reasons.total(), 8);
+
+        // Release the slow sink: queued pts=8 is not a keyframe, so it is
+        // dropped and the worker waits for a valid keyframe.
+        let (release_lock, release_cv) = &*release;
+        *release_lock.lock().unwrap() = true;
+        release_cv.notify_all();
+        wait_for(|| {
+            let stats = stream.output_stats(1).unwrap();
+            stats.awaiting_keyframe
+                && stats.resyncs == 1
+                && stats.queued == 0
+                && stats.drop_reasons.awaiting_keyframe == 1
+        });
+        assert_eq!(slow_packets.lock().unwrap().len(), 1);
+
+        // Resync on keyframe 20, then deliver the rest of the new GOP.
+        wait_for(|| stream.output_stats(1).unwrap().queued == 0);
+        assert!(stream.broadcast(&frame(1, 20, true))[0].accepted);
+        wait_for(|| {
+            let stats = stream.output_stats(1).unwrap();
+            stats.packets_sent == 2 && !stats.awaiting_keyframe
+        });
+        for (index, next) in [
+            frame(1, 21, false),
+            frame(1, 22, false),
+            audio_packet(2, 21_000),
+            frame(1, 23, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            wait_for(|| stream.output_stats(1).unwrap().queued == 0);
+            assert!(stream.broadcast(&next)[0].accepted);
+            let expected_sent = 3 + index as u64;
+            wait_for(|| stream.output_stats(1).unwrap().packets_sent == expected_sent);
+        }
+
+        // The slow output resumed exactly on the keyframe and never delivered
+        // any of the evicted or skipped packets.
+        let delivered = slow_packets.lock().unwrap();
+        let delivered_pts: Vec<i64> = delivered.iter().map(|packet| packet.pts).collect();
+        assert_eq!(delivered_pts, vec![0, 20, 21, 22, 21_000, 23]);
+        assert!(delivered[1].keyframe);
+        assert!(delivered[1].codec.is_video());
+        drop(delivered);
+
+        let slow_stats = stream.output_stats(1).unwrap();
+        assert_eq!(slow_stats.drop_reasons.queue_full, 8);
+        assert_eq!(slow_stats.drop_reasons.awaiting_keyframe, 1);
+        assert_eq!(slow_stats.drop_reasons.total(), slow_stats.packets_dropped);
+        assert_eq!(
+            slow_stats.drop_reasons.count(DropReason::AwaitingKeyframe),
+            1
+        );
+        assert_eq!(slow_stats.resyncs, 1);
+        assert!(!slow_stats.awaiting_keyframe);
+        assert_eq!(slow_stats.packets_sent, 6);
+
+        let fast_stats = stream.output_stats(2).unwrap();
+        assert_eq!(fast_stats.packets_dropped, 0);
+        assert_eq!(fast_stats.drop_reasons.total(), 0);
+        assert_eq!(fast_stats.packets_sent, 15);
+    }
+
+    #[test]
+    fn drop_oldest_delivers_every_frame_without_congestion() {
+        let packets = Arc::new(Mutex::new(Vec::new()));
+        let mut config = OutputConfig::new(1, "smooth", Canvas::landscape_1080p60());
+        config.drop_policy = DropPolicy::DropOldest;
+        config.queue_capacity = 8;
+        let mut stream = MultiStream::start(vec![(
+            config,
+            Box::new(CollectSink {
+                packets: Arc::clone(&packets),
+            }),
+        )])
+        .unwrap();
+        for pts in 0..12 {
+            wait_for(|| stream.output_stats(1).unwrap().queued == 0);
+            assert!(stream.broadcast(&frame(1, pts, pts == 0))[0].accepted);
+        }
+        wait_for(|| stream.output_stats(1).unwrap().packets_sent == 12);
+        let sent_pts: Vec<i64> = packets.lock().unwrap().iter().map(|p| p.pts).collect();
+        assert_eq!(sent_pts, (0..12).collect::<Vec<_>>());
+        let stats = stream.output_stats(1).unwrap();
+        assert_eq!(stats.packets_dropped, 0);
+        assert_eq!(stats.resyncs, 0);
+        assert!(!stats.awaiting_keyframe);
+    }
+
+    #[test]
+    fn fatal_sink_failure_records_drop_reason() {
+        struct FatalSink;
+
+        impl PacketSink for FatalSink {
+            fn send(&mut self, _packet: &EncodedPacket) -> Result<(), SinkError> {
+                Err(SinkError::fatal("sink rejected"))
+            }
+        }
+
+        let mut config = OutputConfig::new(1, "fatal", Canvas::landscape_1080p60());
+        config.reconnect.max_attempts = 0;
+        let mut stream = MultiStream::start(vec![(config, Box::new(FatalSink))]).unwrap();
+        assert!(stream.broadcast(&frame(1, 0, true))[0].accepted);
+        wait_for(|| stream.output_stats(1).unwrap().packets_dropped == 1);
+        let stats = stream.output_stats(1).unwrap();
+        assert_eq!(stats.drop_reasons.sink_failed, 1);
+        assert_eq!(stats.drop_reasons.total(), 1);
+        assert_eq!(stats.last_error.as_deref(), Some("sink rejected"));
+    }
+
+    #[test]
+    fn dead_worker_counts_closed_drops() {
+        struct PanicSink;
+
+        impl PacketSink for PanicSink {
+            fn send(&mut self, _packet: &EncodedPacket) -> Result<(), SinkError> {
+                panic!("sink panic");
+            }
+        }
+
+        let mut config = OutputConfig::new(1, "dead", Canvas::landscape_1080p60());
+        config.queue_capacity = 2;
+        let mut stream = MultiStream::start(vec![(config, Box::new(PanicSink))]).unwrap();
+        let _ = stream.broadcast(&frame(1, 0, true));
+        wait_for(|| {
+            stream.broadcast(&frame(1, 1, false))[0].reason.as_deref()
+                == Some("output worker is disconnected")
+        });
+        let stats = stream.output_stats(1).unwrap();
+        assert!(stats.drop_reasons.output_closed >= 1);
+        assert_eq!(stats.packets_dropped, stats.drop_reasons.total());
     }
 
     #[test]
