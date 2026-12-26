@@ -1,0 +1,61 @@
+# ── Rust / Cargo ───────────────────────────────────────────────────────
+target/
+**/*.rs.bk
+# Cargo.lock SÍ se versiona: el workspace produce binarios (liucast-app, xtask)
+# y su único contenido son los 25 crates internos.
+
+# ── Artefactos nativos: Blood (staticlib/cdylib) y ensamblador ─────────
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+
+# ── Toolchain Blood 0.0.23: salidas locales fuera de target/ ───────────
+# build.rs emite staticlib/DLL y header en OUT_DIR (bajo target/);
+# estas reglas cubren builds manuales con `blood build` dentro de blood/.
+blood/**/out/
+blood/**/*.h
+.blood/
+.blood-cache/
+blood-cache/
+
+# ── Prototipo legado C/GStreamer/GTK ───────────────────────────────────
+# Según README queda fuera del workspace y del stack Blood/Rust/asm;
+# si aparece, no debe entrar al repo.
+/legacy/
+
+# ── Salidas locales de liucast (record / self-test / replay) ───────────
+*.mkv
+*.flv
+*.mp4
+*.log
+/logs/
+/tmp/
+
+# ── Secretos y credenciales (nunca commitear) ──────────────────────────
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*credentials*.json
+*tokens*.json
+*secrets*.json
+stream-key*.txt
+
+# ── Editores y sistema operativo ───────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db

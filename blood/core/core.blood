@@ -1,0 +1,86 @@
+namespace liucast_core
+
+// Pure layout and presentation rules shared conceptually with the Rust core.
+// No OS, allocator, UI, multimedia, or network types cross this boundary.
+
+pub fn clamp01(value: f64) -> f64 {
+    if value < 0.0 {
+        0.0
+    } else if value > 1.0 {
+        1.0
+    } else {
+        value
+    }
+}
+
+pub fn distance(a: f64, b: f64) -> f64 {
+    let delta = a - b
+    if delta < 0.0 { -delta } else { delta }
+}
+
+// Snap an edge/center to the nearest canvas edge or center. The returned value
+// is the adjusted origin; callers remain responsible for clamping size.
+pub fn snap_axis(origin: f64, extent: f64, canvas_extent: f64, threshold: f64) -> f64 {
+    let center = canvas_extent * 0.5
+    let result = origin
+    let best = threshold
+
+    if distance(origin, 0.0) <= best {
+        result = 0.0
+        best = distance(origin, 0.0)
+    }
+    if distance(origin + extent, canvas_extent) <= best {
+        result = canvas_extent - extent
+        best = distance(origin + extent, canvas_extent)
+    }
+    if distance(origin + extent * 0.5, center) <= best {
+        result = center - extent * 0.5
+    }
+    result
+}
+
+pub fn fit_scale(
+    source_width: f64,
+    source_height: f64,
+    bounds_width: f64,
+    bounds_height: f64,
+) -> f64 {
+    if source_width <= 0.0
+        || source_height <= 0.0
+        || bounds_width <= 0.0
+        || bounds_height <= 0.0 {
+        0.0
+    } else {
+        let width_scale = bounds_width / source_width
+        let height_scale = bounds_height / source_height
+        if width_scale < height_scale { width_scale } else { height_scale }
+    }
+}
+
+pub fn format_duration(secs: u64) -> str {
+    let h = secs / 3600
+    let m = (secs % 3600) / 60
+    let s = secs % 60
+    let hh = if h < 10 { "0$h" } else { "$h" }
+    let mm = if m < 10 { "0$m" } else { "$m" }
+    let ss = if s < 10 { "0$s" } else { "$s" }
+    "$hh:$mm:$ss"
+}
+
+test "volume is clamped without wrapping" {
+    assert clamp01(-0.5) == 0.0
+    assert clamp01(0.25) == 0.25
+    assert clamp01(1.5) == 1.0
+}
+
+test "layout snapping keeps the source inside canvas edges" {
+    assert snap_axis(3.0, 200.0, 1920.0, 8.0) == 0.0
+    assert snap_axis(1716.0, 200.0, 1920.0, 8.0) == 1720.0
+    assert snap_axis(858.0, 200.0, 1920.0, 8.0) == 860.0
+}
+
+test "fit and duration are deterministic" {
+    assert fit_scale(640.0, 480.0, 1920.0, 1080.0) == 2.25
+    assert fit_scale(0.0, 480.0, 1920.0, 1080.0) == 0.0
+    assert format_duration(3723) == "01:02:03"
+}

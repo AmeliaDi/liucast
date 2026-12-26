@@ -1,0 +1,17 @@
+[package]
+name = "liucast-platform"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+liucast-auth = { path = "../auth" }
+liucast-codec = { path = "../codec" }
+liucast-rtmp = { path = "../rtmp" }
+liucast-secrets = { path = "../secrets" }
+liucast-stream = { path = "../stream" }
+
+[lib]
+name = "liucast_platform"
+path = "src/lib.rs"

@@ -1,0 +1,35 @@
+[workspace]
+members = [
+    "crates/core",
+    "crates/encoding",
+    "crates/codec",
+    "crates/hal",
+    "crates/sys",
+    "crates/blood",
+    "crates/secrets",
+    "crates/net",
+    "crates/rtmp",
+    "crates/mkv",
+    "crates/container",
+    "crates/encoder",
+    "crates/capture",
+    "crates/stream",
+    "crates/transport",
+    "crates/auth",
+    "crates/control",
+    "crates/media",
+    "crates/hw-probe",
+    "crates/platform",
+    "crates/widget",
+    "crates/replay",
+    "crates/ui",
+    "crates/app",
+    "crates/xtask",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-only"

@@ -1,0 +1,432 @@
+use std::cell::RefCell;
+#[cfg(not(blood_stub))]
+use std::ffi::c_char;
+use std::ffi::CStr;
+use std::fmt;
+use std::path::Path;
+use std::sync::OnceLock;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CallbackSnapshot {
+    pub calls: usize,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BloodError {
+    Unavailable(String),
+    OutputTooSmall,
+    BloodStatus(i32),
+    BloodTrap { code: i32, message: String },
+}
+
+impl fmt::Display for BloodError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(message) => write!(f, "Blood runtime unavailable: {message}"),
+            Self::OutputTooSmall => write!(f, "Blood output buffer is too small"),
+            Self::BloodStatus(status) => write!(f, "Blood returned status {status}"),
+            Self::BloodTrap { code, message } => write!(f, "Blood trap {code}: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for BloodError {}
+
+pub type ProbeError = BloodError;
+
+thread_local! {
+    static CALLBACK_STATE: RefCell<CallbackSnapshot> = RefCell::new(CallbackSnapshot::default());
+    static BLOOD_THREAD: BloodThreadGuard = BloodThreadGuard::new();
+}
+
+struct BloodThreadGuard;
+
+impl BloodThreadGuard {
+    fn new() -> Self {
+        if let Ok(runtime) = global_runtime() {
+            let _ = runtime.thread_enter();
+        }
+        Self
+    }
+}
+
+impl Drop for BloodThreadGuard {
+    fn drop(&mut self) {
+        if let Ok(runtime) = global_runtime() {
+            runtime.thread_leave();
+        }
+    }
+}
+
+/// Emit bytes from Blood into the Rust callback.
+///
+/// # Safety
+///
+/// `data` must be null only when `len` is zero, or point to `len` readable bytes
+/// for the duration of the call. The function catches Rust panics and never
+/// unwinds into Blood.
+#[no_mangle]
+pub unsafe extern "C" fn liucast_host_emit(data: *const u8, len: usize) {
+    let _ = std::panic::catch_unwind(|| {
+        let bytes = if len == 0 {
+            &[]
+        } else if data.is_null() {
+            return;
+        } else {
+            // SAFETY: The caller guarantees `len` readable bytes for the call.
+            unsafe { std::slice::from_raw_parts(data, len) }
+        };
+        CALLBACK_STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.calls += 1;
+            state.bytes.clear();
+            state.bytes.extend_from_slice(bytes);
+        });
+    });
+}
+
+pub fn take_callback_snapshot() -> CallbackSnapshot {
+    CALLBACK_STATE.with(|state| std::mem::take(&mut *state.borrow_mut()))
+}
+
+pub struct BloodRuntime {
+    #[cfg(all(not(blood_stub), target_os = "windows"))]
+    library: windows::WindowsLibrary,
+    #[cfg(any(blood_stub, not(target_os = "windows")))]
+    _private: (),
+}
+
+impl BloodRuntime {
+    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, BloodError> {
+        #[cfg(blood_stub)]
+        {
+            let _ = path;
+            Err(BloodError::Unavailable(
+                "Blood was not built for this target; rerun without LIOCAST_BLOOD_SKIP_BUILD"
+                    .into(),
+            ))
+        }
+        #[cfg(all(not(blood_stub), target_os = "windows"))]
+        {
+            Ok(Self {
+                library: windows::WindowsLibrary::open(path.as_ref())?,
+            })
+        }
+        #[cfg(all(not(blood_stub), not(target_os = "windows")))]
+        {
+            let _ = path;
+            Ok(Self { _private: () })
+        }
+    }
+
+    pub fn load_default() -> Result<Self, BloodError> {
+        #[cfg(target_os = "windows")]
+        {
+            let from_env = option_env!("LIOCAST_BLOOD_LIBRARY")
+                .filter(|path| !path.is_empty())
+                .map(std::path::PathBuf::from);
+            let path = from_env
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|exe| exe.parent().map(|dir| dir.join("liucast_blood_probe.dll")))
+                })
+                .unwrap_or_else(|| std::path::PathBuf::from("liucast_blood_probe.dll"));
+            Self::load_from_path(path)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self::load_from_path("")
+        }
+    }
+
+    pub fn probe(&self, input: &[u8]) -> Result<Vec<u8>, BloodError> {
+        self.probe_with_capacity(input, input.len())
+    }
+
+    pub fn probe_with_capacity(
+        &self,
+        input: &[u8],
+        capacity: usize,
+    ) -> Result<Vec<u8>, BloodError> {
+        BLOOD_THREAD.with(|_| {});
+        let mut output = vec![0_u8; capacity];
+        let input_ptr = if input.is_empty() {
+            std::ptr::null()
+        } else {
+            input.as_ptr()
+        };
+        let output_ptr = if output.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            output.as_mut_ptr()
+        };
+
+        let status = self.probe_raw(input_ptr, input.len(), output_ptr, output.len())?;
+        let trap_code = self.trap_code();
+        if trap_code != 0 {
+            return Err(BloodError::BloodTrap {
+                code: trap_code,
+                message: self.trap_message(),
+            });
+        }
+        match status {
+            0 => Ok(output),
+            1 => Err(BloodError::OutputTooSmall),
+            other => Err(BloodError::BloodStatus(other)),
+        }
+    }
+
+    fn probe_raw(
+        &self,
+        input: *const u8,
+        input_len: usize,
+        output: *mut u8,
+        output_len: usize,
+    ) -> Result<i32, BloodError> {
+        #[cfg(blood_stub)]
+        {
+            let _ = (input, input_len, output, output_len);
+            Err(BloodError::Unavailable(
+                "Blood runtime was not built".into(),
+            ))
+        }
+        #[cfg(all(not(blood_stub), target_os = "windows"))]
+        {
+            // SAFETY: pointers come from live slices or are null with length 0.
+            Ok(unsafe { (self.library.probe)(input, input_len, output, output_len) })
+        }
+        #[cfg(all(not(blood_stub), not(target_os = "windows")))]
+        {
+            // TODO(opt-hw): FFI call overhead matters only for tiny/high-frequency
+            // commands; batch commands before considering custom assembly stubs.
+            // SAFETY: pointers come from live slices or are null with length 0.
+            Ok(unsafe { liucast_blood_probe(input, input_len, output, output_len) })
+        }
+    }
+
+    fn trap_code(&self) -> i32 {
+        #[cfg(blood_stub)]
+        {
+            0
+        }
+        #[cfg(all(not(blood_stub), target_os = "windows"))]
+        {
+            // SAFETY: the DLL exports the standard Blood runtime symbol.
+            unsafe { (self.library.trap_code)() }
+        }
+        #[cfg(all(not(blood_stub), not(target_os = "windows")))]
+        {
+            // SAFETY: the static library exports the standard Blood runtime symbol.
+            unsafe { blood_last_trap_code() }
+        }
+    }
+
+    fn trap_message(&self) -> String {
+        let pointer: *const std::ffi::c_char = {
+            #[cfg(blood_stub)]
+            {
+                std::ptr::null()
+            }
+            #[cfg(all(not(blood_stub), target_os = "windows"))]
+            {
+                // SAFETY: the DLL exports the standard Blood runtime symbol.
+                unsafe { (self.library.trap_message)() }
+            }
+            #[cfg(all(not(blood_stub), not(target_os = "windows")))]
+            {
+                // SAFETY: the static library exports the standard Blood runtime symbol.
+                unsafe { blood_last_trap_msg() }
+            }
+        };
+        if pointer.is_null() {
+            String::new()
+        } else {
+            // SAFETY: Blood guarantees a NUL-terminated trap message on this thread.
+            unsafe { CStr::from_ptr(pointer) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+
+    fn thread_enter(&self) -> i32 {
+        #[cfg(blood_stub)]
+        {
+            0
+        }
+        #[cfg(all(not(blood_stub), target_os = "windows"))]
+        {
+            // SAFETY: the DLL exports the standard Blood runtime symbol.
+            unsafe { (self.library.thread_enter)() }
+        }
+        #[cfg(all(not(blood_stub), not(target_os = "windows")))]
+        {
+            // SAFETY: the static library exports the standard Blood runtime symbol.
+            unsafe { blood_thread_enter() }
+        }
+    }
+
+    fn thread_leave(&self) {
+        #[cfg(blood_stub)]
+        {}
+        #[cfg(all(not(blood_stub), target_os = "windows"))]
+        {
+            // SAFETY: the DLL exports the standard Blood runtime symbol.
+            unsafe { (self.library.thread_leave)() }
+        }
+        #[cfg(all(not(blood_stub), not(target_os = "windows")))]
+        {
+            // SAFETY: the static library exports the standard Blood runtime symbol.
+            unsafe { blood_thread_leave() }
+        }
+    }
+}
+
+#[cfg(all(not(blood_stub), not(target_os = "windows")))]
+unsafe extern "C" {
+    fn liucast_blood_probe(
+        input_ptr: *const u8,
+        input_len: usize,
+        output_ptr: *mut u8,
+        output_len: usize,
+    ) -> i32;
+
+    fn blood_thread_enter() -> i32;
+    fn blood_thread_leave();
+    fn blood_last_trap_code() -> i32;
+    fn blood_last_trap_msg() -> *const c_char;
+}
+
+static RUNTIME: OnceLock<Result<BloodRuntime, BloodError>> = OnceLock::new();
+
+pub fn load(path: impl AsRef<Path>) -> Result<(), BloodError> {
+    let runtime = BloodRuntime::load_from_path(path)?;
+    RUNTIME
+        .set(Ok(runtime))
+        .map_err(|_| BloodError::Unavailable("Blood runtime already initialized".into()))?;
+    Ok(())
+}
+
+pub fn global_runtime() -> Result<&'static BloodRuntime, BloodError> {
+    RUNTIME
+        .get_or_init(BloodRuntime::load_default)
+        .as_ref()
+        .map_err(|error| error.clone())
+}
+
+pub fn roundtrip(input: &[u8]) -> Result<Vec<u8>, BloodError> {
+    global_runtime()?.probe(input)
+}
+
+pub fn roundtrip_with_capacity(input: &[u8], capacity: usize) -> Result<Vec<u8>, BloodError> {
+    global_runtime()?.probe_with_capacity(input, capacity)
+}
+
+#[cfg(all(not(blood_stub), target_os = "windows"))]
+mod windows {
+    use super::*;
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    type ProbeFn = unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> i32;
+    type TrapCodeFn = unsafe extern "C" fn() -> i32;
+    type TrapMessageFn = unsafe extern "C" fn() -> *const c_char;
+    type ThreadEnterFn = unsafe extern "C" fn() -> i32;
+    type ThreadLeaveFn = unsafe extern "C" fn();
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(path: *const u16) -> *mut c_void;
+        fn GetProcAddress(
+            module: *mut c_void,
+            name: *const u8,
+        ) -> Option<unsafe extern "system" fn() -> isize>;
+        fn FreeLibrary(module: *mut c_void) -> i32;
+    }
+
+    pub(super) struct WindowsLibrary {
+        module: *mut c_void,
+        pub(super) probe: ProbeFn,
+        pub(super) trap_code: TrapCodeFn,
+        pub(super) trap_message: TrapMessageFn,
+        pub(super) thread_enter: ThreadEnterFn,
+        pub(super) thread_leave: ThreadLeaveFn,
+    }
+
+    // SAFETY: the library handle is reference-counted by the OS and the
+    // function pointers are immutable after loading. Blood's runtime uses
+    // per-thread trap state and explicit thread registration.
+    unsafe impl Send for WindowsLibrary {}
+    unsafe impl Sync for WindowsLibrary {}
+
+    impl WindowsLibrary {
+        // TODO(opt-hw): Windows uses dynamic symbol loading so Blood can be updated
+        // independently; cache handles/symbols and batch FFI calls before
+        // considering any assembly thunk.
+        pub(super) fn open(path: &Path) -> Result<Self, BloodError> {
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: `wide` is a NUL-terminated UTF-16 path.
+            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+            if module.is_null() {
+                return Err(BloodError::Unavailable(format!(
+                    "LoadLibraryW failed for {}",
+                    path.display()
+                )));
+            }
+
+            macro_rules! symbol {
+                ($name:literal, $ty:ty) => {{
+                    // SAFETY: `module` is valid; the symbol names include a NUL.
+                    let raw = unsafe { GetProcAddress(module, concat!($name, "\0").as_ptr()) }
+                        .ok_or_else(|| {
+                            BloodError::Unavailable(format!("missing Blood symbol {}", $name))
+                        })?;
+                    // SAFETY: Blood's generated header defines this exact ABI.
+                    unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(raw) }
+                }};
+            }
+
+            Ok(Self {
+                module,
+                probe: symbol!("liucast_blood_probe_pure", ProbeFn),
+                trap_code: symbol!("blood_last_trap_code", TrapCodeFn),
+                trap_message: symbol!("blood_last_trap_msg", TrapMessageFn),
+                thread_enter: symbol!("blood_thread_enter", ThreadEnterFn),
+                thread_leave: symbol!("blood_thread_leave", ThreadLeaveFn),
+            })
+        }
+    }
+
+    impl Drop for WindowsLibrary {
+        fn drop(&mut self) {
+            // SAFETY: this handle came from LoadLibraryW and is owned here.
+            unsafe {
+                FreeLibrary(self.module);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_round_trip_matches_capabilities() {
+        if cfg!(blood_skip_build) {
+            return;
+        }
+        if cfg!(blood_stub) {
+            assert!(global_runtime().is_err());
+            return;
+        }
+        let response = roundtrip(b"portable").expect("runtime round trip");
+        let expected: Vec<u8> = b"portable".iter().rev().copied().collect();
+        assert_eq!(response, expected);
+    }
+}

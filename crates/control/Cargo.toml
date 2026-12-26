@@ -1,0 +1,20 @@
+[package]
+name = "liucast-control"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+liucast-capture = { path = "../capture" }
+liucast-codec = { path = "../codec" }
+liucast-container = { path = "../container" }
+liucast-core = { path = "../core" }
+liucast-encoder = { path = "../encoder" }
+liucast-hw-probe = { path = "../hw-probe" }
+liucast-stream = { path = "../stream" }
+liucast-transport = { path = "../transport" }
+
+[lib]
+name = "liucast_control"
+path = "src/lib.rs"

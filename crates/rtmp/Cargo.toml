@@ -1,0 +1,14 @@
+[package]
+name = "liucast-rtmp"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+liucast-encoding = { path = "../encoding" }
+liucast-net = { path = "../net" }
+
+[lib]
+name = "liucast_rtmp"
+path = "src/lib.rs"

@@ -1,0 +1,30 @@
+[package]
+name = "liucast-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "liucast"
+path = "src/main.rs"
+
+[dependencies]
+liucast-auth = { path = "../auth" }
+liucast-blood = { path = "../blood" }
+liucast-capture = { path = "../capture" }
+liucast-codec = { path = "../codec" }
+liucast-container = { path = "../container" }
+liucast-control = { path = "../control" }
+liucast-encoder = { path = "../encoder" }
+liucast-hw-probe = { path = "../hw-probe" }
+liucast-media = { path = "../media" }
+liucast-mkv = { path = "../mkv" }
+liucast-net = { path = "../net" }
+liucast-platform = { path = "../platform" }
+liucast-replay = { path = "../replay" }
+liucast-stream = { path = "../stream" }
+liucast-sys = { path = "../sys" }
+liucast-transport = { path = "../transport" }
+liucast-ui = { path = "../ui" }
+liucast-widget = { path = "../widget" }

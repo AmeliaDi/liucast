@@ -1,0 +1,13 @@
+[package]
+name = "liucast-sys"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+liucast-hal = { path = "../hal" }
+
+[lib]
+name = "liucast_sys"
+path = "src/lib.rs"

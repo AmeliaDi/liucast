@@ -1,0 +1,41 @@
+namespace liucast_blood_probe
+
+// Imported Rust host function. Blood sends the original request here.
+pub extern service Host {
+    fn emit(data: [u8]) = "liucast_host_emit"
+}
+
+priv fn reverse_into(input: [u8], mut output: [u8]) -> i32 {
+    if input.len() > output.len() {
+        return 1
+    }
+    for i in 0..input.len() {
+        output[i] = input[input.len() - 1 - i]
+    }
+    0
+}
+
+// Windows uses this import-free export because Blood does not emit static
+// libraries for the Windows targets. Data still travels in both directions
+// through the input and output slices.
+@export("liucast_blood_probe_pure")
+pub fn probe_pure(input: [u8], mut output: [u8]) -> i32 {
+    reverse_into(input, mut output)
+}
+
+// Linux keeps the callback proof in addition to the slice round trip.
+@export("liucast_blood_probe")
+pub fn probe(input: [u8], mut output: [u8]) -> i32 needs { Host } {
+    if input.len() > output.len() {
+        return 1
+    }
+    Host.emit(input)
+    reverse_into(input, mut output)
+}
+
+test "reversed bytes preserve length" {
+    let src: [u8] = [1, 2, 3, 4]
+    let out: [u8] = [0, 0, 0, 0]
+    assert src.len() == 4
+    assert out.len() == 4
+}

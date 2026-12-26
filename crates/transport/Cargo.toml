@@ -1,0 +1,18 @@
+[package]
+name = "liucast-transport"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+liucast-codec = { path = "../codec" }
+liucast-container = { path = "../container" }
+liucast-encoding = { path = "../encoding" }
+liucast-net = { path = "../net" }
+liucast-rtmp = { path = "../rtmp" }
+liucast-stream = { path = "../stream" }
+
+[lib]
+name = "liucast_transport"
+path = "src/lib.rs"

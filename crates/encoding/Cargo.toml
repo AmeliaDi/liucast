@@ -1,0 +1,10 @@
+[package]
+name = "liucast-encoding"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+name = "liucast_encoding"
+path = "src/lib.rs"

@@ -1,0 +1,15 @@
+[package]
+name = "liucast-container"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+liucast-codec = { path = "../codec" }
+liucast-encoding = { path = "../encoding" }
+liucast-mkv = { path = "../mkv" }
+
+[lib]
+name = "liucast_container"
+path = "src/lib.rs"

@@ -1,0 +1,17 @@
+[package]
+name = "liucast-hw-probe"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+liucast-codec = { path = "../codec" }
+liucast-encoder = { path = "../encoder" }
+liucast-encoding = { path = "../encoding" }
+liucast-hal = { path = "../hal" }
+liucast-sys = { path = "../sys" }
+
+[lib]
+name = "liucast_hw_probe"
+path = "src/lib.rs"
