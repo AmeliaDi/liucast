@@ -24,7 +24,7 @@ use liucast_platform::{
 };
 use liucast_replay::{PacketRingBuffer, ReplayConfig};
 use liucast_secrets::SystemSecretStore;
-use liucast_ui::{NativeBackend, UiBackend, UiEvent, UiSnapshot};
+use liucast_ui::{NativeBackend, NativeBackendKind, UiBackend, UiEvent, UiSnapshot};
 use liucast_ui_core::{UiCore, UiCoreEvent};
 use liucast_widget::{
     Anchor, CanvasSpec, EventSource, EventTopic, MockConnector, NormalizedRect, Widget,
@@ -134,8 +134,8 @@ Usage:\n\
                                  (--code CODE --verifier V | --refresh-token R)\n\
                                  Exchange tokens over verified TLS into keyring\n\
   liucast ui [--headless] [--mock]\n\
-                                 Open the minimal native X11/Win32 UI; headless\n\
-                                 presents one deterministic UiCore snapshot\n\
+                                 Open the minimal native X11/Win32 UI; without a\n\
+                                 display it falls back to a headless snapshot\n\
   liucast --version             Print version\n\
   liucast --help                Print this help\n\
 \n\
@@ -1667,9 +1667,13 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
     let mut backend = if headless {
         NativeBackend::headless()
     } else {
-        NativeBackend::new().map_err(|error| {
-            format!("native UI unavailable: {error}; use `liucast ui --headless`")
-        })?
+        let backend = NativeBackend::with_fallback();
+        if let Some(reason) = backend.fallback_reason() {
+            eprintln!(
+                "ui: native window unavailable ({reason}); falling back to headless snapshot"
+            );
+        }
+        backend
     };
     println!(
         "ui: backend={:?}; modules={:?}",
@@ -1680,7 +1684,7 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
             .map(|module| (module.kind.name(), module.state))
             .collect::<Vec<_>>()
     );
-    if headless {
+    if backend.kind() == NativeBackendKind::Headless {
         backend
             .present(&UiSnapshot::from_core(&core))
             .map_err(|error| error.to_string())?;
@@ -1734,6 +1738,15 @@ mod tests {
         assert!(run(vec!["ui".into(), "--headless".into()]).is_ok());
         assert!(run(vec!["ui".into(), "--headless".into(), "--mock".into()]).is_ok());
         assert!(run(vec!["ui".into(), "--unknown".into()]).is_err());
+        // Without DISPLAY the native backend must fall back, never fail.
+        let previous = env::var_os("DISPLAY");
+        env::remove_var("DISPLAY");
+        let result = run(vec!["ui".into()]);
+        match previous {
+            Some(value) => env::set_var("DISPLAY", value),
+            None => env::remove_var("DISPLAY"),
+        }
+        assert!(result.is_ok());
     }
 
     #[test]

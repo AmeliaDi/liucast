@@ -2,7 +2,7 @@
 target/
 **/*.rs.bk
 # Cargo.lock SÍ se versiona: el workspace produce binarios (liucast-app, xtask)
-# y su único contenido son los 25 crates internos.
+# y su único contenido son los 26 crates internos.
 
 # ── Artefactos nativos: Blood (staticlib/cdylib) y ensamblador ─────────
 *.o

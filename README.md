@@ -2,9 +2,11 @@
 
 Base portable de LiuCast para Linux y Windows, x86_64 y aarch64, escrita solo
 en **Blood, Rust y ensamblador**. El workspace activo está en `liucast/` y no
-tiene dependencias de terceros: únicamente crates internos mediante rutas y las
+has dependencias de terceros: únicamente crates internos mediante rutas y las
 APIs del sistema operativo aisladas en módulos de plataforma. El prototipo
-C/GStreamer/GTK se conserva en `legacy/`, fuera del workspace.
+C/GStreamer/GTK se conserva en `legacy/`, fuera del workspace. El sitio
+promocional vive en su propio repositorio (`AmeliaDi/liucast-web`), separado
+del código del software.
 
 ## Rutas funcionales end-to-end
 
@@ -92,8 +94,13 @@ C/GStreamer/GTK se conserva en `legacy/`, fuera del workspace.
   `auth-token` expone ese flujo. El contrato HTTP local sigue disponible para
   pruebas y solo admite loopback. TikTok se marca como dependiente de
   acceso/scopes aprobados; no se asume API pública.
-- **UI:** modelo, eventos y backend headless. No hay ventana nativa ni
-  persistencia de layout.
+- **UI:** `liucast-ui-core` concentra el estado del estudio, snap a zonas
+  seguras 16:9/9:16, dithering/ruido conmutables, bus mock de widgets y
+  módulos separados `twitch`/`youtube`/`tiktok`/`rtmp`/`srt` con estados
+  `Live`/`Contract`/`Unavailable`. `liucast-ui` ofrece el modelo headless y
+  ventanas nativas mínimas X11 (`dlopen libX11.so.6`) y Win32 (user32/gdi32)
+  con render software retro 960x540; sin display cae a headless de forma
+  segura. No hay edición con puntero ni renderer completo de widgets todavía.
 - **Hardware/plataformas/widgets:** `hw-probe` detecta hardware real y caché;
   un perfil solo pasa a `Verified` tras una sesión de encode real con sus
   parámetros y NAL válidos. Los perfiles fallidos o no ejecutables permanecen
@@ -126,6 +133,8 @@ cargo run -p liucast-app -- widget layout --output /tmp/liucast-layout.json
 cargo run -p liucast-app -- widget mock --layout /tmp/liucast-layout.json
 cargo run -p liucast-app -- replay test --output /tmp/liucast-replay.mkv
 cargo run -p liucast-app -- self-test
+cargo run -p liucast-app -- ui --headless --mock
+cargo run -p liucast-app -- ui
 cargo run -p liucast-app -- auth-url --provider twitch --client-id CLIENT_ID
 ```
 
@@ -211,7 +220,10 @@ y `package` en tags `v*` y comprueba checksums además de exigir un checkout lim
 - `crates/secrets`: llavero del kernel Linux y Credential Manager.
 - `crates/net`, `crates/rtmp`: transporte TCP y protocolo RTMP interno.
 - `crates/blood`, `blood/probe`, `blood/core`: runtime/ABI y núcleo Blood.
-- `crates/ui`: modelo/eventos UI y backend headless.
+- `crates/ui-core`: estado del estudio, snap 16:9/9:16, chrome conmutable, bus
+  mock y módulos de plataforma/protocolo con estados explícitos.
+- `crates/ui`: modelo/eventos UI, backend headless y ventanas nativas mínimas
+  X11/Win32 con fallback seguro.
 - `crates/app`: CLI.
 - `crates/xtask`: verificación y matriz.
 

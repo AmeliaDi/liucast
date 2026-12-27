@@ -120,6 +120,11 @@ fn fill(pixels: &mut [u32], color: u32) {
     pixels.fill(color);
 }
 
+// TODO(opt-hw): the software renderer fills bevels, dither and noise pixel by
+// pixel on the CPU. Move the canvas to a scanned-line SIMD/SIMD-register pass
+// (x86 SSE2/AVX2, ARM NEON) or a GPU shader via the display backend to keep
+// 60 FPS renders free for the capture thread.
+
 #[allow(clippy::too_many_arguments)]
 fn rectangle(
     pixels: &mut [u32],

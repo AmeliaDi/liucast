@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "liucast-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-auth",
  "liucast-blood",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "liucast-auth"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-encoding",
  "liucast-net",
@@ -40,22 +40,22 @@ dependencies = [
 
 [[package]]
 name = "liucast-blood"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "liucast-capture"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-codec",
 ]
 
 [[package]]
 name = "liucast-codec"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "liucast-container"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-codec",
  "liucast-encoding",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "liucast-control"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-capture",
  "liucast-codec",
@@ -78,26 +78,26 @@ dependencies = [
 
 [[package]]
 name = "liucast-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "liucast-encoder"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-codec",
 ]
 
 [[package]]
 name = "liucast-encoding"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "liucast-hal"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "liucast-hw-probe"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-codec",
  "liucast-encoder",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "liucast-media"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-codec",
  "liucast-container",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "liucast-mkv"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-codec",
  "liucast-encoding",
@@ -126,11 +126,11 @@ dependencies = [
 
 [[package]]
 name = "liucast-net"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "liucast-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-auth",
  "liucast-codec",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "liucast-replay"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-codec",
  "liucast-container",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "liucast-rtmp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-encoding",
  "liucast-net",
@@ -159,25 +159,25 @@ dependencies = [
 
 [[package]]
 name = "liucast-secrets"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "liucast-stream"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-codec",
 ]
 
 [[package]]
 name = "liucast-sys"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-hal",
 ]
 
 [[package]]
 name = "liucast-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-codec",
  "liucast-container",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "liucast-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-core",
  "liucast-ui-core",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "liucast-ui-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-control",
  "liucast-core",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "liucast-widget"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "liucast-core",
  "liucast-encoding",
@@ -216,4 +216,4 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"

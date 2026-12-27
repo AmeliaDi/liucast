@@ -6,138 +6,17 @@ use std::fmt;
 
 use liucast_control::{ControlError, StudioController, StudioProfile, TelemetrySnapshot};
 use liucast_core::{Rect, SceneId, Source, SourceKind};
-use liucast_platform::{ApiAccess, PlatformKind, PlatformRegistry};
-use liucast_transport::{protocol_statuses, TransportAvailability, TransportProtocol};
 use liucast_widget::{
     CanvasId, CanvasSpec, EventBus, EventOrigin, EventSource, EventTopic, MockConnector,
     NormalizedRect, SnapResult, Widget, WidgetCanvas, WidgetError, WidgetEvent, WidgetKind,
     WidgetLayout, WidgetPlacement,
 };
 
+mod modules;
+pub use modules::{UiModuleKind, UiModuleState, UiModuleStatus};
+
 pub const CANVAS_LANDSCAPE: CanvasId = 1;
 pub const CANVAS_PORTRAIT: CanvasId = 2;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum UiModuleKind {
-    Twitch,
-    YouTube,
-    TikTok,
-    Rtmp,
-    Srt,
-}
-
-impl UiModuleKind {
-    pub const ALL: [Self; 5] = [
-        Self::Twitch,
-        Self::YouTube,
-        Self::TikTok,
-        Self::Rtmp,
-        Self::Srt,
-    ];
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Twitch => "twitch",
-            Self::YouTube => "youtube",
-            Self::TikTok => "tiktok",
-            Self::Rtmp => "rtmp",
-            Self::Srt => "srt",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum UiModuleState {
-    Live,
-    Contract,
-    Unavailable,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct UiModuleStatus {
-    pub kind: UiModuleKind,
-    pub state: UiModuleState,
-    pub detail: String,
-}
-
-impl UiModuleStatus {
-    pub fn registry() -> Vec<Self> {
-        let platforms = PlatformRegistry::new();
-        let protocols = protocol_statuses();
-        let transport = |wanted| {
-            protocols
-                .iter()
-                .find(|status| status.protocol == wanted)
-                .map(|status| (status.availability, status.reason.as_str()))
-        };
-        UiModuleKind::ALL
-            .into_iter()
-            .map(|kind| {
-                let (state, detail) = match kind {
-                    UiModuleKind::Twitch | UiModuleKind::YouTube => {
-                        let platform = if kind == UiModuleKind::Twitch {
-                            PlatformKind::Twitch
-                        } else {
-                            PlatformKind::YouTube
-                        };
-                        if platforms.connector(platform).is_none() {
-                            (UiModuleState::Unavailable, "platform connector is unavailable")
-                        } else {
-                            match transport(TransportProtocol::Rtmp) {
-                                Some((TransportAvailability::Live, _)) => (
-                                    UiModuleState::Live,
-                                    "OAuth and RTMP/RTMPS module; chat and real publish are not validated",
-                                ),
-                                Some((TransportAvailability::Contract, reason)) => {
-                                    (UiModuleState::Contract, reason)
-                                }
-                                _ => (UiModuleState::Unavailable, "RTMP transport is unavailable"),
-                            }
-                        }
-                    }
-                    UiModuleKind::TikTok => {
-                        let descriptor = platforms.connector(PlatformKind::TikTok).map(|c| c.descriptor());
-                        match descriptor {
-                            Some(descriptor)
-                                if descriptor.api_access == ApiAccess::RequiresApproval => (
-                                    UiModuleState::Contract,
-                                    "Live API and ingest require TikTok approval",
-                                ),
-                            Some(_) => (
-                                UiModuleState::Contract,
-                                "TikTok access is not assumed to be publicly available",
-                            ),
-                            None => (UiModuleState::Unavailable, "platform connector is unavailable"),
-                        }
-                    }
-                    UiModuleKind::Rtmp => match transport(TransportProtocol::Rtmp) {
-                        Some((TransportAvailability::Live, reason)) => {
-                            (UiModuleState::Live, reason)
-                        }
-                        Some((TransportAvailability::Contract, reason)) => {
-                            (UiModuleState::Contract, reason)
-                        }
-                        _ => (UiModuleState::Unavailable, "RTMP transport is unavailable"),
-                    },
-                    UiModuleKind::Srt => match transport(TransportProtocol::Srt) {
-                        Some((TransportAvailability::Contract, reason)) => {
-                            (UiModuleState::Contract, reason)
-                        }
-                        Some((TransportAvailability::Live, reason)) => {
-                            (UiModuleState::Live, reason)
-                        }
-                        _ => (UiModuleState::Unavailable, "SRT transport is unavailable"),
-                    },
-                };
-                Self {
-                    kind,
-                    state,
-                    detail: detail.into(),
-                }
-            })
-            .collect()
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChromeState {
