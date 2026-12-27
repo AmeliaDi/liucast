@@ -1,12 +1,31 @@
+![LiuCast — Blood + Rust](docs/banner.svg)
+
+![Blood 0.0.23 + Rust + ASM · Cero dependencias · Matriz 4/4 PASS · GPL-3.0](docs/badges.svg)
+
 # LiuCast
 
 Base portable de LiuCast para Linux y Windows, x86_64 y aarch64, escrita solo
 en **Blood, Rust y ensamblador**. El workspace activo está en `liucast/` y no
 has dependencias de terceros: únicamente crates internos mediante rutas y las
 APIs del sistema operativo aisladas en módulos de plataforma. El prototipo
-C/GStreamer/GTK se conserva en `legacy/`, fuera del workspace. El sitio
-promocional vive en `web/` y se publica en Vercel con `vercel.json`
-(`outputDirectory: "web"`) en https://liucast.lol.
+C/GStreamer/GTK es legado histórico y quedó fuera de este repositorio y del
+workspace. El sitio promocional vive en `web/` y se publica en Vercel con
+`vercel.json` (`outputDirectory: "web"`) en https://liucast.lol.
+
+**Web:** https://liucast.lol · **Releases:** https://github.com/AmeliaDi/liucast/releases
+
+## Descargas
+
+Binarios del release [v0.1.1](https://github.com/AmeliaDi/liucast/releases/tag/v0.1.1),
+compilados desde este mismo repositorio. Cada artefacto se verifica con su
+SHA-256 publicado en [`SHA256SUMS.txt`](https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/SHA256SUMS.txt).
+
+| Plataforma | Paquete | Notas |
+|---|---|---|
+| Linux x86_64 | [`liucast_0.1.1_amd64.deb`](https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/liucast_0.1.1_amd64.deb) | glibc ≥ 2.34, runtime Blood real enlazado |
+| Linux ARM64 | [`liucast_0.1.1_arm64.deb`](https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/liucast_0.1.1_arm64.deb) | Binario estático musl con runtime Blood |
+| Windows x86_64 | [`liucast_0.1.1_windows_x64.exe`](https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/liucast_0.1.1_windows_x64.exe) | MSVC (cargo-xwin); DLL de Blood omitida en compilación cruzada |
+| Windows ARM64 | [`liucast_0.1.1_windows_arm64.exe`](https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/liucast_0.1.1_windows_arm64.exe) | MSVC (cargo-xwin); DLL de Blood omitida en compilación cruzada |
 
 ## Rutas funcionales end-to-end
 
@@ -190,7 +209,7 @@ omite la generación de Blood con el único flag `LIOCAST_BLOOD_SKIP_BUILD=1`; e
 Linux se usa un stub Rust explícito y en Windows solo se compila el cargador
 dinámico. La DLL de Blood no se enlaza en Windows hasta contar con enlace nativo
 contra el callback del host; el ejecutable informa Blood no disponible. Consulta
-`docs/blood-rust-boundary.md` y `../HANDOFF_OPT.md`.
+`docs/blood-rust-boundary.md`.
 
 `package` escribe en `dist/` (ignorado por Git) los cuatro artefactos de release
 y `SHA256SUMS.txt` con metadatos fijos, gzip almacenado y ar/tar implementados en
@@ -226,6 +245,11 @@ y `package` en tags `v*` y comprueba checksums además de exigir un checkout lim
   X11/Win32 con fallback seguro.
 - `crates/app`: CLI.
 - `crates/xtask`: verificación y matriz.
+- `web/`: sitio promocional estático (Bun, sin dependencias; se publica en
+  https://liucast.lol vía Vercel). Pruebas en `web/test` con `bun test`.
+- `docs/`: notas históricas de fases, frontera Blood/Rust y `banner.svg`.
+- `.github/workflows/release.yml`: verificación, matriz y empaquetado en tags
+  `v*`.
 
 ## Restricción de stack
 

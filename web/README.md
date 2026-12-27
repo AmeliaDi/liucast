@@ -19,6 +19,7 @@ Archivos:
 - `layout.js`: motor puro de snap/drag/resize por escena y aspecto (probado con Bun).
 - `app.js`: interacción (ruido ON/OFF, menú, plataformas, copia y banco de widgets).
 - `serve.js`: servidor estático mínimo con Bun.
+- `og-image.png`: banner 1280x400 para Open Graph/Twitter (generado desde `docs/banner.svg`).
 - `fonts/`: Press Start 2P y VT323 con licencias OFL.
 - `test/`: pruebas `bun test`.
 

@@ -70,6 +70,39 @@ describe("integridad del sitio", () => {
     expect(existsSync(join(ROOT, "fonts/OFL-PressStart2P.txt"))).toBe(true);
     expect(existsSync(join(ROOT, "fonts/OFL-VT323.txt"))).toBe(true);
   });
+
+  test("la imagen social existe y esta declarada en Open Graph y Twitter", () => {
+    expect(html).toContain('<meta property="og:image" content="https://liucast.lol/og-image.png">');
+    expect(html).toContain('<meta name="twitter:image" content="https://liucast.lol/og-image.png">');
+    expect(html).toContain('<link rel="canonical" href="https://liucast.lol/">');
+    const image = readFileSync(join(ROOT, "og-image.png"));
+    // PNG signature + IHDR width/height (1280x400, big-endian)
+    expect(image.subarray(1, 4).toString("ascii")).toBe("PNG");
+    expect(image.readUInt32BE(16)).toBe(1280);
+    expect(image.readUInt32BE(20)).toBe(400);
+  });
+});
+
+describe("readme del repositorio", () => {
+  test("enlaza banner, insignias y descargas existentes", () => {
+    const readmePath = join(ROOT, "..", "README.md");
+    const readme = readFileSync(readmePath, "utf8");
+    for (const ref of ["docs/banner.svg", "docs/badges.svg"]) {
+      expect(readme).toContain(ref);
+      expect(existsSync(join(ROOT, "..", ref)), ref).toBe(true);
+    }
+    for (const file of [
+      "liucast_0.1.1_amd64.deb",
+      "liucast_0.1.1_arm64.deb",
+      "liucast_0.1.1_windows_x64.exe",
+      "liucast_0.1.1_windows_arm64.exe",
+      "SHA256SUMS.txt",
+    ]) {
+      expect(readme).toContain(`releases/download/v0.1.1/${file}`);
+    }
+    expect(readme).not.toContain("../HANDOFF_OPT.md");
+    expect(readme).not.toMatch(/se conserva en `legacy\/`/);
+  });
 });
 
 describe("modelo de plataformas", () => {
