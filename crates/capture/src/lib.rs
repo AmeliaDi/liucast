@@ -377,6 +377,13 @@ impl CaptureRegistry {
             .ok_or(CaptureError::InvalidConfig(
                 "capture backend is not registered".into(),
             ))?;
+        let info = backend.info();
+        if info.availability != CaptureAvailability::Live {
+            return Err(CaptureError::NotLive {
+                backend: info.kind,
+                reason: info.reason,
+            });
+        }
         backend.open_video(settings)
     }
 
@@ -392,6 +399,13 @@ impl CaptureRegistry {
             .ok_or(CaptureError::InvalidConfig(
                 "capture backend is not registered".into(),
             ))?;
+        let info = backend.info();
+        if info.availability != CaptureAvailability::Live {
+            return Err(CaptureError::NotLive {
+                backend: info.kind,
+                reason: info.reason,
+            });
+        }
         backend.open_audio(settings)
     }
 }
@@ -599,7 +613,64 @@ mod tests {
             if info.availability != CaptureAvailability::Live {
                 let result = registry.open_video(info.kind, &VideoCaptureSettings::new(2, 2, 30));
                 assert!(matches!(result, Err(CaptureError::NotLive { .. })));
+                let audio = registry.open_audio(info.kind, &AudioCaptureSettings::new(48_000, 2));
+                assert!(matches!(audio, Err(CaptureError::NotLive { .. })));
             }
         }
+    }
+
+    #[test]
+    fn non_live_backend_is_rejected_without_invoking_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct PendingBackend {
+            opens: Arc<AtomicUsize>,
+        }
+
+        impl CaptureBackend for PendingBackend {
+            fn info(&self) -> CaptureBackendInfo {
+                CaptureBackendInfo {
+                    kind: CaptureBackendKind::PipeWire,
+                    name: "pending test backend".into(),
+                    video: true,
+                    audio: true,
+                    availability: CaptureAvailability::Contract,
+                    reason: "runtime dependency missing".into(),
+                }
+            }
+
+            fn open_video(
+                &self,
+                _settings: &VideoCaptureSettings,
+            ) -> Result<Box<dyn VideoCaptureSource>, CaptureError> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                Err(CaptureError::Backend("should not be called".into()))
+            }
+
+            fn open_audio(
+                &self,
+                _settings: &AudioCaptureSettings,
+            ) -> Result<Box<dyn AudioCaptureSource>, CaptureError> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                Err(CaptureError::Backend("should not be called".into()))
+            }
+        }
+
+        let opens = Arc::new(AtomicUsize::new(0));
+        let registry = CaptureRegistry::new(vec![Box::new(PendingBackend {
+            opens: Arc::clone(&opens),
+        })]);
+        let video = registry.open_video(
+            CaptureBackendKind::PipeWire,
+            &VideoCaptureSettings::new(2, 2, 30),
+        );
+        assert!(matches!(video, Err(CaptureError::NotLive { .. })));
+        let audio = registry.open_audio(
+            CaptureBackendKind::PipeWire,
+            &AudioCaptureSettings::new(48_000, 2),
+        );
+        assert!(matches!(audio, Err(CaptureError::NotLive { .. })));
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
     }
 }
