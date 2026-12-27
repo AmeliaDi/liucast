@@ -5,8 +5,8 @@ en **Blood, Rust y ensamblador**. El workspace activo está en `liucast/` y no
 has dependencias de terceros: únicamente crates internos mediante rutas y las
 APIs del sistema operativo aisladas en módulos de plataforma. El prototipo
 C/GStreamer/GTK se conserva en `legacy/`, fuera del workspace. El sitio
-promocional vive en su propio repositorio (`AmeliaDi/liucast-web`), separado
-del código del software.
+promocional vive en `web/` y se publica en Vercel con `vercel.json`
+(`outputDirectory: "web"`) en https://liucast.lol.
 
 ## Rutas funcionales end-to-end
 
