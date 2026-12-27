@@ -2443,11 +2443,26 @@ fn frame_to_nv12(
     Ok(output)
 }
 
-// TODO(opt-hw): scalar BT.709 RGBA/BGRA -> NV12 conversion and per-pixel
-// luma/chroma loops dominate CPU capture encoding at 1440p/4K. Replace with
-// AVX2/SSE2 (x86_64) and NEON (aarch64) SIMD kernels, and evaluate DMA-BUF
-// import into VA-API surfaces to remove this conversion and upload copy.
+// TODO(opt-hw): AVX2 and NEON BT.709 RGBA/BGRA -> NV12 kernels are implemented
+// with scalar equivalence tests. Evaluate DMA-BUF import into VA-API surfaces
+// to remove the remaining PipeWire copy and CPU conversion/upload entirely.
 fn rgba_to_nv12(frame: &VideoFrame, output: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 includes the required SSE/SSSE3/SSE4.1 instructions.
+        unsafe { rgba_to_nv12_avx2(frame, output) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: the runtime check gates all NEON loads and arithmetic.
+        unsafe { rgba_to_nv12_neon(frame, output) };
+        return;
+    }
+    rgba_to_nv12_portable(frame, output);
+}
+
+fn rgba_to_nv12_portable(frame: &VideoFrame, output: &mut [u8]) {
     let width = frame.width as usize;
     let height = frame.height as usize;
     let bgra = frame.format == PixelFormat::Bgra8;
@@ -2487,6 +2502,372 @@ fn rgba_to_nv12(frame: &VideoFrame, output: &mut [u8]) {
             let offset = uv_offset + y * width + x * 2;
             output[offset] = rgb_to_u_sum(red, green, blue);
             output[offset + 1] = rgb_to_v_sum(red, green, blue);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct Rgb8 {
+    red: std::arch::x86_64::__m128i,
+    green: std::arch::x86_64::__m128i,
+    blue: std::arch::x86_64::__m128i,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn rgb_channel8(
+    low: std::arch::x86_64::__m128i,
+    high: std::arch::x86_64::__m128i,
+    offset: i8,
+) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let mask = _mm_setr_epi8(
+        offset,
+        offset + 4,
+        offset + 8,
+        offset + 12,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+    );
+    _mm_unpacklo_epi32(_mm_shuffle_epi8(low, mask), _mm_shuffle_epi8(high, mask))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn load_rgb8(pointer: *const u8, bgra: bool) -> Rgb8 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let low = _mm_loadu_si128(pointer.cast());
+        let high = _mm_loadu_si128(pointer.add(16).cast());
+        let red_offset = if bgra { 2 } else { 0 };
+        let blue_offset = if bgra { 0 } else { 2 };
+        Rgb8 {
+            red: rgb_channel8(low, high, red_offset),
+            green: rgb_channel8(low, high, 1),
+            blue: rgb_channel8(low, high, blue_offset),
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rgb8_words(bytes: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m256i {
+    std::arch::x86_64::_mm256_cvtepu8_epi32(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,sse4.1")]
+unsafe fn luma8(pixels: Rgb8) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    unsafe {
+        let red = rgb8_words(pixels.red);
+        let green = rgb8_words(pixels.green);
+        let blue = rgb8_words(pixels.blue);
+        let mut value = _mm256_add_epi32(
+            _mm256_mullo_epi32(red, _mm256_set1_epi32(47)),
+            _mm256_mullo_epi32(green, _mm256_set1_epi32(157)),
+        );
+        value = _mm256_add_epi32(value, _mm256_mullo_epi32(blue, _mm256_set1_epi32(16)));
+        value = _mm256_add_epi32(value, _mm256_set1_epi32(128 + 16 * 256));
+        value = _mm256_srai_epi32(value, 8);
+        value = _mm256_max_epi32(value, _mm256_set1_epi32(16));
+        value = _mm256_min_epi32(value, _mm256_set1_epi32(235));
+        let words = _mm_packs_epi32(
+            _mm256_castsi256_si128(value),
+            _mm256_extracti128_si256(value, 1),
+        );
+        _mm_packus_epi16(words, words)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,sse4.1")]
+unsafe fn pair_sums4(values: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let sums = _mm_add_epi32(values, _mm_shuffle_epi32(values, 0xb1));
+    _mm_unpacklo_epi32(sums, _mm_srli_si128(sums, 8))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,sse4.1")]
+unsafe fn pair_sums8(values: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    unsafe {
+        _mm_unpacklo_epi64(
+            pair_sums4(_mm256_castsi256_si128(values)),
+            pair_sums4(_mm256_extracti128_si256(values, 1)),
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,sse4.1")]
+unsafe fn chroma4(
+    top: Rgb8,
+    bottom: Rgb8,
+) -> (std::arch::x86_64::__m128i, std::arch::x86_64::__m128i) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let red = _mm_add_epi32(
+            pair_sums8(rgb8_words(top.red)),
+            pair_sums8(rgb8_words(bottom.red)),
+        );
+        let green = _mm_add_epi32(
+            pair_sums8(rgb8_words(top.green)),
+            pair_sums8(rgb8_words(bottom.green)),
+        );
+        let blue = _mm_add_epi32(
+            pair_sums8(rgb8_words(top.blue)),
+            pair_sums8(rgb8_words(bottom.blue)),
+        );
+        let offset = _mm_set1_epi32(128 * 1024 + 512);
+        let u = _mm_add_epi32(
+            _mm_add_epi32(
+                _mm_mullo_epi32(red, _mm_set1_epi32(-29)),
+                _mm_mullo_epi32(green, _mm_set1_epi32(-99)),
+            ),
+            _mm_add_epi32(_mm_mullo_epi32(blue, _mm_set1_epi32(128)), offset),
+        );
+        let v = _mm_add_epi32(
+            _mm_add_epi32(
+                _mm_mullo_epi32(red, _mm_set1_epi32(128)),
+                _mm_mullo_epi32(green, _mm_set1_epi32(-107)),
+            ),
+            _mm_add_epi32(_mm_mullo_epi32(blue, _mm_set1_epi32(-21)), offset),
+        );
+        let pack = |value| {
+            let value = _mm_srai_epi32(value, 10);
+            let value = _mm_max_epi32(value, _mm_set1_epi32(16));
+            let value = _mm_min_epi32(value, _mm_set1_epi32(240));
+            let words = _mm_packs_epi32(value, value);
+            _mm_packus_epi16(words, words)
+        };
+        (pack(u), pack(v))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,ssse3,sse4.1")]
+unsafe fn rgba_to_nv12_avx2(frame: &VideoFrame, output: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    let bgra = frame.format == PixelFormat::Bgra8;
+    unsafe {
+        for y in 0..height {
+            let mut x = 0;
+            while x + 8 <= width {
+                let pixels = load_rgb8(frame.data.as_ptr().add(y * frame.stride + x * 4), bgra);
+                _mm_storel_epi64(output.as_mut_ptr().add(y * width + x).cast(), luma8(pixels));
+                x += 8;
+            }
+            while x < width {
+                let offset = y * frame.stride + x * 4;
+                let pixel = &frame.data[offset..offset + 4];
+                let (red, green, blue) = if bgra {
+                    (pixel[2], pixel[1], pixel[0])
+                } else {
+                    (pixel[0], pixel[1], pixel[2])
+                };
+                output[y * width + x] = rgb_to_y(red, green, blue);
+                x += 1;
+            }
+        }
+        let uv_offset = width * height;
+        for y in 0..height / 2 {
+            let mut x = 0;
+            while x + 8 <= width {
+                let top = load_rgb8(
+                    frame.data.as_ptr().add((y * 2) * frame.stride + x * 4),
+                    bgra,
+                );
+                let bottom = load_rgb8(
+                    frame.data.as_ptr().add((y * 2 + 1) * frame.stride + x * 4),
+                    bgra,
+                );
+                let (u, v) = chroma4(top, bottom);
+                _mm_storel_epi64(
+                    output.as_mut_ptr().add(uv_offset + y * width + x).cast(),
+                    _mm_unpacklo_epi8(u, v),
+                );
+                x += 8;
+            }
+            while x < width {
+                let mut red = 0_u32;
+                let mut green = 0_u32;
+                let mut blue = 0_u32;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let offset = (y * 2 + dy) * frame.stride + (x + dx) * 4;
+                        let pixel = &frame.data[offset..offset + 4];
+                        if bgra {
+                            blue += u32::from(pixel[0]);
+                            green += u32::from(pixel[1]);
+                            red += u32::from(pixel[2]);
+                        } else {
+                            red += u32::from(pixel[0]);
+                            green += u32::from(pixel[1]);
+                            blue += u32::from(pixel[2]);
+                        }
+                    }
+                }
+                let offset = uv_offset + y * width + x;
+                output[offset] = rgb_to_u_sum(red, green, blue);
+                output[offset + 1] = rgb_to_v_sum(red, green, blue);
+                x += 2;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn rgba_to_nv12_neon(frame: &VideoFrame, output: &mut [u8]) {
+    use std::arch::aarch64::*;
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    let bgra = frame.format == PixelFormat::Bgra8;
+    unsafe {
+        for y in 0..height {
+            let mut x = 0;
+            while x + 16 <= width {
+                let pixels = vld4q_u8(frame.data.as_ptr().add(y * frame.stride + x * 4));
+                let (red, green, blue) = if bgra {
+                    (pixels.2, pixels.1, pixels.0)
+                } else {
+                    (pixels.0, pixels.1, pixels.2)
+                };
+                let mut y_low = vmull_u8(vget_low_u8(red), vdup_n_u8(47));
+                let mut y_high = vmull_u8(vget_high_u8(red), vdup_n_u8(47));
+                y_low = vmlal_u8(y_low, vget_low_u8(green), vdup_n_u8(157));
+                y_high = vmlal_u8(y_high, vget_high_u8(green), vdup_n_u8(157));
+                y_low = vmlal_u8(y_low, vget_low_u8(blue), vdup_n_u8(16));
+                y_high = vmlal_u8(y_high, vget_high_u8(blue), vdup_n_u8(16));
+                let offset = vdupq_n_u16(128 + 16 * 256);
+                let y_low = vshrq_n_u16(vaddq_u16(y_low, offset), 8);
+                let y_high = vshrq_n_u16(vaddq_u16(y_high, offset), 8);
+                let y_low = vminq_u16(vmaxq_u16(y_low, vdupq_n_u16(16)), vdupq_n_u16(235));
+                let y_high = vminq_u16(vmaxq_u16(y_high, vdupq_n_u16(16)), vdupq_n_u16(235));
+                vst1q_u8(
+                    output.as_mut_ptr().add(y * width + x),
+                    vcombine_u8(vmovn_u16(y_low), vmovn_u16(y_high)),
+                );
+                x += 16;
+            }
+            while x < width {
+                let offset = y * frame.stride + x * 4;
+                let pixel = &frame.data[offset..offset + 4];
+                let (red, green, blue) = if bgra {
+                    (pixel[2], pixel[1], pixel[0])
+                } else {
+                    (pixel[0], pixel[1], pixel[2])
+                };
+                output[y * width + x] = rgb_to_y(red, green, blue);
+                x += 1;
+            }
+        }
+        let uv_offset = width * height;
+        for y in 0..height / 2 {
+            let mut x = 0;
+            while x + 16 <= width {
+                let top = vld4q_u8(frame.data.as_ptr().add((y * 2) * frame.stride + x * 4));
+                let bottom = vld4q_u8(frame.data.as_ptr().add((y * 2 + 1) * frame.stride + x * 4));
+                let (top_red, top_green, top_blue) = if bgra {
+                    (top.2, top.1, top.0)
+                } else {
+                    (top.0, top.1, top.2)
+                };
+                let (bottom_red, bottom_green, bottom_blue) = if bgra {
+                    (bottom.2, bottom.1, bottom.0)
+                } else {
+                    (bottom.0, bottom.1, bottom.2)
+                };
+                let red = vaddq_u16(vpaddlq_u8(top_red), vpaddlq_u8(bottom_red));
+                let green = vaddq_u16(vpaddlq_u8(top_green), vpaddlq_u8(bottom_green));
+                let blue = vaddq_u16(vpaddlq_u8(top_blue), vpaddlq_u8(bottom_blue));
+                let mut u_bytes = [0_u8; 8];
+                let mut v_bytes = [0_u8; 8];
+                for (half, (red, green, blue)) in [
+                    (
+                        vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(red))),
+                        vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(green))),
+                        vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(blue))),
+                    ),
+                    (
+                        vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(red))),
+                        vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(green))),
+                        vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(blue))),
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let offset = vdupq_n_s32(128 * 1024 + 512);
+                    let u = vaddq_s32(
+                        vaddq_s32(vmulq_n_s32(red, -29), vmulq_n_s32(green, -99)),
+                        vaddq_s32(vmulq_n_s32(blue, 128), offset),
+                    );
+                    let v = vaddq_s32(
+                        vaddq_s32(vmulq_n_s32(red, 128), vmulq_n_s32(green, -107)),
+                        vaddq_s32(vmulq_n_s32(blue, -21), offset),
+                    );
+                    let pack = |value| {
+                        let value = vshrq_n_s32(value, 10);
+                        let value = vmaxq_s32(value, vdupq_n_s32(16));
+                        let value = vminq_s32(value, vdupq_n_s32(240));
+                        vmovn_s32(value)
+                    };
+                    let u = vmovn_u16(vcombine_u16(vreinterpret_u16_s16(pack(u)), vdup_n_u16(0)));
+                    let v = vmovn_u16(vcombine_u16(vreinterpret_u16_s16(pack(v)), vdup_n_u16(0)));
+                    let mut u_part = [0_u8; 8];
+                    let mut v_part = [0_u8; 8];
+                    vst1_u8(u_part.as_mut_ptr(), u);
+                    vst1_u8(v_part.as_mut_ptr(), v);
+                    let start = half * 4;
+                    u_bytes[start..start + 4].copy_from_slice(&u_part[..4]);
+                    v_bytes[start..start + 4].copy_from_slice(&v_part[..4]);
+                }
+                for index in 0..8 {
+                    output[uv_offset + y * width + x + index * 2] = u_bytes[index];
+                    output[uv_offset + y * width + x + index * 2 + 1] = v_bytes[index];
+                }
+                x += 16;
+            }
+            while x < width {
+                let mut red = 0_u32;
+                let mut green = 0_u32;
+                let mut blue = 0_u32;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let offset = (y * 2 + dy) * frame.stride + (x + dx) * 4;
+                        let pixel = &frame.data[offset..offset + 4];
+                        if bgra {
+                            blue += u32::from(pixel[0]);
+                            green += u32::from(pixel[1]);
+                            red += u32::from(pixel[2]);
+                        } else {
+                            red += u32::from(pixel[0]);
+                            green += u32::from(pixel[1]);
+                            blue += u32::from(pixel[2]);
+                        }
+                    }
+                }
+                let offset = uv_offset + y * width + x;
+                output[offset] = rgb_to_u_sum(red, green, blue);
+                output[offset + 1] = rgb_to_v_sum(red, green, blue);
+                x += 2;
+            }
         }
     }
 }
@@ -3189,6 +3570,36 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn profile_nv12_conversion() {
+        let width = 2560;
+        let height = 1440;
+        let stride = width * 4;
+        let data: Vec<u8> = (0..stride * height)
+            .map(|index| (index as u32).wrapping_mul(37) as u8)
+            .collect();
+        let frame = test_frame(
+            PixelFormat::Bgra8,
+            width as u32,
+            height as u32,
+            stride,
+            data,
+        );
+        let start = std::time::Instant::now();
+        let mut checksum = 0_u64;
+        for _ in 0..30 {
+            let output = frame_to_nv12(&frame, width as u32, height as u32).unwrap();
+            checksum ^= u64::from(output[output.len() / 2]);
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "nv12: 30 frames 2560x1440 in {:?} ({:.2} Mpixel/s) checksum={checksum}",
+            elapsed,
+            30.0 * width as f64 * height as f64 / elapsed.as_secs_f64() / 1_000_000.0
+        );
+    }
+
+    #[test]
     fn rgba_and_bgra_convert_to_identical_bt709_nv12() {
         let pixels = [
             [255, 0, 0, 255],
@@ -3223,6 +3634,32 @@ mod tests {
             frame_to_nv12(&compact, 2, 2).unwrap(),
             frame_to_nv12(&padded, 2, 2).unwrap()
         );
+    }
+
+    #[test]
+    fn nv12_simd_matches_portable_bit_for_bit() {
+        for &(width, height) in &[
+            (2_usize, 2_usize),
+            (6, 4),
+            (8, 4),
+            (10, 2),
+            (16, 4),
+            (18, 6),
+            (34, 4),
+        ] {
+            let stride = width * 4 + 12;
+            let data: Vec<u8> = (0..stride * height)
+                .map(|index| (index as u32).wrapping_mul(73).wrapping_add(19) as u8)
+                .collect();
+            for format in [PixelFormat::Rgba8, PixelFormat::Bgra8] {
+                let frame = test_frame(format, width as u32, height as u32, stride, data.clone());
+                let mut expected = vec![0_u8; width * height * 3 / 2];
+                let mut actual = expected.clone();
+                rgba_to_nv12_portable(&frame, &mut expected);
+                rgba_to_nv12(&frame, &mut actual);
+                assert_eq!(actual, expected, "{format:?} {width}x{height}");
+            }
+        }
     }
 
     #[test]

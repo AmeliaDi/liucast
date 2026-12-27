@@ -27,46 +27,14 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
+    let backend = sha256_backend();
     for chunk in padded.as_chunks::<64>().0 {
-        let mut schedule = [0_u32; 64];
-        for (index, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            schedule[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for index in 16..64 {
-            let s0 = schedule[index - 15].rotate_right(7)
-                ^ schedule[index - 15].rotate_right(18)
-                ^ (schedule[index - 15] >> 3);
-            let s1 = schedule[index - 2].rotate_right(17)
-                ^ schedule[index - 2].rotate_right(19)
-                ^ (schedule[index - 2] >> 10);
-            schedule[index] = schedule[index - 16]
-                .wrapping_add(s0)
-                .wrapping_add(schedule[index - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
-        for index in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let choose = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(choose)
-                .wrapping_add(SHA256_K[index])
-                .wrapping_add(schedule[index]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let majority = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(majority);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-            *slot = slot.wrapping_add(value);
+        match backend {
+            ShaBackend::Portable => sha256_compress_portable(&mut state, chunk),
+            ShaBackend::Hardware => {
+                // SAFETY: sha256_backend checks SHA and all instruction-set prerequisites.
+                unsafe { sha256_compress_hardware(&mut state, chunk) }
+            }
         }
     }
     let mut output = [0_u8; 32];
@@ -74,6 +42,163 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
         chunk.copy_from_slice(&value.to_be_bytes());
     }
     output
+}
+
+#[derive(Clone, Copy)]
+enum ShaBackend {
+    Portable,
+    Hardware,
+}
+
+fn sha256_backend() -> ShaBackend {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sha")
+        && std::arch::is_x86_feature_detected!("ssse3")
+        && std::arch::is_x86_feature_detected!("sse4.1")
+    {
+        return ShaBackend::Hardware;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("sha2") {
+        return ShaBackend::Hardware;
+    }
+    ShaBackend::Portable
+}
+
+fn sha256_compress_portable(state: &mut [u32; 8], chunk: &[u8]) {
+    let mut schedule = [0_u32; 64];
+    for (index, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+        schedule[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+    }
+    for index in 16..64 {
+        let s0 = schedule[index - 15].rotate_right(7)
+            ^ schedule[index - 15].rotate_right(18)
+            ^ (schedule[index - 15] >> 3);
+        let s1 = schedule[index - 2].rotate_right(17)
+            ^ schedule[index - 2].rotate_right(19)
+            ^ (schedule[index - 2] >> 10);
+        schedule[index] = schedule[index - 16]
+            .wrapping_add(s0)
+            .wrapping_add(schedule[index - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for index in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let choose = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(choose)
+            .wrapping_add(SHA256_K[index])
+            .wrapping_add(schedule[index]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let majority = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(majority);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+    for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *slot = slot.wrapping_add(value);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3,sse4.1")]
+unsafe fn sha256_compress_hardware(state: &mut [u32; 8], chunk: &[u8]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let dcba = _mm_loadu_si128(state.as_ptr().cast());
+        let hgfe = _mm_loadu_si128(state.as_ptr().add(4).cast());
+        let cdab = _mm_shuffle_epi32(dcba, 0xb1);
+        let efgh = _mm_shuffle_epi32(hgfe, 0x1b);
+        let mut abef = _mm_alignr_epi8(cdab, efgh, 8);
+        let mut cdgh = _mm_blend_epi16(efgh, cdab, 0xf0);
+        let abef_initial = abef;
+        let cdgh_initial = cdgh;
+        let byte_order = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);
+        let mut words: [__m128i; 4] = core::array::from_fn(|index| {
+            _mm_shuffle_epi8(
+                _mm_loadu_si128(chunk.as_ptr().add(index * 16).cast()),
+                byte_order,
+            )
+        });
+        for base in (0..64).step_by(4) {
+            let slot = (base / 4) % 4;
+            if base >= 16 {
+                let w0 = words[slot];
+                let w1 = words[(slot + 1) % 4];
+                let w2 = words[(slot + 2) % 4];
+                let w3 = words[(slot + 3) % 4];
+                let t1 = _mm_sha256msg1_epu32(w0, w1);
+                let t2 = _mm_alignr_epi8(w3, w2, 4);
+                words[slot] = _mm_sha256msg2_epu32(_mm_add_epi32(t1, t2), w3);
+            }
+            let constants = _mm_set_epi32(
+                SHA256_K[base + 3] as i32,
+                SHA256_K[base + 2] as i32,
+                SHA256_K[base + 1] as i32,
+                SHA256_K[base] as i32,
+            );
+            let t1 = _mm_add_epi32(words[slot], constants);
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, t1);
+            let t2 = _mm_shuffle_epi32(t1, 0x0e);
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, t2);
+        }
+        abef = _mm_add_epi32(abef, abef_initial);
+        cdgh = _mm_add_epi32(cdgh, cdgh_initial);
+        let feba = _mm_shuffle_epi32(abef, 0x1b);
+        let dchg = _mm_shuffle_epi32(cdgh, 0xb1);
+        _mm_storeu_si128(state.as_mut_ptr().cast(), _mm_blend_epi16(feba, dchg, 0xf0));
+        _mm_storeu_si128(
+            state.as_mut_ptr().add(4).cast(),
+            _mm_alignr_epi8(dchg, feba, 8),
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha2")]
+unsafe fn sha256_compress_hardware(state: &mut [u32; 8], chunk: &[u8]) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let mut abcd = vld1q_u32(state.as_ptr());
+        let mut efgh = vld1q_u32(state.as_ptr().add(4));
+        let abcd_initial = abcd;
+        let efgh_initial = efgh;
+        let mut words: [uint32x4_t; 4] = core::array::from_fn(|index| {
+            let bytes = vld1q_u8(chunk.as_ptr().add(index * 16));
+            #[cfg(target_endian = "little")]
+            let bytes = vrev32q_u8(bytes);
+            vreinterpretq_u32_u8(bytes)
+        });
+        for base in (0..64).step_by(4) {
+            let slot = (base / 4) % 4;
+            if base >= 16 {
+                words[slot] = vsha256su1q_u32(
+                    vsha256su0q_u32(words[slot], words[(slot + 1) % 4]),
+                    words[(slot + 2) % 4],
+                    words[(slot + 3) % 4],
+                );
+            }
+            let scheduled = vaddq_u32(words[slot], vld1q_u32(SHA256_K[base..].as_ptr()));
+            let previous = abcd;
+            abcd = vsha256hq_u32(previous, efgh, scheduled);
+            efgh = vsha256h2q_u32(efgh, previous, scheduled);
+        }
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd_initial));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh_initial));
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+unsafe fn sha256_compress_hardware(state: &mut [u32; 8], chunk: &[u8]) {
+    sha256_compress_portable(state, chunk);
 }
 
 pub(crate) fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
@@ -191,6 +316,23 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn profile_tls_sha256() {
+        let data = vec![0x5a; 16 * 1024];
+        let start = std::time::Instant::now();
+        let mut checksum = 0_u8;
+        for _ in 0..256 {
+            checksum ^= sha256(&data)[0];
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "sha256: 256 x 16KiB blocks in {:?} ({:.2} MiB/s) checksum={checksum}",
+            elapsed,
+            256.0 * 16.0 / 1024.0 / elapsed.as_secs_f64()
+        );
+    }
+
+    #[test]
     fn sha256_standard_vectors() {
         assert_eq!(
             hex(&sha256(b"")),
@@ -204,6 +346,30 @@ mod tests {
             hex(&sha256(&vec![b'a'; 1_000_000])),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
+    }
+
+    #[test]
+    fn sha256_hardware_matches_scalar_bit_for_bit() {
+        if !matches!(sha256_backend(), ShaBackend::Hardware) {
+            return;
+        }
+        for index in 0..128_u8 {
+            let initial = std::array::from_fn(|i| {
+                (i as u32)
+                    .wrapping_mul(0x9e37_79b9)
+                    .wrapping_add(u32::from(index))
+            });
+            let chunk: [u8; 64] = std::array::from_fn(|i| {
+                (i as u8)
+                    .wrapping_mul(37)
+                    .wrapping_add(index.wrapping_mul(11))
+            });
+            let mut expected = initial;
+            let mut actual = initial;
+            sha256_compress_portable(&mut expected, &chunk);
+            unsafe { sha256_compress_hardware(&mut actual, &chunk) };
+            assert_eq!(actual, expected, "SHA-256 block {index}");
+        }
     }
 
     #[test]

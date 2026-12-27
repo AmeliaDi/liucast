@@ -21,10 +21,19 @@ const SBOX: [u8; 256] = [
 
 const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
 
+#[derive(Clone, Copy)]
+enum CipherBackend {
+    Portable,
+    Aes,
+    AesGhash,
+}
+
 #[derive(Clone)]
 pub(crate) struct Aes128Gcm {
     round_keys: [u8; 176],
     h: [u8; 16],
+    h_reversed: [u64; 2],
+    backend: CipherBackend,
 }
 
 impl Aes128Gcm {
@@ -52,15 +61,31 @@ impl Aes128Gcm {
         let cipher = Self {
             round_keys,
             h: [0; 16],
+            h_reversed: [0; 2],
+            backend: CipherBackend::Portable,
         };
-        let h = cipher.encrypt_block([0_u8; 16]);
+        let h = cipher.encrypt_block_portable([0_u8; 16]);
+        let h_reversed = reverse_block(&h);
+        let backend = detect_backend();
         Self {
             round_keys: cipher.round_keys,
             h,
+            h_reversed,
+            backend,
         }
     }
 
-    fn encrypt_block(&self, mut state: [u8; 16]) -> [u8; 16] {
+    fn encrypt_block(&self, state: [u8; 16]) -> [u8; 16] {
+        match self.backend {
+            CipherBackend::Portable => self.encrypt_block_portable(state),
+            CipherBackend::Aes | CipherBackend::AesGhash => {
+                // SAFETY: backend selection checks the exact AES CPU feature.
+                unsafe { self.encrypt_block_accelerated(state) }
+            }
+        }
+    }
+
+    fn encrypt_block_portable(&self, mut state: [u8; 16]) -> [u8; 16] {
         add_round_key(&mut state, &self.round_keys[..16]);
         for round in 1..10 {
             sub_bytes(&mut state);
@@ -72,6 +97,52 @@ impl Aes128Gcm {
         shift_rows(&mut state);
         add_round_key(&mut state, &self.round_keys[160..176]);
         state
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "aes")]
+    unsafe fn encrypt_block_accelerated(&self, state: [u8; 16]) -> [u8; 16] {
+        use std::arch::x86_64::*;
+        unsafe {
+            let mut block = _mm_loadu_si128(state.as_ptr().cast());
+            block = _mm_xor_si128(block, _mm_loadu_si128(self.round_keys.as_ptr().cast()));
+            for round in 1..10 {
+                block = _mm_aesenc_si128(
+                    block,
+                    _mm_loadu_si128(self.round_keys.as_ptr().add(round * 16).cast()),
+                );
+            }
+            block = _mm_aesenclast_si128(
+                block,
+                _mm_loadu_si128(self.round_keys.as_ptr().add(160).cast()),
+            );
+            let mut output = [0_u8; 16];
+            _mm_storeu_si128(output.as_mut_ptr().cast(), block);
+            output
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "aes")]
+    unsafe fn encrypt_block_accelerated(&self, state: [u8; 16]) -> [u8; 16] {
+        use std::arch::aarch64::*;
+        unsafe {
+            let mut block = vld1q_u8(state.as_ptr());
+            for round in 0..9 {
+                block = vaeseq_u8(block, vld1q_u8(self.round_keys.as_ptr().add(round * 16)));
+                block = vaesmcq_u8(block);
+            }
+            block = vaeseq_u8(block, vld1q_u8(self.round_keys.as_ptr().add(144)));
+            block = veorq_u8(block, vld1q_u8(self.round_keys.as_ptr().add(160)));
+            let mut output = [0_u8; 16];
+            vst1q_u8(output.as_mut_ptr(), block);
+            output
+        }
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    unsafe fn encrypt_block_accelerated(&self, state: [u8; 16]) -> [u8; 16] {
+        self.encrypt_block_portable(state)
     }
 
     pub(crate) fn seal(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
@@ -121,15 +192,15 @@ impl Aes128Gcm {
 
     fn authentication_tag(&self, nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
         let mut hash = [0_u8; 16];
-        ghash_update(&mut hash, &self.h, aad);
-        ghash_update(&mut hash, &self.h, ciphertext);
+        self.ghash_update(&mut hash, aad);
+        self.ghash_update(&mut hash, ciphertext);
         let mut lengths = [0_u8; 16];
         lengths[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
         lengths[8..].copy_from_slice(&((ciphertext.len() as u64) * 8).to_be_bytes());
         for index in 0..16 {
             hash[index] ^= lengths[index];
         }
-        ghash_multiply(&mut hash, &self.h);
+        self.ghash_multiply(&mut hash);
         let mut initial_counter = [0_u8; 16];
         initial_counter[..12].copy_from_slice(nonce);
         initial_counter[15] = 1;
@@ -138,6 +209,25 @@ impl Aes128Gcm {
             tag[index] ^= hash[index];
         }
         tag
+    }
+
+    fn ghash_update(&self, hash: &mut [u8; 16], data: &[u8]) {
+        for chunk in data.chunks(16) {
+            for (index, byte) in chunk.iter().enumerate() {
+                hash[index] ^= byte;
+            }
+            self.ghash_multiply(hash);
+        }
+    }
+
+    fn ghash_multiply(&self, hash: &mut [u8; 16]) {
+        match self.backend {
+            CipherBackend::AesGhash => {
+                // SAFETY: AesGhash is selected only with AES and carry-less multiply support.
+                unsafe { ghash_multiply_accelerated(hash, &self.h_reversed) }
+            }
+            CipherBackend::Portable | CipherBackend::Aes => ghash_multiply(hash, &self.h),
+        }
     }
 }
 
@@ -187,15 +277,6 @@ fn increment_counter(counter: &mut [u8; 16]) {
     }
 }
 
-fn ghash_update(hash: &mut [u8; 16], h: &[u8; 16], data: &[u8]) {
-    for chunk in data.chunks(16) {
-        for (index, byte) in chunk.iter().enumerate() {
-            hash[index] ^= byte;
-        }
-        ghash_multiply(hash, h);
-    }
-}
-
 fn ghash_multiply(x: &mut [u8; 16], y: &[u8; 16]) {
     let mut z = [0_u8; 16];
     let mut v = *y;
@@ -219,6 +300,113 @@ fn ghash_multiply(x: &mut [u8; 16], y: &[u8; 16]) {
         }
     }
     *x = z;
+}
+
+fn detect_backend() -> CipherBackend {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("aes") {
+            if std::arch::is_x86_feature_detected!("pclmulqdq") {
+                return CipherBackend::AesGhash;
+            }
+            return CipherBackend::Aes;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("aes") {
+            if std::arch::is_aarch64_feature_detected!("pmull") {
+                return CipherBackend::AesGhash;
+            }
+            return CipherBackend::Aes;
+        }
+    }
+    CipherBackend::Portable
+}
+
+// GHASH numbers bits from the most-significant end. Reversing both operands
+// turns its right-shift recurrence into ordinary carry-less polynomial
+// multiplication modulo x^128 + x^7 + x^2 + x + 1.
+fn reverse_block(block: &[u8; 16]) -> [u64; 2] {
+    let high = u64::from_be_bytes(block[..8].try_into().unwrap());
+    let low = u64::from_be_bytes(block[8..].try_into().unwrap());
+    [high.reverse_bits(), low.reverse_bits()]
+}
+
+fn unreverse_block(limbs: [u64; 2]) -> [u8; 16] {
+    let mut block = [0_u8; 16];
+    block[..8].copy_from_slice(&limbs[0].reverse_bits().to_be_bytes());
+    block[8..].copy_from_slice(&limbs[1].reverse_bits().to_be_bytes());
+    block
+}
+
+fn reduce_ghash_product(mut limbs: [u64; 4]) -> [u64; 2] {
+    // Fold x^(128+k) into x^k + x^(k+1) + x^(k+2) + x^(k+7).
+    // The first fold leaves at most six high bits; the second clears them.
+    for _ in 0..2 {
+        let high = [limbs[2], limbs[3]];
+        limbs[2] = 0;
+        limbs[3] = 0;
+        for shift in [0_u32, 1, 2, 7] {
+            let mut shifted = [0_u64; 4];
+            if shift == 0 {
+                shifted[0] = high[0];
+                shifted[1] = high[1];
+            } else {
+                shifted[0] = high[0] << shift;
+                shifted[1] = (high[1] << shift) | (high[0] >> (64 - shift));
+                shifted[2] = high[1] >> (64 - shift);
+            }
+            for index in 0..4 {
+                limbs[index] ^= shifted[index];
+            }
+        }
+    }
+    debug_assert_eq!([limbs[2], limbs[3]], [0, 0]);
+    [limbs[0], limbs[1]]
+}
+
+fn product_limbs(p00: u128, p11: u128, p01: u128) -> [u64; 4] {
+    let middle = p01 ^ p00 ^ p11;
+    [
+        p00 as u64,
+        (p00 >> 64) as u64 ^ middle as u64,
+        p11 as u64 ^ (middle >> 64) as u64,
+        (p11 >> 64) as u64,
+    ]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq")]
+unsafe fn ghash_multiply_accelerated(hash: &mut [u8; 16], h_reversed: &[u64; 2]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let x = reverse_block(hash);
+        let a = _mm_set_epi64x(x[1] as i64, x[0] as i64);
+        let b = _mm_set_epi64x(h_reversed[1] as i64, h_reversed[0] as i64);
+        let p00: u128 = std::mem::transmute(_mm_clmulepi64_si128(a, b, 0x00));
+        let p11: u128 = std::mem::transmute(_mm_clmulepi64_si128(a, b, 0x11));
+        let a_cross = _mm_xor_si128(a, _mm_srli_si128(a, 8));
+        let b_cross = _mm_xor_si128(b, _mm_srli_si128(b, 8));
+        let p01: u128 = std::mem::transmute(_mm_clmulepi64_si128(a_cross, b_cross, 0x00));
+        *hash = unreverse_block(reduce_ghash_product(product_limbs(p00, p11, p01)));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "aes")]
+unsafe fn ghash_multiply_accelerated(hash: &mut [u8; 16], h_reversed: &[u64; 2]) {
+    use std::arch::aarch64::vmull_p64;
+    let x = reverse_block(hash);
+    let p00 = vmull_p64(x[0], h_reversed[0]);
+    let p11 = vmull_p64(x[1], h_reversed[1]);
+    let p01 = vmull_p64(x[0] ^ x[1], h_reversed[0] ^ h_reversed[1]);
+    *hash = unreverse_block(reduce_ghash_product(product_limbs(p00, p11, p01)));
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+unsafe fn ghash_multiply_accelerated(_hash: &mut [u8; 16], _h_reversed: &[u64; 2]) {
+    unreachable!("carry-less multiply backend selected without CPU support")
 }
 
 #[cfg(test)]
@@ -246,6 +434,25 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn profile_tls_record_crypto() {
+        let cipher = Aes128Gcm::new(&[0x42; 16]);
+        let plaintext = vec![0x5a; 16 * 1024];
+        let start = std::time::Instant::now();
+        let mut checksum = 0_u8;
+        for _ in 0..128 {
+            let encrypted = cipher.seal(&[7; 12], b"record", &plaintext);
+            checksum ^= encrypted[encrypted.len() / 2];
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "aes-gcm: 128 x 16KiB records in {:?} ({:.2} MiB/s) checksum={checksum}",
+            elapsed,
+            128.0 * 16.0 / 1024.0 / elapsed.as_secs_f64()
+        );
+    }
+
+    #[test]
     fn aes_128_fips_197_vector() {
         let key: [u8; 16] = decode_hex("000102030405060708090a0b0c0d0e0f")
             .try_into()
@@ -258,6 +465,48 @@ mod tests {
             hex(&cipher.encrypt_block(plaintext)),
             "69c4e0d86a7b0430d8cdb78070b4c55a"
         );
+    }
+
+    #[test]
+    fn accelerated_aes_gcm_matches_scalar_bit_for_bit() {
+        if matches!(detect_backend(), CipherBackend::Portable) {
+            return;
+        }
+        let accelerated = Aes128Gcm::new(&[0x42; 16]);
+        let mut portable = accelerated.clone();
+        portable.backend = CipherBackend::Portable;
+        for length in [0_usize, 1, 15, 16, 17, 31, 32, 255, 1024] {
+            let plaintext: Vec<u8> = (0..length)
+                .map(|index| (index as u8).wrapping_mul(37).wrapping_add(length as u8))
+                .collect();
+            let aad: Vec<u8> = (0..length % 37).map(|index| index as u8).collect();
+            let nonce = [length as u8; 12];
+            let expected = portable.seal(&nonce, &aad, &plaintext);
+            let actual = accelerated.seal(&nonce, &aad, &plaintext);
+            assert_eq!(actual, expected, "AES-GCM length {length}");
+            assert_eq!(accelerated.open(&nonce, &aad, &actual).unwrap(), plaintext);
+        }
+    }
+
+    #[test]
+    fn accelerated_ghash_matches_scalar_bit_for_bit() {
+        if !matches!(detect_backend(), CipherBackend::AesGhash) {
+            return;
+        }
+        for index in 0..128_u8 {
+            let h = std::array::from_fn(|i| (i as u8).wrapping_mul(17).wrapping_add(index));
+            let x = std::array::from_fn(|i| {
+                (i as u8)
+                    .wrapping_mul(29)
+                    .wrapping_add(index.wrapping_mul(3))
+            });
+            let h_reversed = reverse_block(&h);
+            let mut expected = x;
+            let mut actual = x;
+            ghash_multiply(&mut expected, &h);
+            unsafe { ghash_multiply_accelerated(&mut actual, &h_reversed) };
+            assert_eq!(actual, expected, "GHASH vector {index}");
+        }
     }
 
     #[test]

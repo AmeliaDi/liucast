@@ -24,7 +24,8 @@ use liucast_platform::{
 };
 use liucast_replay::{PacketRingBuffer, ReplayConfig};
 use liucast_secrets::SystemSecretStore;
-use liucast_ui::{NativeBackend, UiBackend, UiError};
+use liucast_ui::{NativeBackend, UiBackend, UiEvent, UiSnapshot};
+use liucast_ui_core::{UiCore, UiCoreEvent};
 use liucast_widget::{
     Anchor, CanvasSpec, EventSource, EventTopic, MockConnector, NormalizedRect, Widget,
     WidgetCanvas, WidgetConfig, WidgetKind, WidgetLayout, WidgetPlacement,
@@ -86,13 +87,7 @@ fn run(arguments: Vec<String>) -> Result<(), String> {
         [command, rest @ ..] if command == "vaapi-smoke" => vaapi_smoke(rest),
         [command, rest @ ..] if command == "auth-url" => auth_url(rest),
         [command, rest @ ..] if command == "auth-token" => auth_token(rest),
-        [command] if command == "ui" => match NativeBackend.present(&empty_snapshot()) {
-            Err(UiError::Unsupported(feature)) => Err(format!(
-                "native UI unavailable: {feature}; use `liucast self-test`"
-            )),
-            Err(error) => Err(error.to_string()),
-            Ok(()) => Ok(()),
-        },
+        [command, rest @ ..] if command == "ui" => ui_command(rest),
         [unknown, ..] => Err(format!("unknown command `{unknown}`; run `liucast --help`")),
     }
 }
@@ -138,7 +133,9 @@ Usage:\n\
   liucast auth-token --provider P --client-id ID\n\
                                  (--code CODE --verifier V | --refresh-token R)\n\
                                  Exchange tokens over verified TLS into keyring\n\
-  liucast ui                    Check native UI availability\n\
+  liucast ui [--headless] [--mock]\n\
+                                 Open the minimal native X11/Win32 UI; headless\n\
+                                 presents one deterministic UiCore snapshot\n\
   liucast --version             Print version\n\
   liucast --help                Print this help\n\
 \n\
@@ -1652,16 +1649,73 @@ fn temporary_output() -> PathBuf {
     ))
 }
 
-fn empty_snapshot() -> liucast_ui::UiSnapshot {
-    liucast_ui::UiSnapshot {
-        target_os: "unknown".into(),
-        target_arch: "unknown".into(),
-        scenes: Vec::new(),
-        active_scene: 0,
-        recording: false,
-        bytes_written: 0,
-        status: "unavailable".into(),
+fn ui_command(arguments: &[String]) -> Result<(), String> {
+    let mut headless = false;
+    let mut mock = false;
+    for argument in arguments {
+        match argument.as_str() {
+            "--headless" => headless = true,
+            "--mock" => mock = true,
+            _ => return Err(format!("unknown UI option `{argument}`")),
+        }
     }
+    let mut core = UiCore::default();
+    if mock {
+        core.apply(UiCoreEvent::SetMock(true))
+            .map_err(|error| error.to_string())?;
+    }
+    let mut backend = if headless {
+        NativeBackend::headless()
+    } else {
+        NativeBackend::new().map_err(|error| {
+            format!("native UI unavailable: {error}; use `liucast ui --headless`")
+        })?
+    };
+    println!(
+        "ui: backend={:?}; modules={:?}",
+        backend.kind(),
+        core.snapshot()
+            .modules
+            .iter()
+            .map(|module| (module.kind.name(), module.state))
+            .collect::<Vec<_>>()
+    );
+    if headless {
+        backend
+            .present(&UiSnapshot::from_core(&core))
+            .map_err(|error| error.to_string())?;
+        println!("ui: headless snapshot presented; no window or network session opened");
+        return Ok(());
+    }
+    loop {
+        backend
+            .present(&UiSnapshot::from_core(&core))
+            .map_err(|error| error.to_string())?;
+        match backend.poll_event().map_err(|error| error.to_string())? {
+            Some(UiEvent::Quit) => break,
+            Some(UiEvent::SelectScene(id)) => {
+                let _ = core
+                    .apply(UiCoreEvent::SelectScene(id))
+                    .map_err(|error| error.to_string())?;
+            }
+            Some(UiEvent::StartRecording) => {
+                let _ = core
+                    .apply(UiCoreEvent::StartRecording)
+                    .map_err(|error| error.to_string())?;
+            }
+            Some(UiEvent::StopRecording) => {
+                let _ = core
+                    .apply(UiCoreEvent::StopRecording)
+                    .map_err(|error| error.to_string())?;
+            }
+            Some(_) => {
+                return Err("minimal native backend does not emit editing events yet".into());
+            }
+            None => {}
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1673,6 +1727,13 @@ mod tests {
         assert!(run(vec!["--help".into()]).is_ok());
         assert!(run(vec!["--version".into()]).is_ok());
         assert!(run(vec!["not-a-command".into()]).is_err());
+    }
+
+    #[test]
+    fn ui_headless_is_safe_and_mock_is_explicit() {
+        assert!(run(vec!["ui".into(), "--headless".into()]).is_ok());
+        assert!(run(vec!["ui".into(), "--headless".into(), "--mock".into()]).is_ok());
+        assert!(run(vec!["ui".into(), "--unknown".into()]).is_err());
     }
 
     #[test]

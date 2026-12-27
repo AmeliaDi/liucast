@@ -2,13 +2,17 @@
 //!
 //! Native windows are intentionally not linked here. A platform backend can
 //! implement [`UiBackend`] without changing application state, commands, or
-//! tests. The current [`NativeBackend`] reports unsupported instead of
-//! silently falling back to a different toolkit.
+//! tests. [`NativeBackend`] provides minimal X11/Win32 windows with an explicit
+//! headless fallback and never links GTK or another UI toolkit.
 
 use std::collections::VecDeque;
 use std::fmt;
 
 use liucast_core::{Rect, Scene, SceneId, SourceId};
+use liucast_ui_core::{ChromeState, UiCore, UiModuleStatus};
+
+mod native;
+pub use native::{NativeBackend, NativeBackendKind};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UiError {
@@ -67,9 +71,31 @@ pub struct UiSnapshot {
     pub recording: bool,
     pub bytes_written: u64,
     pub status: String,
+    pub chrome: ChromeState,
+    pub active_canvas: u64,
+    pub mock_enabled: bool,
+    pub modules: Vec<UiModuleStatus>,
 }
 
 impl UiSnapshot {
+    pub fn from_core(core: &UiCore) -> Self {
+        let snapshot = core.snapshot();
+        let profile = core.controller().profile();
+        Self {
+            target_os: std::env::consts::OS.into(),
+            target_arch: std::env::consts::ARCH.into(),
+            scenes: profile.scenes.clone(),
+            active_scene: profile.active_scene,
+            recording: snapshot.recording,
+            bytes_written: 0,
+            status: snapshot.status,
+            chrome: snapshot.chrome,
+            active_canvas: snapshot.active_canvas,
+            mock_enabled: snapshot.mock_enabled,
+            modules: snapshot.modules,
+        }
+    }
+
     pub fn active_scene(&self) -> Option<&Scene> {
         self.scenes
             .iter()
@@ -190,6 +216,10 @@ impl UiModel {
             recording: self.recording,
             bytes_written: self.bytes_written,
             status: self.status.clone(),
+            chrome: ChromeState::default(),
+            active_canvas: 1,
+            mock_enabled: false,
+            modules: Vec::new(),
         }
     }
 
@@ -236,18 +266,6 @@ impl UiBackend for HeadlessBackend {
     fn present(&mut self, snapshot: &UiSnapshot) -> Result<(), UiError> {
         self.presented.push(snapshot.clone());
         Ok(())
-    }
-}
-
-pub struct NativeBackend;
-
-impl UiBackend for NativeBackend {
-    fn poll_event(&mut self) -> Result<Option<UiEvent>, UiError> {
-        Err(UiError::Unsupported("native windowing is not implemented"))
-    }
-
-    fn present(&mut self, _snapshot: &UiSnapshot) -> Result<(), UiError> {
-        Err(UiError::Unsupported("native windowing is not implemented"))
     }
 }
 
@@ -313,10 +331,8 @@ mod tests {
                 height: 10.0,
             })
             .is_err());
-        let mut native = NativeBackend;
-        assert!(matches!(
-            native.present(&model.snapshot("linux", "x86_64")),
-            Err(UiError::Unsupported(_))
-        ));
+        let mut native = NativeBackend::headless();
+        native.present(&model.snapshot("linux", "x86_64")).unwrap();
+        assert_eq!(native.kind(), NativeBackendKind::Headless);
     }
 }

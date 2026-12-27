@@ -1,0 +1,17 @@
+[package]
+name = "liucast-ui-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+liucast-core = { path = "../core" }
+liucast-control = { path = "../control" }
+liucast-platform = { path = "../platform" }
+liucast-transport = { path = "../transport" }
+liucast-widget = { path = "../widget" }
+
+[lib]
+name = "liucast_ui_core"
+path = "src/lib.rs"

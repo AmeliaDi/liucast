@@ -29,4 +29,5 @@ liucast-stream = { path = "../stream" }
 liucast-sys = { path = "../sys" }
 liucast-transport = { path = "../transport" }
 liucast-ui = { path = "../ui" }
+liucast-ui-core = { path = "../ui-core" }
 liucast-widget = { path = "../widget" }

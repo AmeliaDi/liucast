@@ -22,6 +22,7 @@ members = [
     "crates/platform",
     "crates/widget",
     "crates/replay",
+    "crates/ui-core",
     "crates/ui",
     "crates/app",
     "crates/xtask",

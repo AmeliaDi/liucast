@@ -305,6 +305,29 @@ impl StudioController {
         Ok(())
     }
 
+    pub fn resize_source(
+        &mut self,
+        id: SourceId,
+        width: f64,
+        height: f64,
+    ) -> Result<(), ControlError> {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return Err(ControlError::InvalidConfig(
+                "source size must be positive and finite".into(),
+            ));
+        }
+        let source = self
+            .profile
+            .active_scene_mut()
+            .and_then(|scene| scene.source_mut(id))
+            .ok_or_else(|| ControlError::NotFound(format!("source {id}")))?;
+        if source.locked {
+            return Err(ControlError::InvalidConfig("source is locked".into()));
+        }
+        source.rect = Rect::new(source.rect.x, source.rect.y, width, height);
+        Ok(())
+    }
+
     pub fn add_output(&mut self, output: OutputConfig) -> Result<(), ControlError> {
         if self.profile.outputs.iter().any(|item| item.id == output.id) {
             return Err(ControlError::InvalidConfig(format!(

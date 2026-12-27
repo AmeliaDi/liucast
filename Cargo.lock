@@ -25,6 +25,7 @@ dependencies = [
  "liucast-sys",
  "liucast-transport",
  "liucast-ui",
+ "liucast-ui-core",
  "liucast-widget",
 ]
 
@@ -191,6 +192,18 @@ name = "liucast-ui"
 version = "0.1.0"
 dependencies = [
  "liucast-core",
+ "liucast-ui-core",
+]
+
+[[package]]
+name = "liucast-ui-core"
+version = "0.1.0"
+dependencies = [
+ "liucast-control",
+ "liucast-core",
+ "liucast-platform",
+ "liucast-transport",
+ "liucast-widget",
 ]
 
 [[package]]
