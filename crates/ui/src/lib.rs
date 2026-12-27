@@ -9,7 +9,8 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use liucast_core::{Rect, Scene, SceneId, SourceId};
-use liucast_ui_core::{ChromeState, UiCore, UiModuleStatus};
+use liucast_ui_core::{ChromeState, UiCore, UiModuleKind, UiModuleStatus};
+use liucast_widget::{CanvasSpec, WidgetKind, WidgetLayout};
 
 mod native;
 pub use native::{NativeBackend, NativeBackendKind};
@@ -52,6 +53,29 @@ pub enum UiEvent {
     },
     SaveLayout,
     Quit,
+    // Events emitted by the interactive native backends.
+    SelectCanvas(u64),
+    ToggleDither,
+    ToggleNoise,
+    ToggleMock,
+    AddWidget(WidgetKind),
+    SelectModule(UiModuleKind),
+    SelectWidget(u64),
+    BeginDrag {
+        widget: u64,
+        x: f64,
+        y: f64,
+    },
+    DragTo {
+        x: f64,
+        y: f64,
+    },
+    EndDrag,
+    ResizeWidget {
+        widget: u64,
+        width: f64,
+        height: f64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,12 +99,23 @@ pub struct UiSnapshot {
     pub active_canvas: u64,
     pub mock_enabled: bool,
     pub modules: Vec<UiModuleStatus>,
+    pub layout: WidgetLayout,
+    pub canvases: Vec<CanvasSpec>,
+    pub selected_widget: Option<u64>,
+    pub outputs_streaming: bool,
+    pub packets_dropped: u64,
 }
 
 impl UiSnapshot {
     pub fn from_core(core: &UiCore) -> Self {
         let snapshot = core.snapshot();
         let profile = core.controller().profile();
+        let packets_dropped = snapshot
+            .telemetry
+            .outputs
+            .iter()
+            .map(|output| output.packets_dropped)
+            .sum();
         Self {
             target_os: std::env::consts::OS.into(),
             target_arch: std::env::consts::ARCH.into(),
@@ -93,6 +128,11 @@ impl UiSnapshot {
             active_canvas: snapshot.active_canvas,
             mock_enabled: snapshot.mock_enabled,
             modules: snapshot.modules,
+            layout: snapshot.layout,
+            canvases: snapshot.canvases,
+            selected_widget: snapshot.selected_widget,
+            outputs_streaming: snapshot.telemetry.streaming,
+            packets_dropped,
         }
     }
 
@@ -186,6 +226,19 @@ impl UiModel {
             }
             UiEvent::SaveLayout => Ok(Some(UiCommand::PersistLayout)),
             UiEvent::Quit => Ok(Some(UiCommand::Close)),
+            // Editing events belong to the `UiCore` studio state, not to this
+            // lightweight scene model.
+            UiEvent::SelectCanvas(_)
+            | UiEvent::ToggleDither
+            | UiEvent::ToggleNoise
+            | UiEvent::ToggleMock
+            | UiEvent::AddWidget(_)
+            | UiEvent::SelectModule(_)
+            | UiEvent::SelectWidget(_)
+            | UiEvent::BeginDrag { .. }
+            | UiEvent::DragTo { .. }
+            | UiEvent::EndDrag
+            | UiEvent::ResizeWidget { .. } => Ok(None),
         }
     }
 
@@ -220,6 +273,11 @@ impl UiModel {
             active_canvas: 1,
             mock_enabled: false,
             modules: Vec::new(),
+            layout: WidgetLayout::new(),
+            canvases: Vec::new(),
+            selected_widget: None,
+            outputs_streaming: false,
+            packets_dropped: 0,
         }
     }
 

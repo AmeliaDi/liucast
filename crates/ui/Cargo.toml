@@ -6,8 +6,10 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+liucast-control = { path = "../control" }
 liucast-core = { path = "../core" }
 liucast-ui-core = { path = "../ui-core" }
+liucast-widget = { path = "../widget" }
 
 [lib]
 name = "liucast_ui"

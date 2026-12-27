@@ -1,6 +1,8 @@
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 
-use super::{render_snapshot, NATIVE_HEIGHT, NATIVE_WIDTH};
+use super::interaction::{Interaction, Key};
+use super::{render_ui, HitMap, NATIVE_HEIGHT, NATIVE_WIDTH};
 use crate::{UiError, UiEvent, UiSnapshot};
 
 #[cfg_attr(not(target_env = "musl"), link(name = "dl"))]
@@ -55,6 +57,29 @@ type Display = c_void;
 type Window = c_ulong;
 type Atom = c_ulong;
 type Gc = *mut c_void;
+type KeySym = c_ulong;
+
+#[repr(C)]
+struct SizeHints {
+    flags: c_long,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    min_width: c_int,
+    min_height: c_int,
+    max_width: c_int,
+    max_height: c_int,
+    width_inc: c_int,
+    height_inc: c_int,
+    min_aspect_x: c_int,
+    min_aspect_y: c_int,
+    max_aspect_x: c_int,
+    max_aspect_y: c_int,
+    base_width: c_int,
+    base_height: c_int,
+    win_gravity: c_int,
+}
 
 #[allow(dead_code)]
 struct Api {
@@ -77,6 +102,8 @@ struct Api {
     store_name: unsafe extern "C" fn(*mut Display, Window, *const c_char) -> c_int,
     intern_atom: unsafe extern "C" fn(*mut Display, *const c_char, c_int) -> Atom,
     set_wm_protocols: unsafe extern "C" fn(*mut Display, Window, *mut Atom, c_int) -> c_int,
+    set_wm_normal_hints: unsafe extern "C" fn(*mut Display, Window, *mut SizeHints) -> c_int,
+    lookup_keysym: unsafe extern "C" fn(*const XEvent, c_int) -> KeySym,
     pending: unsafe extern "C" fn(*mut Display) -> c_int,
     next_event: unsafe extern "C" fn(*mut Display, *mut c_void) -> c_int,
     flush: unsafe extern "C" fn(*mut Display) -> c_int,
@@ -84,6 +111,7 @@ struct Api {
     default_depth: unsafe extern "C" fn(*mut Display, c_int) -> c_int,
     create_gc: unsafe extern "C" fn(*mut Display, Window, c_ulong, *mut c_void) -> Gc,
     free_gc: unsafe extern "C" fn(*mut Display, Gc) -> c_int,
+    #[allow(clippy::type_complexity)]
     create_image: unsafe extern "C" fn(
         *mut Display,
         *mut c_void,
@@ -125,6 +153,8 @@ impl Api {
             store_name: library.symbol(c"XStoreName")?,
             intern_atom: library.symbol(c"XInternAtom")?,
             set_wm_protocols: library.symbol(c"XSetWMProtocols")?,
+            set_wm_normal_hints: library.symbol(c"XSetWMNormalHints")?,
+            lookup_keysym: library.symbol(c"XLookupKeysym")?,
             pending: library.symbol(c"XPending")?,
             next_event: library.symbol(c"XNextEvent")?,
             flush: library.symbol(c"XFlush")?,
@@ -163,12 +193,48 @@ struct ClientMessage {
     data: ClientData,
 }
 
+/// Shared prefix of `XKeyEvent`, `XButtonEvent` and `XMotionEvent`: Xlib puts
+/// the pointer coordinates at the same offset in all three.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InputEvent {
+    kind: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    window: Window,
+    root: Window,
+    subwindow: Window,
+    time: c_ulong,
+    x: c_int,
+    y: c_int,
+    x_root: c_int,
+    y_root: c_int,
+    state: c_uint,
+}
+
 #[repr(C)]
 union XEvent {
     kind: c_int,
     client: ClientMessage,
+    input: InputEvent,
     padding: [c_long; 24],
 }
+
+const KEY_PRESS: c_int = 2;
+const BUTTON_PRESS: c_int = 4;
+const BUTTON_RELEASE: c_int = 5;
+const MOTION_NOTIFY: c_int = 6;
+const EXPOSE: c_int = 12;
+const CONFIGURE_NOTIFY: c_int = 22;
+const CLIENT_MESSAGE: c_int = 33;
+
+const KEY_PRESS_MASK: c_long = 1 << 0;
+const BUTTON_PRESS_MASK: c_long = 1 << 2;
+const BUTTON_RELEASE_MASK: c_long = 1 << 3;
+const POINTER_MOTION_MASK: c_long = 1 << 6;
+const EXPOSURE_MASK: c_long = 1 << 15;
+const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
 
 pub(super) struct X11Backend {
     api: Api,
@@ -178,6 +244,10 @@ pub(super) struct X11Backend {
     image: *mut c_void,
     pixels: *mut u32,
     wm_delete: Atom,
+    hitmap: HitMap,
+    interaction: Interaction,
+    events: VecDeque<UiEvent>,
+    last_title: String,
 }
 
 impl X11Backend {
@@ -199,6 +269,10 @@ impl X11Backend {
             image: std::ptr::null_mut(),
             pixels: std::ptr::null_mut(),
             wm_delete: 0,
+            hitmap: HitMap::default(),
+            interaction: Interaction::new(),
+            events: VecDeque::new(),
+            last_title: String::new(),
         };
         // SAFETY: all calls use the opened display and valid dimensions.
         unsafe {
@@ -218,7 +292,39 @@ impl X11Backend {
             if backend.window == 0 {
                 return Err(UiError::Unsupported("X11 window creation failed"));
             }
-            (backend.api.select_input)(display, backend.window, (1 << 0) | (1 << 15) | (1 << 17));
+            (backend.api.select_input)(
+                display,
+                backend.window,
+                KEY_PRESS_MASK
+                    | BUTTON_PRESS_MASK
+                    | BUTTON_RELEASE_MASK
+                    | POINTER_MOTION_MASK
+                    | EXPOSURE_MASK
+                    | STRUCTURE_NOTIFY_MASK,
+            );
+            // A fixed-size window keeps the software framebuffer 1:1 with the
+            // client area; without hints a window manager could resize it.
+            let mut hints = SizeHints {
+                flags: (1 << 4) | (1 << 5), // PMinSize | PMaxSize
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                min_width: NATIVE_WIDTH as c_int,
+                min_height: NATIVE_HEIGHT as c_int,
+                max_width: NATIVE_WIDTH as c_int,
+                max_height: NATIVE_HEIGHT as c_int,
+                width_inc: 0,
+                height_inc: 0,
+                min_aspect_x: 0,
+                min_aspect_y: 0,
+                max_aspect_x: 0,
+                max_aspect_y: 0,
+                base_width: 0,
+                base_height: 0,
+                win_gravity: 0,
+            };
+            (backend.api.set_wm_normal_hints)(display, backend.window, &mut hints);
             let title = c"LiuCast - local studio";
             (backend.api.store_name)(display, backend.window, title.as_ptr());
             backend.wm_delete = (backend.api.intern_atom)(display, c"WM_DELETE_WINDOW".as_ptr(), 0);
@@ -259,6 +365,10 @@ impl X11Backend {
         Ok(backend)
     }
 
+    pub(super) fn take_redraw(&mut self) -> bool {
+        self.interaction.take_redraw()
+    }
+
     pub(super) fn poll_event(&mut self) -> Result<Option<UiEvent>, UiError> {
         // SAFETY: XEvent has the 24-long Xlib ABI size on x86_64/aarch64.
         unsafe {
@@ -266,22 +376,50 @@ impl X11Backend {
                 let mut event = XEvent { padding: [0; 24] };
                 (self.api.next_event)(self.display, (&mut event as *mut XEvent).cast());
                 match event.kind {
-                    2 | 17 => return Ok(Some(UiEvent::Quit)),
-                    33 => {
+                    KEY_PRESS => {
+                        // SAFETY: event is a KeyPress with the standard XKeyEvent layout.
+                        let keysym = (self.api.lookup_keysym)(&event, 0);
+                        if let Some(key) = Key::from_x11_keysym(keysym) {
+                            self.interaction.key(key, &mut self.events);
+                        }
+                    }
+                    BUTTON_PRESS => {
+                        let input = event.input;
+                        self.interaction.pointer_down(
+                            &self.hitmap,
+                            input.x,
+                            input.y,
+                            &mut self.events,
+                        );
+                    }
+                    BUTTON_RELEASE => self.interaction.pointer_up(&mut self.events),
+                    MOTION_NOTIFY => {
+                        let input = event.input;
+                        self.interaction.pointer_move(
+                            &self.hitmap,
+                            input.x,
+                            input.y,
+                            &mut self.events,
+                        );
+                    }
+                    EXPOSE | CONFIGURE_NOTIFY => self.interaction.request_redraw(),
+                    CLIENT_MESSAGE => {
                         let client = event.client;
                         if client.data.longs[0] as Atom == self.wm_delete {
-                            return Ok(Some(UiEvent::Quit));
+                            self.events.push_back(UiEvent::Quit);
                         }
                     }
                     _ => {}
                 }
             }
         }
-        Ok(None)
+        Ok(self.events.pop_front())
     }
 
     pub(super) fn present(&mut self, snapshot: &UiSnapshot) -> Result<(), UiError> {
-        let pixels = render_snapshot(snapshot);
+        let rendered = render_ui(snapshot);
+        self.hitmap = rendered.hitmap;
+        self.interaction.sync(snapshot.recording);
         let title = format!(
             "LiuCast | {} | NOISE {} | DITHER {} | MOCK {}",
             snapshot.status,
@@ -297,12 +435,20 @@ impl X11Backend {
             },
             if snapshot.mock_enabled { "ON" } else { "OFF" },
         );
-        let title = CString::new(title).unwrap_or_else(|_| c"LiuCast".to_owned());
         // SAFETY: the XImage owns a malloc allocation of exactly this size;
         // X11 copies the framebuffer during XPutImage.
         unsafe {
-            std::ptr::copy_nonoverlapping(pixels.as_ptr(), self.pixels, pixels.len());
-            (self.api.store_name)(self.display, self.window, title.as_ptr());
+            std::ptr::copy_nonoverlapping(
+                rendered.pixels.as_ptr(),
+                self.pixels,
+                rendered.pixels.len(),
+            );
+            if title != self.last_title {
+                if let Ok(c_string) = CString::new(title.as_str()) {
+                    (self.api.store_name)(self.display, self.window, c_string.as_ptr());
+                    self.last_title = title;
+                }
+            }
             (self.api.put_image)(
                 self.display,
                 self.window,
@@ -317,6 +463,7 @@ impl X11Backend {
             );
             (self.api.flush)(self.display);
         }
+        self.interaction.take_redraw();
         Ok(())
     }
 }

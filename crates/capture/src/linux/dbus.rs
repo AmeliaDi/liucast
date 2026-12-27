@@ -982,6 +982,15 @@ pub(crate) struct PortalResults {
     pub streams: Vec<PortalStream>,
 }
 
+fn restore_token_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
+        })?;
+    Some(base.join("liucast").join("portal-restore-token"))
+}
+
 /// Owns the D-Bus connection for the lifetime of a portal screencast session.
 pub(crate) struct PortalSession {
     _connection: DbusConnection,
@@ -1001,14 +1010,36 @@ impl PortalSession {
             CaptureError::Backend("portal CreateSession response has no session_handle".into())
         })?;
         let select_token = format!("liucast_select_{suffix}");
-        let restore_token = std::env::var("LIOCAST_PORTAL_RESTORE_TOKEN").ok();
-        connection.select_sources(
+        // A saved restore token lets the compositor re-approve the same source
+        // without asking the user again; fresh sessions persist the new one.
+        let restore_token = std::env::var("LIOCAST_PORTAL_RESTORE_TOKEN")
+            .ok()
+            .or_else(|| {
+                restore_token_path()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+            });
+        let selected = connection.select_sources(
             &session_handle,
             &select_token,
             restore_token.as_deref().filter(|value| !value.is_empty()),
         )?;
         let start_token = format!("liucast_start_{suffix}");
         let started = connection.start(&session_handle, &start_token)?;
+        if let Some(token) = started
+            .restore_token
+            .as_deref()
+            .or(selected.restore_token.as_deref())
+            .filter(|value| !value.is_empty())
+        {
+            if let Some(path) = restore_token_path() {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&path, token);
+            }
+        }
         let stream = started
             .streams
             .into_iter()

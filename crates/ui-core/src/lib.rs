@@ -218,6 +218,78 @@ impl UiCore {
         Ok(self.canvas.save_json()?)
     }
 
+    /// Replaces the in-memory widget layout with a saved JSON layout and
+    /// re-registers one controller source per widget so drag/resize keep
+    /// working on reloaded designs.
+    pub fn load_layout(&mut self, text: &str) -> Result<(), UiCoreError> {
+        let canvas = WidgetCanvas::load_json(self.canvases.clone(), text)?;
+        self.next_widget_id = canvas
+            .layout()
+            .widgets
+            .iter()
+            .map(|widget| widget.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.selected_widget = None;
+        let active = self.active_canvas_spec()?.clone();
+        for widget in &canvas.layout().widgets {
+            if self
+                .controller
+                .profile()
+                .active_scene()
+                .and_then(|scene| scene.source(widget.id))
+                .is_some()
+            {
+                continue;
+            }
+            let source_kind = match widget.kind {
+                WidgetKind::Camera => SourceKind::Camera,
+                WidgetKind::Text => SourceKind::Text,
+                WidgetKind::Image => SourceKind::Image,
+                _ => SourceKind::Browser,
+            };
+            let mut source = Source::new(widget.id, widget_kind_name(widget.kind), source_kind);
+            if let Some(placement) = widget.placement(active.id) {
+                source.rect = Rect::new(
+                    placement.rect.x * f64::from(active.width),
+                    placement.rect.y * f64::from(active.height),
+                    placement.rect.width * f64::from(active.width),
+                    placement.rect.height * f64::from(active.height),
+                );
+            }
+            self.controller.add_source(source)?;
+        }
+        self.canvas = canvas;
+        self.status = format!(
+            "layout cargado: {} widgets",
+            self.canvas.layout().widgets.len()
+        );
+        Ok(())
+    }
+
+    /// Updates the free-form status line shown by native shells.
+    pub fn set_status(&mut self, status: impl Into<String>) {
+        self.status = status.into();
+    }
+
+    /// Clears the recording flag after the host reports that local recording
+    /// ended on its own, was cancelled, or could not start.
+    pub fn report_recording_end(&mut self, status: impl Into<String>) {
+        self.recording = false;
+        self.status = status.into();
+    }
+
+    /// Marks an existing widget as the selected one (used by the resize grip,
+    /// which does not start a drag).
+    pub fn select_widget(&mut self, widget: u64) -> Result<(), UiCoreError> {
+        if self.canvas.layout().widget(widget).is_none() {
+            return Err(UiCoreError::InvalidState("widget not found".into()));
+        }
+        self.selected_widget = Some(widget);
+        Ok(())
+    }
+
     pub fn select_canvas(&mut self, id: CanvasId) -> Result<(), UiCoreError> {
         if !self.canvases.iter().any(|canvas| canvas.id == id) {
             return Err(UiCoreError::InvalidState("canvas not found".into()));
@@ -522,6 +594,30 @@ mod tests {
                 .state,
             UiModuleState::Unavailable
         );
+    }
+
+    #[test]
+    fn layouts_round_trip_through_json_and_restore_widget_ids() {
+        let mut core = UiCore::default();
+        let first = core.add_widget(WidgetKind::Camera).unwrap();
+        let second = core.add_widget(WidgetKind::Chat).unwrap();
+        let saved = core.save_layout().unwrap();
+
+        let mut reloaded = UiCore::default();
+        reloaded.load_layout(&saved).unwrap();
+        assert_eq!(reloaded.snapshot().layout.widgets.len(), 2);
+        assert!(reloaded.snapshot().layout.widget(first).is_some());
+        let next = reloaded.add_widget(WidgetKind::Text).unwrap();
+        assert_eq!(next, second + 1);
+        assert!(reloaded
+            .controller()
+            .profile()
+            .active_scene()
+            .and_then(|scene| scene.source(first))
+            .is_some());
+        assert!(reloaded.load_layout("not json").is_err());
+        reloaded.select_widget(first).unwrap();
+        assert_eq!(reloaded.snapshot().selected_widget, Some(first));
     }
 
     #[test]

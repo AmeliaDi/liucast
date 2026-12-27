@@ -25,7 +25,7 @@ use liucast_platform::{
 use liucast_replay::{PacketRingBuffer, ReplayConfig};
 use liucast_secrets::SystemSecretStore;
 use liucast_ui::{NativeBackend, NativeBackendKind, UiBackend, UiEvent, UiSnapshot};
-use liucast_ui_core::{UiCore, UiCoreEvent};
+use liucast_ui_core::{UiCore, UiCoreCommand, UiCoreEvent};
 use liucast_widget::{
     Anchor, CanvasSpec, EventSource, EventTopic, MockConnector, NormalizedRect, Widget,
     WidgetCanvas, WidgetConfig, WidgetKind, WidgetLayout, WidgetPlacement,
@@ -134,8 +134,8 @@ Usage:\n\
                                  (--code CODE --verifier V | --refresh-token R)\n\
                                  Exchange tokens over verified TLS into keyring\n\
   liucast ui [--headless] [--mock]\n\
-                                 Open the minimal native X11/Win32 UI; without a\n\
-                                 display it falls back to a headless snapshot\n\
+                                 Open the native X11/Win32 studio UI (drag/resize widgets,
+                                 F1 saves layout, F5/GRABAR records a real MKV);\n\
   liucast --version             Print version\n\
   liucast --help                Print this help\n\
 \n\
@@ -1664,6 +1664,306 @@ fn temporary_output() -> PathBuf {
     ))
 }
 
+fn ui_layout_path() -> PathBuf {
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .unwrap_or_else(env::temp_dir);
+    base.join("liucast").join("layout.json")
+}
+
+#[cfg(target_os = "linux")]
+fn ui_recordings_dir() -> PathBuf {
+    if let Some(home) = env::var_os("HOME") {
+        let videos = PathBuf::from(home).join("Videos");
+        if videos.is_dir() {
+            return videos;
+        }
+        return env::temp_dir();
+    }
+    env::temp_dir()
+}
+
+/// Local recording controlled from the native UI. The pipeline runs on its
+/// own thread (`record_live`) and the UI polls it without blocking.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct UiRecording {
+    handle: Option<record_live::RecordLiveHandle>,
+    started: Option<Instant>,
+    last_tick: Option<Instant>,
+    cancel_requested: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl UiRecording {
+    fn start(&mut self, core: &mut UiCore) -> bool {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let output = ui_recordings_dir().join(format!("liucast-{secs}.mkv"));
+        let arguments = vec![
+            "--output".to_string(),
+            output.display().to_string(),
+            "--duration-ms".to_string(),
+            "86400000".to_string(),
+            "--fps".to_string(),
+            "30".to_string(),
+            "--bitrate".to_string(),
+            "6000".to_string(),
+            "--video-source".to_string(),
+            "auto".to_string(),
+        ];
+        match record_live::RecordLiveHandle::start(&arguments) {
+            Ok(handle) => {
+                core.set_status(format!(
+                    "grabando -> {} | acepta el dialogo de captura si aparece",
+                    handle.output().display()
+                ));
+                self.handle = Some(handle);
+                self.started = Some(Instant::now());
+                self.last_tick = Some(Instant::now());
+                self.cancel_requested = false;
+                true
+            }
+            Err(error) => {
+                core.report_recording_end(format!("no se pudo iniciar la grabacion: {error}"));
+                false
+            }
+        }
+    }
+
+    fn request_stop(&mut self, core: &mut UiCore) {
+        if let Some(handle) = &self.handle {
+            handle.cancel();
+            self.cancel_requested = true;
+            core.set_status(format!(
+                "finalizando grabacion -> {}",
+                handle.output().display()
+            ));
+        }
+    }
+
+    /// Progresses the recorder; returns true when the UI should repaint.
+    fn poll(&mut self, core: &mut UiCore) -> bool {
+        let finished = self.handle.as_mut().and_then(|handle| handle.try_finish());
+        if let Some(result) = finished {
+            self.handle = None;
+            self.cancel_requested = false;
+            let status = match result {
+                Ok(message) => message,
+                Err(error) => format!("grabacion terminada con error: {error}"),
+            };
+            core.report_recording_end(status);
+            return true;
+        }
+        let Some(handle) = &self.handle else {
+            return false;
+        };
+        if self.cancel_requested {
+            return false;
+        }
+        if self
+            .last_tick
+            .is_some_and(|tick| tick.elapsed() >= Duration::from_secs(1))
+        {
+            self.last_tick = Some(Instant::now());
+            let elapsed = self
+                .started
+                .map(|since| since.elapsed().as_secs())
+                .unwrap_or(0);
+            core.set_status(format!(
+                "grabando {}s -> {} | F5 o DETENER para parar",
+                elapsed,
+                handle.output().display()
+            ));
+            return true;
+        }
+        false
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(handle) = &self.handle {
+            handle.cancel();
+        }
+        // Wait briefly for the pipeline to finalize the MKV; if the portal
+        // permission dialog is still pending, detach so quitting never hangs.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if self
+                .handle
+                .as_mut()
+                .and_then(|handle| handle.try_finish())
+                .is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.handle = None;
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct UiRecording;
+
+#[cfg(not(target_os = "linux"))]
+impl UiRecording {
+    fn new() -> Self {
+        Self
+    }
+
+    fn start(&mut self, core: &mut UiCore) -> bool {
+        core.report_recording_end("grabacion local solo disponible en Linux en esta version");
+        false
+    }
+
+    fn request_stop(&mut self, _core: &mut UiCore) {}
+
+    fn poll(&mut self, _core: &mut UiCore) -> bool {
+        false
+    }
+
+    fn shutdown(&mut self) {}
+}
+
+fn new_ui_recording() -> UiRecording {
+    #[cfg(target_os = "linux")]
+    {
+        UiRecording::default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        UiRecording::new()
+    }
+}
+
+fn apply_core_event(core: &mut UiCore, event: UiCoreEvent) {
+    if let Err(error) = core.apply(event) {
+        core.set_status(error.to_string());
+    }
+}
+
+fn save_ui_layout(core: &mut UiCore, path: &PathBuf) {
+    match core.save_layout() {
+        Ok(text) => {
+            if let Some(parent) = path.parent() {
+                if let Err(error) = std::fs::create_dir_all(parent) {
+                    core.set_status(format!("no se pudo crear {}: {error}", parent.display()));
+                    return;
+                }
+            }
+            match std::fs::write(path, text) {
+                Ok(()) => core.set_status(format!("diseno guardado: {}", path.display())),
+                Err(error) => {
+                    core.set_status(format!("no se pudo guardar {}: {error}", path.display()))
+                }
+            }
+        }
+        Err(error) => core.set_status(format!("no se pudo serializar el diseno: {error}")),
+    }
+}
+
+fn load_ui_layout(core: &mut UiCore, path: &PathBuf) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match core.load_layout(&text) {
+            Ok(()) => {
+                core.set_status(format!(
+                    "diseno cargado: {} ({} widgets)",
+                    path.display(),
+                    core.snapshot().layout.widgets.len()
+                ));
+            }
+            Err(error) => {
+                core.set_status(format!(
+                    "layout guardado invalido, uso diseno demo: {error}"
+                ));
+                load_demo_layout(core);
+            }
+        },
+        Err(_) => load_demo_layout(core),
+    }
+}
+
+fn load_demo_layout(core: &mut UiCore) {
+    if let Ok(canvas) = WidgetCanvas::new(demo_layout(), demo_canvases()) {
+        if let Ok(text) = canvas.save_json() {
+            if let Ok(()) = core.load_layout(&text) {
+                core.set_status("listo: pulsa GRABAR o F5 (demo de 3 widgets)");
+            }
+        }
+    }
+}
+
+fn apply_ui_event(
+    core: &mut UiCore,
+    recording: &mut UiRecording,
+    layout_path: &PathBuf,
+    event: UiEvent,
+    quit: &mut bool,
+) {
+    match event {
+        UiEvent::Quit => *quit = true,
+        UiEvent::SelectScene(id) => apply_core_event(core, UiCoreEvent::SelectScene(id)),
+        UiEvent::SelectCanvas(id) => apply_core_event(core, UiCoreEvent::SelectCanvas(id)),
+        UiEvent::SelectWidget(id) => {
+            if let Err(error) = core.select_widget(id) {
+                core.set_status(error.to_string());
+            }
+        }
+        UiEvent::ToggleDither => {
+            let enabled = !core.snapshot().chrome.dither_enabled;
+            apply_core_event(core, UiCoreEvent::SetDither(enabled));
+            core.set_status(format!("trama {}", if enabled { "ON" } else { "OFF" }));
+        }
+        UiEvent::ToggleNoise => {
+            let enabled = !core.snapshot().chrome.noise_enabled;
+            apply_core_event(core, UiCoreEvent::SetNoise(enabled));
+            core.set_status(format!("ruido {}", if enabled { "ON" } else { "OFF" }));
+        }
+        UiEvent::ToggleMock => {
+            let enabled = !core.snapshot().mock_enabled;
+            apply_core_event(core, UiCoreEvent::SetMock(enabled));
+        }
+        UiEvent::AddWidget(kind) => apply_core_event(core, UiCoreEvent::AddWidget(kind)),
+        UiEvent::SelectModule(kind) => apply_core_event(core, UiCoreEvent::SelectModule(kind)),
+        UiEvent::BeginDrag { widget, x, y } => {
+            apply_core_event(core, UiCoreEvent::BeginDrag { widget, x, y });
+        }
+        UiEvent::DragTo { x, y } => apply_core_event(core, UiCoreEvent::DragTo { x, y }),
+        UiEvent::EndDrag => apply_core_event(core, UiCoreEvent::EndDrag),
+        UiEvent::ResizeWidget {
+            widget,
+            width,
+            height,
+        } => apply_core_event(
+            core,
+            UiCoreEvent::ResizeWidget {
+                widget,
+                width,
+                height,
+            },
+        ),
+        UiEvent::SaveLayout => save_ui_layout(core, layout_path),
+        UiEvent::StartRecording => match core.apply(UiCoreEvent::StartRecording) {
+            Ok(Some(UiCoreCommand::BeginRecording)) => {
+                recording.start(core);
+            }
+            Ok(_) => {}
+            Err(error) => core.set_status(error.to_string()),
+        },
+        UiEvent::StopRecording => match core.apply(UiCoreEvent::StopRecording) {
+            Ok(Some(UiCoreCommand::FinishRecording)) => recording.request_stop(core),
+            Ok(_) => {}
+            Err(error) => core.set_status(error.to_string()),
+        },
+        UiEvent::MoveSource { .. }
+        | UiEvent::ResizeSource { .. }
+        | UiEvent::SetSourceVisible { .. } => {}
+    }
+}
+
 fn ui_command(arguments: &[String]) -> Result<(), String> {
     let mut headless = false;
     let mut mock = false;
@@ -1706,34 +2006,54 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
         println!("ui: headless snapshot presented; no window or network session opened");
         return Ok(());
     }
-    loop {
-        backend
-            .present(&UiSnapshot::from_core(&core))
-            .map_err(|error| error.to_string())?;
-        match backend.poll_event().map_err(|error| error.to_string())? {
-            Some(UiEvent::Quit) => break,
-            Some(UiEvent::SelectScene(id)) => {
-                let _ = core
-                    .apply(UiCoreEvent::SelectScene(id))
-                    .map_err(|error| error.to_string())?;
-            }
-            Some(UiEvent::StartRecording) => {
-                let _ = core
-                    .apply(UiCoreEvent::StartRecording)
-                    .map_err(|error| error.to_string())?;
-            }
-            Some(UiEvent::StopRecording) => {
-                let _ = core
-                    .apply(UiCoreEvent::StopRecording)
-                    .map_err(|error| error.to_string())?;
-            }
-            Some(_) => {
-                return Err("minimal native backend does not emit editing events yet".into());
-            }
-            None => {}
+
+    let layout_path = ui_layout_path();
+    load_ui_layout(&mut core, &layout_path);
+    println!(
+        "ui: layout={} (F1 guarda, F2 trama, F3 ruido, F4 mock, F5 grabar, 1/2 lienzo, Esc salir)",
+        layout_path.display()
+    );
+    let mut recording = new_ui_recording();
+    let mut quit = false;
+    let mut redraw = true;
+    while !quit {
+        if redraw || backend.wants_redraw() {
+            backend
+                .present(&UiSnapshot::from_core(&core))
+                .map_err(|error| error.to_string())?;
+            redraw = false;
         }
-        std::thread::sleep(Duration::from_millis(8));
+        let mut event = backend.poll_event().map_err(|error| error.to_string())?;
+        let had_event = event.is_some();
+        while let Some(next_event) = event {
+            apply_ui_event(
+                &mut core,
+                &mut recording,
+                &layout_path,
+                next_event,
+                &mut quit,
+            );
+            if quit {
+                break;
+            }
+            event = backend.poll_event().map_err(|error| error.to_string())?;
+        }
+        if had_event {
+            redraw = true;
+        }
+        if recording.poll(&mut core) {
+            redraw = true;
+        }
+        if !had_event && !redraw {
+            // Idle: low-frequency polling keeps CPU near zero while the
+            // recorder thread and the window server stay responsive.
+            std::thread::sleep(Duration::from_millis(12));
+        }
     }
+    if core.snapshot().recording {
+        let _ = core.apply(UiCoreEvent::StopRecording);
+    }
+    recording.shutdown();
     Ok(())
 }
 
@@ -1746,6 +2066,63 @@ mod tests {
         assert!(run(vec!["--help".into()]).is_ok());
         assert!(run(vec!["--version".into()]).is_ok());
         assert!(run(vec!["not-a-command".into()]).is_err());
+    }
+
+    #[test]
+    fn ui_layout_round_trips_through_the_config_file() {
+        let path = temporary_output().with_extension("json");
+        let mut core = UiCore::default();
+        let id = core.add_widget(WidgetKind::Camera).unwrap();
+        assert!(id > 0);
+        save_ui_layout(&mut core, &path);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("camera"));
+
+        let mut restored = UiCore::default();
+        load_ui_layout(&mut restored, &path);
+        let widgets = restored.snapshot().layout.widgets;
+        assert_eq!(widgets.len(), 1);
+        assert_eq!(widgets[0].kind, WidgetKind::Camera);
+        // Adding another widget after a reload must not reuse the loaded ID.
+        let next = restored.add_widget(WidgetKind::Text).unwrap();
+        assert!(next > id);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ui_events_toggle_chrome_canvas_and_widgets() {
+        let mut core = UiCore::default();
+        let mut recording = new_ui_recording();
+        let path = temporary_output().with_extension("json");
+        let mut quit = false;
+        let initial_dither = core.snapshot().chrome.dither_enabled;
+        apply_ui_event(
+            &mut core,
+            &mut recording,
+            &path,
+            UiEvent::ToggleDither,
+            &mut quit,
+        );
+        assert_eq!(core.snapshot().chrome.dither_enabled, !initial_dither);
+        apply_ui_event(
+            &mut core,
+            &mut recording,
+            &path,
+            UiEvent::SelectCanvas(2),
+            &mut quit,
+        );
+        assert_eq!(core.snapshot().active_canvas, 2);
+        apply_ui_event(
+            &mut core,
+            &mut recording,
+            &path,
+            UiEvent::AddWidget(WidgetKind::Alert),
+            &mut quit,
+        );
+        assert_eq!(core.snapshot().layout.widgets.len(), 1);
+        apply_ui_event(&mut core, &mut recording, &path, UiEvent::Quit, &mut quit);
+        assert!(quit);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

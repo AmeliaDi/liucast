@@ -572,6 +572,76 @@ impl ProcessSampler {
 pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
     let options = parse_record_live_options(arguments)?;
     let output = options.output.clone().unwrap_or_else(temporary_output_path);
+    let cancel = Arc::new(AtomicBool::new(false));
+    run_pipeline(&options, &output, &cancel).map(|_| ())
+}
+
+/// Background recording session started from the native UI. `start` validates
+/// the CLI-style options and spawns the capture/encode pipeline; the UI keeps
+/// polling `try_finish` until the session ends or calls `stop` to finalize the
+/// MKV early.
+pub(crate) struct RecordLiveHandle {
+    cancel: Arc<AtomicBool>,
+    output: PathBuf,
+    join: Option<JoinHandle<Result<String, String>>>,
+}
+
+impl RecordLiveHandle {
+    pub(crate) fn start(arguments: &[String]) -> Result<Self, String> {
+        let options = parse_record_live_options(arguments)?;
+        let output = options.output.clone().unwrap_or_else(temporary_output_path);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_cancel = Arc::clone(&cancel);
+        let thread_output = output.clone();
+        let join = thread::Builder::new()
+            .name("liucast-record-live".into())
+            .spawn(move || {
+                let result = run_pipeline(&options, &thread_output, &thread_cancel);
+                match result {
+                    Err(_) if thread_cancel.load(Ordering::Acquire) => Ok(format!(
+                        "grabacion cancelada antes de completar: {}",
+                        thread_output.display()
+                    )),
+                    other => other,
+                }
+            })
+            .map_err(|error| format!("spawn recorder thread: {error}"))?;
+        Ok(Self {
+            cancel,
+            output,
+            join: Some(join),
+        })
+    }
+
+    pub(crate) fn output(&self) -> &std::path::Path {
+        &self.output
+    }
+
+    /// Requests an early stop. The pipeline finalizes the MKV on its own
+    /// thread; poll `try_finish` (or call `stop`) to collect the result.
+    pub(crate) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    /// Returns `Some(result)` once the pipeline thread has finished.
+    pub(crate) fn try_finish(&mut self) -> Option<Result<String, String>> {
+        if !self.join.as_ref()?.is_finished() {
+            return None;
+        }
+        let join = self.join.take()?;
+        Some(
+            join.join()
+                .unwrap_or_else(|_| Err("recorder thread panicked".into())),
+        )
+    }
+}
+
+fn run_pipeline(
+    options: &RecordLiveOptions,
+    output: &PathBuf,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String, String> {
+    let expected_output = output.clone();
 
     let capture_registry = CaptureRegistry::platform();
     let video_kind = choose_video_backend(&capture_registry, &options.video_source)?;
@@ -595,10 +665,12 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
     // Fetch the first real frame to learn negotiated dimensions/format.
     let first_deadline = Instant::now() + Duration::from_secs(10);
     let first_frame = loop {
-        assert!(
-            Instant::now() < first_deadline,
-            "video capture startup timed out"
-        );
+        if Instant::now() >= first_deadline {
+            return Err("video capture startup timed out".into());
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled before first video frame".into());
+        }
         match video_source.next_frame() {
             Ok(frame) => break frame,
             Err(CaptureError::Timeout) => continue,
@@ -610,10 +682,12 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
         .unwrap_or_else(Instant::now);
     let first_audio_deadline = Instant::now() + Duration::from_secs(10);
     let first_audio = loop {
-        assert!(
-            Instant::now() < first_audio_deadline,
-            "audio capture startup timed out"
-        );
+        if Instant::now() >= first_audio_deadline {
+            return Err("audio capture startup timed out".into());
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled before first audio buffer".into());
+        }
         match audio_source.next_buffer() {
             Ok(buffer) => {
                 let start = audio_source
@@ -802,7 +876,10 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
 
     let mut sampler = ProcessSampler::new();
     let deadline = Instant::now() + options.duration;
-    while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
+    while Instant::now() < deadline
+        && !stop.load(Ordering::Acquire)
+        && !cancel.load(Ordering::Acquire)
+    {
         thread::sleep(Duration::from_millis(10));
         sampler.sample();
     }
@@ -843,7 +920,7 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
         return Err(format!("recording worker failed: {error}"));
     }
 
-    let bytes = std::fs::read(&output)
+    let bytes = std::fs::read(output)
         .map_err(|error| format!("read output {}: {error}", output.display()))?;
     let parsed = parse_mkv(&bytes).map_err(|error| format!("parse output MKV: {error}"))?;
     if parsed.tracks.len() != 2 {
@@ -964,8 +1041,13 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
         output_stats.resyncs,
         output_stats.reconnects
     );
-    println!("mkv: {}", output.display());
-    Ok(())
+    println!("mkv: {}", expected_output.display());
+    Ok(format!(
+        "grabacion guardada: {} ({:.1} MB, {:?})",
+        expected_output.display(),
+        summary.bytes_written as f64 / 1_048_576.0,
+        summary.duration
+    ))
 }
 
 #[cfg(test)]
@@ -994,6 +1076,12 @@ mod tests {
         assert!(parse_record_live_options(&["--duration-ms".into(), "0".into()]).is_err());
         assert!(parse_record_live_options(&["--width".into(), "640".into()]).is_err());
         assert!(parse_record_live_options(&["--output".into(), "clip.mp4".into()]).is_err());
+    }
+
+    #[test]
+    fn background_handle_rejects_invalid_options_without_spawning() {
+        assert!(RecordLiveHandle::start(&["--duration-ms".into(), "0".into()]).is_err());
+        assert!(RecordLiveHandle::start(&["--unknown".into(), "1".into()]).is_err());
     }
 
     #[test]

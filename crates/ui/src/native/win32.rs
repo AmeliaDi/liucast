@@ -1,7 +1,9 @@
+use std::collections::VecDeque;
 use std::ffi::{c_int, c_uint, c_void};
 use std::os::windows::ffi::OsStrExt;
 
-use super::{render_snapshot, NATIVE_HEIGHT, NATIVE_WIDTH};
+use super::interaction::{Interaction, Key};
+use super::{render_ui, HitMap, NATIVE_HEIGHT, NATIVE_WIDTH};
 use crate::{UiError, UiEvent, UiSnapshot};
 
 type Hwnd = *mut c_void;
@@ -66,10 +68,18 @@ struct BitmapInfo {
     colors: [Dword; 1],
 }
 
+const WM_DESTROY: Uint = 0x0002;
+const WM_CLOSE: Uint = 0x0010;
+const WM_KEYDOWN: Uint = 0x0100;
+const WM_LBUTTONDOWN: Uint = 0x0201;
+const WM_LBUTTONUP: Uint = 0x0202;
+const WM_MOUSEMOVE: Uint = 0x0200;
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn RegisterClassW(class: *const WndClassW) -> Word;
     fn UnregisterClassW(class_name: *const u16, instance: Hinstance) -> c_int;
+    #[allow(clippy::too_many_arguments)]
     fn CreateWindowExW(
         extended_style: Dword,
         class_name: *const u16,
@@ -101,10 +111,13 @@ unsafe extern "system" {
     fn GetDC(window: Hwnd) -> Hdc;
     fn ReleaseDC(window: Hwnd, dc: Hdc) -> c_int;
     fn SetWindowTextW(window: Hwnd, text: *const u16) -> c_int;
+    fn SetCapture(window: Hwnd) -> Hwnd;
+    fn ReleaseCapture() -> c_int;
 }
 
 #[link(name = "gdi32")]
 unsafe extern "system" {
+    #[allow(clippy::too_many_arguments)]
     fn StretchDIBits(
         dc: Hdc,
         x_destination: c_int,
@@ -127,27 +140,76 @@ unsafe extern "system" {
     fn GetModuleHandleW(module_name: *const u16) -> Hinstance;
 }
 
+// Pointer events are queued by `window_proc` and drained by `poll_event`,
+// since the window procedure cannot borrow the backend state.
+static mut INPUT_QUEUE: VecDeque<RawInput> = VecDeque::new();
+
+enum RawInput {
+    Key(usize),
+    PointerDown(i32, i32),
+    PointerMove(i32, i32),
+    PointerUp,
+}
+
+fn push_input(input: RawInput) {
+    // SAFETY: the UI loop is single threaded on Windows (PeekMessage and the
+    // user32 dispatcher run on the creating thread) so this static queue is
+    // only touched from that thread.
+    unsafe {
+        let queue = &mut *std::ptr::addr_of_mut!(INPUT_QUEUE);
+        if queue.len() >= 128 {
+            queue.pop_front();
+        }
+        queue.push_back(input);
+    }
+}
+
+fn pop_input() -> Option<RawInput> {
+    // SAFETY: see `push_input`.
+    unsafe {
+        let queue = &mut *std::ptr::addr_of_mut!(INPUT_QUEUE);
+        queue.pop_front()
+    }
+}
+
 unsafe extern "system" fn window_proc(
     window: Hwnd,
     message: Uint,
     w_param: Wparam,
     l_param: Lparam,
 ) -> Lresult {
-    const WM_CLOSE: Uint = 0x0010;
-    const WM_DESTROY: Uint = 0x0002;
-    const WM_KEYDOWN: Uint = 0x0100;
     unsafe {
         match message {
             WM_CLOSE => {
                 PostQuitMessage(0);
                 0
             }
-            WM_KEYDOWN if w_param == 27 => {
+            WM_DESTROY => {
                 PostQuitMessage(0);
                 0
             }
-            WM_DESTROY => {
-                PostQuitMessage(0);
+            WM_KEYDOWN => {
+                push_input(RawInput::Key(w_param));
+                0
+            }
+            WM_LBUTTONDOWN => {
+                SetCapture(window);
+                push_input(RawInput::PointerDown(
+                    (l_param & 0xffff) as i16 as i32,
+                    ((l_param >> 16) & 0xffff) as i16 as i32,
+                ));
+                0
+            }
+            WM_MOUSEMOVE => {
+                push_input(RawInput::PointerMove(
+                    (l_param & 0xffff) as i16 as i32,
+                    ((l_param >> 16) & 0xffff) as i16 as i32,
+                ));
+                0
+            }
+            WM_LBUTTONUP => {
+                ReleaseCapture();
+                push_input(RawInput::PointerUp);
                 0
             }
             _ => DefWindowProcW(window, message, w_param, l_param),
@@ -159,6 +221,9 @@ pub(super) struct Win32Backend {
     instance: Hinstance,
     window: Hwnd,
     class_name: Vec<u16>,
+    hitmap: HitMap,
+    interaction: Interaction,
+    events: VecDeque<UiEvent>,
 }
 
 impl Win32Backend {
@@ -197,6 +262,9 @@ impl Win32Backend {
                 instance,
                 window: std::ptr::null_mut(),
                 class_name,
+                hitmap: HitMap::default(),
+                interaction: Interaction::new(),
+                events: VecDeque::new(),
             };
             backend.window = CreateWindowExW(
                 0,
@@ -221,6 +289,10 @@ impl Win32Backend {
         }
     }
 
+    pub(super) fn take_redraw(&mut self) -> bool {
+        self.interaction.take_redraw()
+    }
+
     pub(super) fn poll_event(&mut self) -> Result<Option<UiEvent>, UiError> {
         // SAFETY: MSG is a plain C input/output structure; zero is a valid
         // initialization before PeekMessageW fills it.
@@ -228,17 +300,39 @@ impl Win32Backend {
             let mut message: Msg = std::mem::zeroed();
             while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, 1) != 0 {
                 if message.message == 0x0012 {
-                    return Ok(Some(UiEvent::Quit));
+                    self.events.push_back(UiEvent::Quit);
+                    continue;
                 }
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
         }
-        Ok(None)
+        while let Some(input) = pop_input() {
+            match input {
+                RawInput::Key(vk) => {
+                    if let Some(key) = Key::from_win32_vk(vk) {
+                        self.interaction.key(key, &mut self.events);
+                    }
+                }
+                RawInput::PointerDown(x, y) => {
+                    self.interaction
+                        .pointer_down(&self.hitmap, x, y, &mut self.events)
+                }
+                RawInput::PointerMove(x, y) => {
+                    self.interaction
+                        .pointer_move(&self.hitmap, x, y, &mut self.events)
+                }
+                RawInput::PointerUp => self.interaction.pointer_up(&mut self.events),
+            }
+        }
+        Ok(self.events.pop_front())
     }
 
     pub(super) fn present(&mut self, snapshot: &UiSnapshot) -> Result<(), UiError> {
-        let pixels = render_snapshot(snapshot);
+        let rendered = render_ui(snapshot);
+        let pixels = rendered.pixels;
+        self.hitmap = rendered.hitmap;
+        self.interaction.sync(snapshot.recording);
         let title = format!(
             "LiuCast | {} | NOISE {} | DITHER {} | MOCK {}",
             snapshot.status,
@@ -299,6 +393,7 @@ impl Win32Backend {
             );
             ReleaseDC(self.window, dc);
         }
+        self.interaction.take_redraw();
         Ok(())
     }
 }
