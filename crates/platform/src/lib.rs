@@ -71,7 +71,11 @@ impl PlatformKind {
                 oauth_provider: None,
                 api_access: ApiAccess::Public,
                 supports_rtmps: true,
-                notes: "RTMPS requires a TLS backend and is not live in this build.",
+                notes: if cfg!(target_os = "linux") {
+                    "RTMPS uses fail-closed TLS 1.3 with system roots on Linux; verify the ingest with `liucast preflight`."
+                } else {
+                    "RTMPS needs the native TLS 1.3 backend, unavailable on this target; it fails closed."
+                },
             },
         }
     }
@@ -494,6 +498,23 @@ mod tests {
             .required_actions
             .iter()
             .any(|action| action.contains("TikTok")));
+    }
+
+    #[test]
+    fn rtmps_descriptor_matches_the_tls_backend_state() {
+        let registry = PlatformRegistry::new();
+        let notes = registry
+            .connector(PlatformKind::Rtmps)
+            .unwrap()
+            .descriptor()
+            .notes;
+        if cfg!(target_os = "linux") {
+            assert!(notes.contains("TLS 1.3"));
+            assert!(notes.contains("preflight"));
+            assert!(!notes.contains("not live"));
+        } else {
+            assert!(notes.contains("fails closed"));
+        }
     }
 
     #[test]
