@@ -108,6 +108,9 @@ pub struct OutputConfig {
     pub queue_capacity: usize,
     pub drop_policy: DropPolicy,
     pub reconnect: ReconnectPolicy,
+    /// Test-only override. External destinations reject RAW/synthetic video by
+    /// default; set this only for local integration tests with fake sinks.
+    pub allow_synthetic: bool,
 }
 
 impl OutputConfig {
@@ -126,6 +129,7 @@ impl OutputConfig {
             queue_capacity: 8,
             drop_policy: DropPolicy::DropNewest,
             reconnect: ReconnectPolicy::default(),
+            allow_synthetic: false,
         }
     }
 }
@@ -142,6 +146,9 @@ pub enum DropReason {
     SinkFailed,
     /// The output handle or worker was already closed.
     OutputClosed,
+    /// RAW/synthetic video was sent to an external output without the
+    /// test-only `allow_synthetic` override.
+    SyntheticBlocked,
 }
 
 /// Per-output drop counters broken down by [`DropReason`].
@@ -151,6 +158,7 @@ pub struct DropCounters {
     pub awaiting_keyframe: u64,
     pub sink_failed: u64,
     pub output_closed: u64,
+    pub synthetic_blocked: u64,
 }
 
 impl DropCounters {
@@ -160,11 +168,16 @@ impl DropCounters {
             DropReason::AwaitingKeyframe => self.awaiting_keyframe,
             DropReason::SinkFailed => self.sink_failed,
             DropReason::OutputClosed => self.output_closed,
+            DropReason::SyntheticBlocked => self.synthetic_blocked,
         }
     }
 
     pub fn total(&self) -> u64 {
-        self.queue_full + self.awaiting_keyframe + self.sink_failed + self.output_closed
+        self.queue_full
+            + self.awaiting_keyframe
+            + self.sink_failed
+            + self.output_closed
+            + self.synthetic_blocked
     }
 }
 
@@ -193,6 +206,7 @@ struct SharedStats {
     awaiting_keyframe_drops: AtomicU64,
     sink_failed_drops: AtomicU64,
     output_closed_drops: AtomicU64,
+    synthetic_blocked_drops: AtomicU64,
     reconnects: AtomicU64,
     resyncs: AtomicU64,
     needs_keyframe: AtomicBool,
@@ -212,6 +226,7 @@ impl SharedStats {
             awaiting_keyframe_drops: AtomicU64::new(0),
             sink_failed_drops: AtomicU64::new(0),
             output_closed_drops: AtomicU64::new(0),
+            synthetic_blocked_drops: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
             resyncs: AtomicU64::new(0),
             needs_keyframe: AtomicBool::new(false),
@@ -228,6 +243,7 @@ impl SharedStats {
             DropReason::AwaitingKeyframe => &self.awaiting_keyframe_drops,
             DropReason::SinkFailed => &self.sink_failed_drops,
             DropReason::OutputClosed => &self.output_closed_drops,
+            DropReason::SyntheticBlocked => &self.synthetic_blocked_drops,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -247,6 +263,7 @@ impl SharedStats {
                 awaiting_keyframe: self.awaiting_keyframe_drops.load(Ordering::Relaxed),
                 sink_failed: self.sink_failed_drops.load(Ordering::Relaxed),
                 output_closed: self.output_closed_drops.load(Ordering::Relaxed),
+                synthetic_blocked: self.synthetic_blocked_drops.load(Ordering::Relaxed),
             },
             awaiting_keyframe: self.awaiting_keyframe.load(Ordering::Acquire),
             resyncs: self.resyncs.load(Ordering::Relaxed),
@@ -426,6 +443,8 @@ fn is_valid_keyframe(packet: &EncodedPacket) -> bool {
 struct OutputHandle {
     id: u64,
     drop_policy: DropPolicy,
+    external: bool,
+    allow_synthetic: bool,
     queue: Option<Arc<OutputQueue>>,
     stats: Arc<SharedStats>,
     worker: Option<JoinHandle<()>>,
@@ -437,6 +456,20 @@ impl OutputHandle {
     }
 
     fn send(&self, packet: EncodedPacket) -> OutputSendResult {
+        if self.external
+            && !self.allow_synthetic
+            && packet.codec == Codec::Video(liucast_codec::VideoCodec::RawRgba)
+        {
+            self.stats.record_drop(DropReason::SyntheticBlocked);
+            return OutputSendResult {
+                output_id: self.id,
+                accepted: false,
+                reason: Some(
+                    "RAW/synthetic video is blocked for external outputs; use --allow-synthetic only for tests"
+                        .into(),
+                ),
+            };
+        }
         let Some(queue) = &self.queue else {
             self.stats.record_drop(DropReason::OutputClosed);
             return OutputSendResult {
@@ -505,6 +538,16 @@ impl MultiStream {
                 return Err(StreamError::InvalidConfig(
                     "output queue capacity must be non-zero".into(),
                 ));
+            }
+            let external = config.transport != TransportKind::File;
+            if external
+                && config.video_codec == Codec::Video(liucast_codec::VideoCodec::RawRgba)
+                && !config.allow_synthetic
+            {
+                return Err(StreamError::InvalidConfig(format!(
+                    "output {} would send RAW/synthetic video to an external destination; pass --allow-synthetic only for tests",
+                    config.id
+                )));
             }
             let queue = Arc::new(OutputQueue::new(config.queue_capacity));
             let stats = Arc::new(SharedStats::new());
@@ -592,6 +635,8 @@ impl MultiStream {
             handles.push(OutputHandle {
                 id: output_id,
                 drop_policy: config.drop_policy,
+                external,
+                allow_synthetic: config.allow_synthetic,
                 queue: Some(queue),
                 stats,
                 worker: Some(worker),
@@ -1204,6 +1249,82 @@ mod tests {
         wait_for(|| sent.load(Ordering::SeqCst) == 1);
         assert_eq!(reconnects.load(Ordering::SeqCst), 1);
         assert_eq!(stream.output_stats(1).unwrap().reconnects, 1);
+    }
+
+    #[test]
+    fn synthetic_raw_video_is_blocked_for_external_outputs_by_default() {
+        let mut config = OutputConfig::new(1, "external", Canvas::landscape_1080p60());
+        config.video_codec = Codec::Video(liucast_codec::VideoCodec::RawRgba);
+        let error = match MultiStream::start(vec![(
+            config.clone(),
+            Box::new(CollectSink {
+                packets: Arc::new(Mutex::new(Vec::new())),
+            }),
+        )]) {
+            Ok(_) => panic!("RAW external output should be blocked"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("RAW/synthetic"));
+
+        // Explicit test override allows fake external sinks.
+        config.allow_synthetic = true;
+        let packets = Arc::new(Mutex::new(Vec::new()));
+        let mut stream = MultiStream::start(vec![(
+            config,
+            Box::new(CollectSink {
+                packets: Arc::clone(&packets),
+            }),
+        )])
+        .unwrap();
+        let raw = EncodedPacket::new(
+            Codec::Video(liucast_codec::VideoCodec::RawRgba),
+            0,
+            vec![7; 16],
+        )
+        .with_track(1)
+        .with_keyframe(true);
+        assert!(stream.broadcast(&raw)[0].accepted);
+        wait_for(|| packets.lock().unwrap().len() == 1);
+        let stats = stream.stop();
+        assert_eq!(stats[0].drop_reasons.synthetic_blocked, 0);
+
+        // Even a misconfigured H.264 output blocks RAW packets at runtime.
+        let mut misconfigured = OutputConfig::new(2, "external-h264", Canvas::landscape_1080p60());
+        misconfigured.video_codec = Codec::Video(liucast_codec::VideoCodec::H264);
+        let mut stream = MultiStream::start(vec![(
+            misconfigured,
+            Box::new(CollectSink {
+                packets: Arc::new(Mutex::new(Vec::new())),
+            }),
+        )])
+        .unwrap();
+        let result = &stream.broadcast(&raw)[0];
+        assert!(!result.accepted);
+        assert!(result
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("allow-synthetic"));
+        let stats = stream.stop();
+        assert_eq!(stats[0].drop_reasons.synthetic_blocked, 1);
+        assert_eq!(stats[0].drop_reasons.total(), 1);
+
+        // File destinations remain local and accept RAW without the flag.
+        let mut local = OutputConfig::new(3, "local", Canvas::landscape_1080p60());
+        local.transport = TransportKind::File;
+        local.video_codec = Codec::Video(liucast_codec::VideoCodec::RawRgba);
+        let files = Arc::new(Mutex::new(Vec::new()));
+        let mut stream = MultiStream::start(vec![(
+            local,
+            Box::new(CollectSink {
+                packets: Arc::clone(&files),
+            }),
+        )])
+        .unwrap();
+        assert!(stream.broadcast(&raw)[0].accepted);
+        wait_for(|| files.lock().unwrap().len() == 1);
+        let stats = stream.stop();
+        assert_eq!(stats[0].drop_reasons.total(), 0);
     }
 
     fn wait_for(mut condition: impl FnMut() -> bool) {

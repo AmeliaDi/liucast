@@ -1,0 +1,56 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.23
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Install Rust components, targets and cargo-xwin
+        run: |
+          rustup component add rustfmt clippy
+          rustup target add \
+            aarch64-unknown-linux-gnu \
+            aarch64-unknown-linux-musl \
+            x86_64-pc-windows-msvc \
+            aarch64-pc-windows-msvc
+          cargo install cargo-xwin --locked
+
+      - name: Run host verification
+        run: cargo run -q -p xtask -- verify
+
+      - name: Check four-target compilation matrix
+        run: cargo run -q -p xtask -- matrix
+
+      - name: Package deterministic release artifacts
+        run: cargo run -q -p xtask -- package
+
+      - name: Verify checksums and clean checkout
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          git diff --exit-code
+          test -z "$(git status --porcelain)"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: liucast-${{ github.ref_name }}-artifacts
+          path: dist/*
+          if-no-files-found: error

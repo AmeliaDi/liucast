@@ -1,3 +1,7 @@
+pub mod tls;
+
+pub use tls::{SystemTls, TlsTransport};
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{Read, Write};
@@ -8,6 +12,7 @@ use std::time::Duration;
 pub enum NetError {
     Io(String),
     InvalidAddress(String),
+    Tls(String),
     Unsupported(&'static str),
     Closed,
 }
@@ -17,6 +22,7 @@ impl fmt::Display for NetError {
         match self {
             Self::Io(message) => write!(f, "network I/O error: {message}"),
             Self::InvalidAddress(address) => write!(f, "invalid address: {address}"),
+            Self::Tls(message) => write!(f, "TLS error: {message}"),
             Self::Unsupported(feature) => write!(f, "unsupported: {feature}"),
             Self::Closed => write!(f, "connection closed"),
         }

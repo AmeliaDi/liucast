@@ -1,4 +1,11 @@
 mod native;
+#[cfg(target_os = "linux")]
+mod vaapi;
+
+#[cfg(target_os = "linux")]
+pub use vaapi::{
+    VaapiBackend, VaapiCapabilities, VaapiEntrypoint, VaapiProfileCapabilities, VaapiSmokeReport,
+};
 
 use std::fmt;
 

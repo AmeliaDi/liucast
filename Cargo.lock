@@ -19,6 +19,8 @@ dependencies = [
  "liucast-net",
  "liucast-platform",
  "liucast-replay",
+ "liucast-rtmp",
+ "liucast-secrets",
  "liucast-stream",
  "liucast-sys",
  "liucast-transport",

@@ -1,108 +1,13 @@
-use super::{
-    CaptureAvailability, CaptureBackend, CaptureBackendInfo, CaptureBackendKind,
-    NativeCaptureBackend,
-};
+use super::CaptureBackend;
+#[cfg(target_os = "windows")]
+use super::{CaptureAvailability, CaptureBackendInfo, CaptureBackendKind, NativeCaptureBackend};
 
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
 
-    fn path_exists(path: impl AsRef<std::path::Path>) -> bool {
-        path.as_ref().exists()
-    }
-
-    fn runtime_file(name: &str) -> bool {
-        std::env::var_os("XDG_RUNTIME_DIR")
-            .map(|directory| std::path::PathBuf::from(directory).join(name).exists())
-            .unwrap_or(false)
-    }
-
-    fn backend(
-        kind: CaptureBackendKind,
-        name: &str,
-        video: bool,
-        audio: bool,
-        detected: bool,
-        detected_reason: &str,
-        missing_reason: &str,
-    ) -> Box<dyn CaptureBackend> {
-        Box::new(NativeCaptureBackend {
-            info: CaptureBackendInfo {
-                kind,
-                name: name.into(),
-                video,
-                audio,
-                availability: if detected {
-                    CaptureAvailability::Detected
-                } else {
-                    CaptureAvailability::Unavailable
-                },
-                reason: if detected {
-                    detected_reason.into()
-                } else {
-                    missing_reason.into()
-                },
-            },
-        })
-    }
-
     pub(crate) fn backends() -> Vec<Box<dyn CaptureBackend>> {
-        let pipewire = std::env::var_os("PIPEWIRE_REMOTE").is_some() || runtime_file("pipewire-0");
-        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some() || runtime_file("wayland-0");
-        let drm = path_exists("/dev/dri");
-        let v4l2 = std::fs::read_dir("/dev")
-            .ok()
-            .into_iter()
-            .flat_map(|entries| entries.filter_map(Result::ok))
-            .any(|entry| entry.file_name().to_string_lossy().starts_with("video"));
-        let alsa = path_exists("/dev/snd");
-        vec![
-            backend(
-                CaptureBackendKind::PipeWire,
-                "PipeWire capture probe",
-                true,
-                true,
-                pipewire,
-                "PipeWire socket detected; portal/node negotiation and DMA-BUF import are not implemented",
-                "PipeWire socket not found",
-            ),
-            backend(
-                CaptureBackendKind::WaylandPortal,
-                "xdg-desktop-portal Wayland probe",
-                true,
-                false,
-                wayland,
-                "Wayland session detected; screencast portal/PipeWire session is not implemented",
-                "Wayland session not found",
-            ),
-            backend(
-                CaptureBackendKind::DrmKms,
-                "DRM/KMS capture probe",
-                true,
-                false,
-                drm,
-                "DRM device detected; plane/framebuffer capture is not implemented",
-                "DRM device not found",
-            ),
-            backend(
-                CaptureBackendKind::V4l2,
-                "V4L2 camera probe",
-                true,
-                false,
-                v4l2,
-                "V4L2 device detected; streaming/ioctl capture is not implemented",
-                "no /dev/video* device found",
-            ),
-            backend(
-                CaptureBackendKind::Alsa,
-                "ALSA audio probe",
-                false,
-                true,
-                alsa,
-                "ALSA device tree detected; PCM capture is not implemented",
-                "/dev/snd not found",
-            ),
-        ]
+        crate::linux::backends()
     }
 }
 

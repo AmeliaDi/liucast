@@ -139,6 +139,8 @@ pub struct ConnectionRequest {
     pub stream_key: String,
     pub credential_id: String,
     pub output: PlatformOutput,
+    /// Test-only override for RAW/synthetic external destinations.
+    pub allow_synthetic: bool,
 }
 
 impl fmt::Debug for ConnectionRequest {
@@ -149,6 +151,7 @@ impl fmt::Debug for ConnectionRequest {
             .field("stream_key", &"<redacted>")
             .field("credential_id", &self.credential_id)
             .field("output", &self.output)
+            .field("allow_synthetic", &self.allow_synthetic)
             .finish()
     }
 }
@@ -245,13 +248,24 @@ impl PlatformConnector for GenericConnector {
                             .push("RTMPS connector requires an rtmps:// URL".into());
                     }
                     if url.tls {
-                        report.warnings.push(
-                            "RTMPS is not live because the native TLS backend is unavailable"
-                                .into(),
-                        );
-                        report
-                            .required_actions
-                            .push("provide a native TLS backend or use plain RTMP".into());
+                        if cfg!(target_os = "linux") {
+                            report.warnings.push(
+                                "RTMPS uses TLS 1.3 fail-closed; verify the endpoint handshake with `liucast preflight` before emitting"
+                                    .into(),
+                            );
+                            report.required_actions.push(
+                                "run `liucast preflight` to verify TLS 1.3, capture, encoder and keyring credentials"
+                                    .into(),
+                            );
+                        } else {
+                            report.warnings.push(
+                                "RTMPS is not live because the native TLS backend is unavailable"
+                                    .into(),
+                            );
+                            report
+                                .required_actions
+                                .push("provide a native TLS backend or use plain RTMP".into());
+                        }
                     }
                 }
                 Err(error) => report.errors.push(error.to_string()),
@@ -277,6 +291,14 @@ impl PlatformConnector for GenericConnector {
             report
                 .errors
                 .push("RTMP/FLV output currently requires H.264 video".into());
+        }
+        if request.output.video_codec == Codec::Video(VideoCodec::RawRgba)
+            && !request.allow_synthetic
+        {
+            report.errors.push(
+                "RAW/synthetic video is blocked for external destinations unless --allow-synthetic is set for tests"
+                    .into(),
+            );
         }
         if request.output.audio_codec != Codec::Audio(AudioCodec::AacLc) {
             report
@@ -314,6 +336,7 @@ impl PlatformConnector for GenericConnector {
         output.audio_codec = request.output.audio_codec;
         output.video_bitrate_kbps = request.output.video_bitrate_kbps;
         output.audio_bitrate_bps = request.output.audio_bitrate_bps;
+        output.allow_synthetic = request.allow_synthetic;
         Ok(ConnectionPlan {
             descriptor,
             transport,
@@ -420,6 +443,7 @@ mod tests {
             stream_key: "secret-key".into(),
             credential_id: format!("{}-main", platform.name()),
             output: PlatformOutput::twitch_youtube_1080p60(),
+            allow_synthetic: false,
         }
     }
 
@@ -489,6 +513,34 @@ mod tests {
         assert!(report.errors.iter().any(|error| error.contains("RTMP")));
         assert!(report.errors.iter().any(|error| error.contains("H.264")));
         assert!(!format!("{:?}", request(PlatformKind::Twitch)).contains("secret-key"));
+    }
+
+    #[test]
+    fn raw_external_outputs_are_blocked_by_default() {
+        let registry = PlatformRegistry::new();
+        let connector = registry.connector(PlatformKind::Rtmp).unwrap();
+        let mut req = request(PlatformKind::Rtmp);
+        req.output.video_codec = Codec::Video(VideoCodec::RawRgba);
+        let report = connector.validate(&req);
+        assert!(!report.ok);
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| error.contains("RAW/synthetic") && error.contains("--allow-synthetic")));
+        req.allow_synthetic = true;
+        let report = connector.validate(&req);
+        assert!(!report.ok); // RTMP still requires H.264; the test flag never relaxes the wire codec.
+        assert!(!report
+            .errors
+            .iter()
+            .any(|error| error.contains("RAW/synthetic")));
+
+        let mut h264 = request(PlatformKind::Rtmp);
+        h264.allow_synthetic = true;
+        let report = connector.validate(&h264);
+        assert!(report.ok, "{:?}", report.errors);
+        let plan = connector.build_plan(&h264).unwrap();
+        assert!(plan.output.allow_synthetic);
     }
 
     #[test]

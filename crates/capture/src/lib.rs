@@ -1,7 +1,10 @@
+#[cfg(target_os = "linux")]
+mod linux;
 mod native;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::time::Instant;
 
 use liucast_codec::{AudioSampleFormat, PixelFormat, RawAudioBuffer, RawVideoFrame};
 
@@ -58,6 +61,8 @@ pub struct VideoCaptureSettings {
     pub height: u32,
     pub fps: u32,
     pub format: PixelFormat,
+    /// Optional backend-specific source target (PipeWire node name/id).
+    pub source: Option<String>,
 }
 
 impl VideoCaptureSettings {
@@ -67,7 +72,13 @@ impl VideoCaptureSettings {
             height,
             fps: fps.max(1),
             format: PixelFormat::Rgba8,
+            source: None,
         }
+    }
+
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
     }
 }
 
@@ -75,6 +86,8 @@ impl VideoCaptureSettings {
 pub struct AudioCaptureSettings {
     pub sample_rate: u32,
     pub channels: u16,
+    /// Optional backend-specific device name (ALSA PCM name).
+    pub device: Option<String>,
 }
 
 impl AudioCaptureSettings {
@@ -82,7 +95,13 @@ impl AudioCaptureSettings {
         Self {
             sample_rate: sample_rate.max(1),
             channels: channels.max(1),
+            device: None,
         }
+    }
+
+    pub fn with_device(mut self, device: impl Into<String>) -> Self {
+        self.device = Some(device.into());
+        self
     }
 }
 
@@ -94,6 +113,7 @@ pub enum CaptureError {
         reason: String,
     },
     Backend(String),
+    Timeout,
 }
 
 impl fmt::Display for CaptureError {
@@ -104,6 +124,7 @@ impl fmt::Display for CaptureError {
                 write!(f, "{} is not live: {reason}", backend.name())
             }
             Self::Backend(message) => write!(f, "capture backend error: {message}"),
+            Self::Timeout => write!(f, "capture timed out waiting for a frame"),
         }
     }
 }
@@ -113,11 +134,24 @@ impl std::error::Error for CaptureError {}
 pub trait VideoCaptureSource: Send {
     fn info(&self) -> CaptureBackendInfo;
     fn next_frame(&mut self) -> Result<RawVideoFrame, CaptureError>;
+
+    /// Wall-clock instant when the most recently returned frame arrived from
+    /// the capture backend. Used to synchronize video with audio and to
+    /// measure end-to-end capture-to-sink latency.
+    fn last_frame_instant(&self) -> Option<Instant> {
+        None
+    }
 }
 
 pub trait AudioCaptureSource: Send {
     fn info(&self) -> CaptureBackendInfo;
     fn next_buffer(&mut self) -> Result<RawAudioBuffer, CaptureError>;
+
+    /// Wall-clock instant corresponding to the first sample of the most
+    /// recently returned buffer.
+    fn last_buffer_start_instant(&self) -> Option<Instant> {
+        None
+    }
 }
 
 pub trait CaptureBackend: Send + Sync {
@@ -275,6 +309,7 @@ impl AudioCaptureSource for SyntheticAudioSource {
     }
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) struct NativeCaptureBackend {
     info: CaptureBackendInfo,
 }
@@ -434,6 +469,33 @@ impl AudioMixer {
             .get_mut(&id)
             .ok_or(CaptureError::InvalidConfig("unknown mixer source".into()))?;
         source.queue.extend(samples.iter().copied());
+        Ok(())
+    }
+
+    /// Pushes interleaved little-endian S16_LE PCM bytes directly from a
+    /// capture buffer without building an intermediate `Vec<i16>`.
+    pub fn push_s16le(&mut self, id: u64, bytes: &[u8]) -> Result<(), CaptureError> {
+        if !bytes.len().is_multiple_of(2) {
+            return Err(CaptureError::InvalidConfig(
+                "S16_LE PCM byte count must be even".into(),
+            ));
+        }
+        let sample_count = bytes.len() / 2;
+        if !sample_count.is_multiple_of(self.channels as usize) {
+            return Err(CaptureError::InvalidConfig(
+                "interleaved sample count must be divisible by channel count".into(),
+            ));
+        }
+        let source = self
+            .sources
+            .get_mut(&id)
+            .ok_or(CaptureError::InvalidConfig("unknown mixer source".into()))?;
+        source.queue.reserve(sample_count);
+        for chunk in bytes.as_chunks::<2>().0 {
+            source
+                .queue
+                .push_back(i16::from_le_bytes([chunk[0], chunk[1]]));
+        }
         Ok(())
     }
 

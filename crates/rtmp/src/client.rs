@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use liucast_encoding::ByteWriter;
-use liucast_net::{TcpTransport, Transport};
+use liucast_net::{SystemTls, TcpTransport, TlsTransport, Transport};
 
 use crate::amf::{encode_amf, AmfValue};
 use crate::chunk::{
@@ -28,6 +28,32 @@ impl RtmpClient<TcpTransport> {
             return Err(RtmpError::TlsUnavailable);
         }
         let transport = TcpTransport::connect(&url.host, url.port, timeout)?;
+        let mut client = Self::new(url, transport);
+        client.handshake()?;
+        client.send_connect()?;
+        client.publish()?;
+        Ok(client)
+    }
+}
+
+impl RtmpClient<TlsTransport> {
+    pub fn connect_tls(
+        server_url: &str,
+        stream_key: &str,
+        timeout: Duration,
+    ) -> Result<Self, RtmpError> {
+        let url = RtmpUrl::parse(server_url, stream_key)?;
+        if !url.tls {
+            return Err(RtmpError::InvalidUrl(
+                "connect_tls requires an rtmps:// URL".into(),
+            ));
+        }
+        let transport = SystemTls::new()
+            .connect(&url.host, url.port, timeout)
+            .map_err(|error| match error {
+                liucast_net::NetError::Unsupported(_) => RtmpError::TlsUnavailable,
+                other => RtmpError::Io(other.to_string()),
+            })?;
         let mut client = Self::new(url, transport);
         client.handshake()?;
         client.send_connect()?;
@@ -215,9 +241,16 @@ mod tests {
     }
 
     #[test]
-    fn tls_url_is_rejected_without_tls_backend() {
+    fn tcp_connector_rejects_tls_urls() {
         let result =
             RtmpClient::connect_tcp("rtmps://example.com/live", "key", Duration::from_millis(10));
         assert!(matches!(result, Err(RtmpError::TlsUnavailable)));
+    }
+
+    #[test]
+    fn tls_connector_rejects_plaintext_urls_without_connecting() {
+        let result =
+            RtmpClient::connect_tls("rtmp://example.com/live", "key", Duration::from_millis(10));
+        assert!(matches!(result, Err(RtmpError::InvalidUrl(_))));
     }
 }

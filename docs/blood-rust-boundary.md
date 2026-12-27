@@ -41,11 +41,28 @@ La sonda de Fase 0 ejercita las dos direcciones de llamada:
   llamada local dentro de Rust.
 
 El paquete de la sonda se compila con `toolchain: "0.0.23"`. Linux usa un
-`staticlib` para el objetivo nativo. Windows usa un `cdylib` cargado mediante
-`LoadLibraryW` y `GetProcAddress`, porque el backend actual de Blood no emite
-`staticlib` para Windows. `LIOCAST_BLOOD_SKIP_BUILD=1` omite la generación de la
-biblioteca nativa en compilaciones cruzadas; en Windows el cargador dinámico
-sigue compilándose y comprueba los símbolos al cargar.
+`staticlib` para los objetivos nativo y ARM64 (gnu o musl). Windows usa un
+`cdylib` cargado mediante `LoadLibraryW` y `GetProcAddress`, porque el backend
+actual de Blood no emite `staticlib` para Windows.
+
+`LIOCAST_BLOOD_SKIP_BUILD=1` es el único flag de omisión del build de Blood.
+Acepta `1`/`true`/`yes`/`on` (y `0`/`false`/`no`/`off` o ausencia para compilar
+normalmente); cualquier otro valor falla el build script en lugar de omitirse
+por accidente. `xtask matrix` lo activa automáticamente solo cuando el objetivo
+no coincide con el host, y `xtask package` lo usa explícitamente para los dos
+ejecutables Windows. En Linux el flag compila el stub Rust explícito y el
+runtime informa `Blood unavailable`; nunca se presenta el stub como runtime
+real.
+
+**Limitación de Windows:** con el enlazador nativo actual de Blood la DLL de
+prueba no se puede enlazar porque exporta el callback de host
+`liucast_host_emit`, que pertenece al ejecutable Rust y no existe dentro de una
+DLL independiente. Hasta que Blood soporte enlace nativo contra el host (o una
+ABI sin callbacks exportados), los artefactos `.exe` incluyen únicamente el
+cargador dinámico real; la DLL `liucast_blood_probe.dll` no se genera y
+`liucast probe` reportará Blood no disponible en Windows. No se simula la DLL ni
+se afirma ejecución nativa Windows. Los paquetes Linux sí enlazan la staticlib
+real de Blood.
 
 El compilador instalado corresponde a `compiler #304e45c1` y el archivo de
 toolchain tiene SHA-256

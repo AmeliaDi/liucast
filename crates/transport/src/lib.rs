@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use liucast_codec::{AudioCodec, Codec, CodecConfig, EncodedPacket, VideoCodec};
 use liucast_container::packetize_for_container;
-use liucast_net::{NoTls, TcpTransport, TlsConnector, Transport};
+use liucast_net::{SystemTls, TcpTransport, TlsConnector, Transport};
 use liucast_rtmp::{RtmpClient, RtmpError, RtmpUrl};
 use liucast_stream::{PacketSink, SinkError};
 
@@ -42,9 +42,17 @@ pub fn protocol_statuses() -> Vec<TransportStatus> {
         },
         TransportStatus {
             protocol: TransportProtocol::Rtmps,
-            availability: TransportAvailability::Unavailable,
-            reason: "TLS transport is required and no native Rust/Blood TLS backend is available"
-                .into(),
+            availability: if cfg!(target_os = "linux") {
+                TransportAvailability::Live
+            } else {
+                TransportAvailability::Unavailable
+            },
+            reason: if cfg!(target_os = "linux") {
+                "RTMPS uses fail-closed TLS 1.3 with Linux system roots; live ingest is not validated"
+            } else {
+                "RTMPS is unavailable because system trust roots are implemented only for Linux"
+            }
+            .into(),
         },
         TransportStatus {
             protocol: TransportProtocol::Srt,
@@ -137,6 +145,35 @@ impl fmt::Debug for RtmpSinkConfig {
     }
 }
 
+fn validate_rtmp_config(config: &RtmpSinkConfig) -> Result<(), TransportError> {
+    if let Some(video) = &config.video {
+        if video.codec == Codec::Video(VideoCodec::RawRgba) {
+            return Err(TransportError::Unsupported(
+                "RTMP does not accept RAW/synthetic video; encode H.264 first",
+            ));
+        }
+        if video.codec != Codec::Video(VideoCodec::H264) {
+            return Err(TransportError::Unsupported("RTMP video codec"));
+        }
+        if video.codec_private.is_empty() {
+            return Err(TransportError::InvalidConfig(
+                "H.264 RTMP track needs avcC".into(),
+            ));
+        }
+    }
+    if let Some(audio) = &config.audio {
+        if audio.codec != Codec::Audio(AudioCodec::AacLc) {
+            return Err(TransportError::Unsupported("RTMP audio codec"));
+        }
+        if audio.codec_private.is_empty() {
+            return Err(TransportError::InvalidConfig(
+                "AAC RTMP track needs AudioSpecificConfig".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn send_sequence_headers<T: Transport>(
     client: &mut RtmpClient<T>,
     video: &Option<CodecConfig>,
@@ -218,6 +255,7 @@ impl RtmpSink {
         if url.tls {
             return Err(TransportError::TlsUnavailable);
         }
+        validate_rtmp_config(&config)?;
         let mut client =
             RtmpClient::connect_tcp(&config.server_url, &config.stream_key, config.timeout)?;
         client.set_chunk_size(4096)?;
@@ -285,7 +323,7 @@ impl RtmpsSink {
     }
 
     pub fn with_system_tls(config: RtmpSinkConfig) -> Self {
-        Self::new(config, Box::new(NoTls))
+        Self::new(config, Box::new(SystemTls::new()))
     }
 
     fn connect(&mut self) -> Result<(), TransportError> {
@@ -295,6 +333,7 @@ impl RtmpsSink {
                 "RTMPS requires an rtmps:// URL".into(),
             ));
         }
+        validate_rtmp_config(&self.config)?;
         let transport = self
             .tls
             .connect_tls(&url.host, url.port, self.config.timeout)
@@ -335,19 +374,25 @@ impl PacketSink for RtmpsSink {
 mod tests {
     use super::*;
     use liucast_codec::{AudioParameters, FrameRate, VideoParameters};
+    use liucast_net::NoTls;
 
     #[test]
     fn protocol_statuses_are_explicit() {
         let statuses = protocol_statuses();
         assert_eq!(statuses[0].availability, TransportAvailability::Live);
-        assert_eq!(statuses[1].availability, TransportAvailability::Unavailable);
+        let expected_rtmps = if cfg!(target_os = "linux") {
+            TransportAvailability::Live
+        } else {
+            TransportAvailability::Unavailable
+        };
+        assert_eq!(statuses[1].availability, expected_rtmps);
         assert_eq!(statuses[2].availability, TransportAvailability::Contract);
         assert_eq!(statuses[3].availability, TransportAvailability::Contract);
         assert!(!statuses[1].reason.contains("TODO"));
     }
 
     #[test]
-    fn rtmps_requires_tls_and_redacted_config() {
+    fn injected_unavailable_tls_fails_closed_and_redacts_config() {
         let config = RtmpSinkConfig {
             server_url: "rtmps://example.com/live".into(),
             stream_key: "secret".into(),
@@ -366,10 +411,34 @@ mod tests {
             ),
         };
         assert!(!format!("{config:?}").contains("secret"));
-        let mut sink = RtmpsSink::with_system_tls(config);
+        let mut sink = RtmpsSink::new(config, Box::new(NoTls));
         assert!(matches!(
             sink.connect(),
             Err(TransportError::TlsUnavailable)
+        ));
+    }
+
+    #[test]
+    fn rejects_raw_synthetic_video_before_opening_a_connection() {
+        let config = RtmpSinkConfig {
+            server_url: "rtmp://127.0.0.1:1/live".into(),
+            stream_key: "secret".into(),
+            timeout: Duration::from_millis(50),
+            video: Some(
+                CodecConfig::video(VideoParameters::new(
+                    VideoCodec::RawRgba,
+                    16,
+                    16,
+                    FrameRate::fps(30),
+                ))
+                .unwrap(),
+            ),
+            audio: None,
+        };
+        assert!(matches!(
+            RtmpSink::connect(config),
+            Err(TransportError::Unsupported(message))
+                if message.contains("RAW/synthetic")
         ));
     }
 

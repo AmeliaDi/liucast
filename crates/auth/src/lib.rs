@@ -112,6 +112,7 @@ pub enum AuthError {
     Http(String),
     Json(String),
     MissingField(&'static str),
+    Tls(String),
     TlsUnavailable,
     Unsupported(&'static str),
 }
@@ -125,6 +126,7 @@ impl fmt::Display for AuthError {
             Self::Http(message) => write!(f, "OAuth HTTP error: {message}"),
             Self::Json(message) => write!(f, "OAuth JSON error: {message}"),
             Self::MissingField(field) => write!(f, "OAuth response is missing `{field}`"),
+            Self::Tls(message) => write!(f, "OAuth TLS error: {message}"),
             Self::TlsUnavailable => write!(
                 f,
                 "OAuth token exchange requires an unavailable TLS transport"
@@ -157,136 +159,213 @@ impl<T: liucast_net::Transport> OAuthClient<T> {
     }
 
     pub fn authorization_url(&self, state: &str, challenge: &str) -> Result<String, AuthError> {
-        if self.config.client_id.trim().is_empty() {
-            return Err(AuthError::InvalidConfig("client id is required".into()));
-        }
-        if self.config.redirect_uri.trim().is_empty() {
-            return Err(AuthError::InvalidConfig("redirect URI is required".into()));
-        }
-        let mut parameters = vec![
-            ("response_type".to_string(), "code".to_string()),
-            ("client_id".to_string(), self.config.client_id.clone()),
-            ("redirect_uri".to_string(), self.config.redirect_uri.clone()),
-            ("state".to_string(), state.to_string()),
-            ("code_challenge".to_string(), challenge.to_string()),
-            ("code_challenge_method".to_string(), "S256".to_string()),
-        ];
-        if !self.config.scopes.is_empty() {
-            parameters.push(("scope".into(), self.config.scopes.join(" ")));
-        }
-        parameters.extend(self.config.extra_authorization_params.clone());
-        let query = parameters
-            .iter()
-            .map(|(name, value)| {
-                format!(
-                    "{}={}",
-                    liucast_encoding::percent_encode(name),
-                    liucast_encoding::percent_encode(value)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("&");
-        let separator = if self.config.authorization_url.contains('?') {
-            '&'
-        } else {
-            '?'
-        };
-        Ok(format!(
-            "{}{separator}{query}",
-            self.config.authorization_url
-        ))
+        build_authorization_url(&self.config, state, challenge)
     }
 
     pub fn exchange_code(&mut self, code: &str, verifier: &str) -> Result<OAuthTokens, AuthError> {
-        if code.trim().is_empty() || verifier.trim().is_empty() {
-            return Err(AuthError::InvalidConfig(
-                "authorization code and PKCE verifier are required".into(),
-            ));
-        }
-        let mut parameters = vec![
-            ("grant_type", "authorization_code".to_string()),
-            ("code", code.to_string()),
-            ("redirect_uri", self.config.redirect_uri.clone()),
-            ("client_id", self.config.client_id.clone()),
-            ("code_verifier", verifier.to_string()),
-        ];
-        let extra = self.config.extra_authorization_params.clone();
-        for (name, value) in &extra {
-            parameters.push((name.as_str(), value.clone()));
-        }
-        self.token_request(&parameters)
+        let parameters = exchange_parameters(&self.config, code, verifier)?;
+        Self::token_request(&mut self.transport, &self.config, &parameters)
     }
 
     pub fn refresh(&mut self, refresh_token: &str) -> Result<OAuthTokens, AuthError> {
-        if refresh_token.is_empty() {
-            return Err(AuthError::InvalidConfig("refresh token is required".into()));
-        }
-        self.token_request(&[
-            ("grant_type", "refresh_token".to_string()),
-            ("refresh_token", refresh_token.to_string()),
-            ("client_id", self.config.client_id.clone()),
-        ])
+        let parameters = refresh_parameters(&self.config, refresh_token)?;
+        Self::token_request(&mut self.transport, &self.config, &parameters)
     }
 
-    fn token_request(&mut self, parameters: &[(&str, String)]) -> Result<OAuthTokens, AuthError> {
-        let body = parameters
-            .iter()
-            .map(|(name, value)| {
-                format!(
-                    "{}={}",
-                    liucast_encoding::percent_encode(name),
-                    liucast_encoding::percent_encode(value)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("&");
+    fn token_request(
+        transport: &mut T,
+        config: &ProviderConfig,
+        parameters: &[(&str, String)],
+    ) -> Result<OAuthTokens, AuthError> {
+        let body = encode_form(parameters);
         let response = http::post_form(
-            &mut self.transport,
-            &self.config.token_url,
+            transport,
+            &config.token_url,
             &[("Accept", "application/json")],
             &body,
         )?;
-        if !(200..300).contains(&response.status) {
-            return Err(AuthError::Http(format!(
-                "token endpoint returned HTTP {}: {}",
-                response.status,
-                String::from_utf8_lossy(&response.body)
-            )));
-        }
-        let text = std::str::from_utf8(&response.body)
-            .map_err(|_| AuthError::Json("token response is not UTF-8".into()))?;
-        let json = liucast_encoding::parse_json(text)
-            .map_err(|error| AuthError::Json(error.to_string()))?;
-        let access_token = json
-            .get("access_token")
-            .and_then(|value| value.as_str())
-            .ok_or(AuthError::MissingField("access_token"))?
-            .to_string();
-        let refresh_token = json
-            .get("refresh_token")
-            .and_then(|value| value.as_str())
-            .map(str::to_string);
-        let token_type = json
-            .get("token_type")
-            .and_then(|value| value.as_str())
-            .unwrap_or("bearer")
-            .to_string();
-        let expires_in = json
-            .get("expires_in")
-            .and_then(|value| value.as_f64())
-            .map(|value| value.max(0.0) as u64);
-        let scope = json
-            .get("scope")
-            .and_then(|value| value.as_str())
-            .map(str::to_string);
-        Ok(OAuthTokens {
-            access_token,
-            refresh_token,
-            token_type,
-            expires_in,
-            scope,
-        })
+        parse_token_response(response)
     }
+}
+
+/// OAuth client that creates a fresh URL-appropriate system transport for every
+/// token request. HTTPS uses SystemTls; plaintext HTTP is limited to loopback.
+pub struct SystemOAuthClient {
+    config: ProviderConfig,
+    timeout: std::time::Duration,
+}
+
+impl SystemOAuthClient {
+    pub fn new(config: ProviderConfig, timeout: std::time::Duration) -> Result<Self, AuthError> {
+        http::validate_system_url(&config.authorization_url)?;
+        http::validate_system_url(&config.token_url)?;
+        Ok(Self { config, timeout })
+    }
+
+    pub fn config(&self) -> &ProviderConfig {
+        &self.config
+    }
+
+    pub fn authorization_url(&self, state: &str, challenge: &str) -> Result<String, AuthError> {
+        build_authorization_url(&self.config, state, challenge)
+    }
+
+    pub fn exchange_code(&self, code: &str, verifier: &str) -> Result<OAuthTokens, AuthError> {
+        let parameters = exchange_parameters(&self.config, code, verifier)?;
+        self.token_request(&parameters)
+    }
+
+    pub fn refresh(&self, refresh_token: &str) -> Result<OAuthTokens, AuthError> {
+        let parameters = refresh_parameters(&self.config, refresh_token)?;
+        self.token_request(&parameters)
+    }
+
+    fn token_request(&self, parameters: &[(&str, String)]) -> Result<OAuthTokens, AuthError> {
+        let body = encode_form(parameters);
+        let response = http::post_form_system(
+            &self.config.token_url,
+            &[("Accept", "application/json")],
+            &body,
+            self.timeout,
+        )?;
+        parse_token_response(response)
+    }
+}
+
+fn build_authorization_url(
+    config: &ProviderConfig,
+    state: &str,
+    challenge: &str,
+) -> Result<String, AuthError> {
+    if config.client_id.trim().is_empty() {
+        return Err(AuthError::InvalidConfig("client id is required".into()));
+    }
+    if config.redirect_uri.trim().is_empty() {
+        return Err(AuthError::InvalidConfig("redirect URI is required".into()));
+    }
+    let mut parameters = vec![
+        ("response_type".to_string(), "code".to_string()),
+        ("client_id".to_string(), config.client_id.clone()),
+        ("redirect_uri".to_string(), config.redirect_uri.clone()),
+        ("state".to_string(), state.to_string()),
+        ("code_challenge".to_string(), challenge.to_string()),
+        ("code_challenge_method".to_string(), "S256".to_string()),
+    ];
+    if !config.scopes.is_empty() {
+        parameters.push(("scope".into(), config.scopes.join(" ")));
+    }
+    parameters.extend(config.extra_authorization_params.clone());
+    let query = parameters
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                "{}={}",
+                liucast_encoding::percent_encode(name),
+                liucast_encoding::percent_encode(value)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    let separator = if config.authorization_url.contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    Ok(format!("{}{separator}{query}", config.authorization_url))
+}
+
+fn exchange_parameters<'a>(
+    config: &'a ProviderConfig,
+    code: &str,
+    verifier: &str,
+) -> Result<Vec<(&'a str, String)>, AuthError> {
+    if code.trim().is_empty() || verifier.trim().is_empty() {
+        return Err(AuthError::InvalidConfig(
+            "authorization code and PKCE verifier are required".into(),
+        ));
+    }
+    let mut parameters = vec![
+        ("grant_type", "authorization_code".to_string()),
+        ("code", code.to_string()),
+        ("redirect_uri", config.redirect_uri.clone()),
+        ("client_id", config.client_id.clone()),
+        ("code_verifier", verifier.to_string()),
+    ];
+    for (name, value) in &config.extra_authorization_params {
+        parameters.push((name.as_str(), value.clone()));
+    }
+    Ok(parameters)
+}
+
+fn refresh_parameters<'a>(
+    config: &'a ProviderConfig,
+    refresh_token: &str,
+) -> Result<Vec<(&'a str, String)>, AuthError> {
+    if refresh_token.is_empty() {
+        return Err(AuthError::InvalidConfig("refresh token is required".into()));
+    }
+    Ok(vec![
+        ("grant_type", "refresh_token".to_string()),
+        ("refresh_token", refresh_token.to_string()),
+        ("client_id", config.client_id.clone()),
+    ])
+}
+
+fn encode_form(parameters: &[(&str, String)]) -> String {
+    parameters
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                "{}={}",
+                liucast_encoding::percent_encode(name),
+                liucast_encoding::percent_encode(value)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn parse_token_response(response: http::HttpResponse) -> Result<OAuthTokens, AuthError> {
+    if !(200..300).contains(&response.status) {
+        return Err(AuthError::Http(format!(
+            "token endpoint returned HTTP {}: {}",
+            response.status,
+            String::from_utf8_lossy(&response.body)
+        )));
+    }
+    let text = std::str::from_utf8(&response.body)
+        .map_err(|_| AuthError::Json("token response is not UTF-8".into()))?;
+    let json =
+        liucast_encoding::parse_json(text).map_err(|error| AuthError::Json(error.to_string()))?;
+    let access_token = json
+        .get("access_token")
+        .and_then(|value| value.as_str())
+        .ok_or(AuthError::MissingField("access_token"))?
+        .to_string();
+    let refresh_token = json
+        .get("refresh_token")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    let token_type = json
+        .get("token_type")
+        .and_then(|value| value.as_str())
+        .unwrap_or("bearer")
+        .to_string();
+    let expires_in = json
+        .get("expires_in")
+        .and_then(|value| value.as_f64())
+        .map(|value| value.max(0.0) as u64);
+    let scope = json
+        .get("scope")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    Ok(OAuthTokens {
+        access_token,
+        refresh_token,
+        token_type,
+        expires_in,
+        scope,
+    })
 }
 
 pub struct LoopbackReceiver {
@@ -526,130 +605,587 @@ fn random_bytes(length: usize) -> Result<Vec<u8>, AuthError> {
 }
 
 pub mod http {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use liucast_net::{NetError, SystemTls, TcpTransport, Transport};
+
     use super::AuthError;
+
+    const MAX_URL_LENGTH: usize = 8 * 1024;
+    const MAX_REQUEST_BODY: usize = 64 * 1024;
+    const MAX_RESPONSE_HEADERS: usize = 32 * 1024;
+    const MAX_RESPONSE_BODY: usize = 1024 * 1024;
+    const MAX_RESPONSE_TOTAL: usize = MAX_RESPONSE_HEADERS + MAX_RESPONSE_BODY;
 
     pub struct HttpResponse {
         pub status: u16,
-        pub headers: std::collections::BTreeMap<String, String>,
+        pub headers: BTreeMap<String, String>,
         pub body: Vec<u8>,
     }
 
-    pub fn post_form<T: liucast_net::Transport>(
+    /// Uses an injected transport for loopback HTTP contract tests. HTTPS is
+    /// rejected because an arbitrary injected transport cannot prove TLS use.
+    pub fn post_form<T: Transport>(
         transport: &mut T,
         url: &str,
         headers: &[(&str, &str)],
         body: &str,
     ) -> Result<HttpResponse, AuthError> {
-        let (tls, host, port, path) = parse_http_url(url)?;
-        if tls {
+        let url = HttpUrl::parse(url)?;
+        if url.https {
             return Err(AuthError::TlsUnavailable);
         }
-        let host_header = if port == 80 {
-            host
+        require_loopback(&url)?;
+        post_form_on(transport, &url, headers, body, false)
+    }
+
+    /// Creates the transport from the URL. HTTPS always uses SystemTls and
+    /// never falls back to TCP; plaintext HTTP is accepted only for loopback.
+    pub fn post_form_system(
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+        timeout: Duration,
+    ) -> Result<HttpResponse, AuthError> {
+        let url = HttpUrl::parse(url)?;
+        if url.https {
+            let mut transport = SystemTls::new()
+                .connect(&url.host, url.port, timeout)
+                .map_err(map_net_error)?;
+            post_form_on(&mut transport, &url, headers, body, true)
         } else {
-            format!("{host}:{port}")
-        };
+            require_loopback(&url)?;
+            let mut transport =
+                TcpTransport::connect(&url.host, url.port, timeout).map_err(map_net_error)?;
+            post_form_on(&mut transport, &url, headers, body, false)
+        }
+    }
+
+    pub(super) fn validate_system_url(url: &str) -> Result<(), AuthError> {
+        let url = HttpUrl::parse(url)?;
+        if !url.https {
+            require_loopback(&url)?;
+        }
+        Ok(())
+    }
+
+    fn require_loopback(url: &HttpUrl) -> Result<(), AuthError> {
+        let loopback = url.host.eq_ignore_ascii_case("localhost")
+            || url
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback());
+        if loopback {
+            Ok(())
+        } else {
+            Err(AuthError::InvalidConfig(
+                "plaintext OAuth HTTP is restricted to loopback hosts".into(),
+            ))
+        }
+    }
+
+    fn map_net_error(error: NetError) -> AuthError {
+        match error {
+            NetError::Io(message) => AuthError::Io(message),
+            NetError::InvalidAddress(message) => AuthError::InvalidConfig(message),
+            NetError::Tls(message) => AuthError::Tls(message),
+            NetError::Unsupported(feature) => AuthError::Unsupported(feature),
+            NetError::Closed => AuthError::Io("connection closed".into()),
+        }
+    }
+
+    fn post_form_on<T: Transport>(
+        transport: &mut T,
+        url: &HttpUrl,
+        headers: &[(&str, &str)],
+        body: &str,
+        authenticated_https: bool,
+    ) -> Result<HttpResponse, AuthError> {
+        if url.https && !authenticated_https {
+            return Err(AuthError::TlsUnavailable);
+        }
+        if body.len() > MAX_REQUEST_BODY {
+            return Err(AuthError::Http("OAuth form body exceeds 64 KiB".into()));
+        }
+        let host_header = url.host_header();
         let mut request = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n",
+            "POST {} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n",
+            url.path,
             body.len()
         );
         for (name, value) in headers {
+            if !valid_header_name(name)
+                || value
+                    .bytes()
+                    .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+            {
+                return Err(AuthError::InvalidConfig("invalid HTTP header".into()));
+            }
             request.push_str(&format!("{name}: {value}\r\n"));
         }
         request.push_str("\r\n");
+        if request.len() > MAX_RESPONSE_HEADERS {
+            return Err(AuthError::Http("HTTP request headers exceed 32 KiB".into()));
+        }
         request.push_str(body);
         transport
             .write_all(request.as_bytes())
-            .map_err(|error| AuthError::Io(error.to_string()))?;
-        transport
-            .flush()
-            .map_err(|error| AuthError::Io(error.to_string()))?;
+            .map_err(map_net_error)?;
+        transport.flush().map_err(map_net_error)?;
+
         let mut response = Vec::new();
         let mut buffer = [0_u8; 4096];
+        let mut eof = false;
         loop {
-            let read = transport
-                .read(&mut buffer)
-                .map_err(|error| AuthError::Io(error.to_string()))?;
-            if read == 0 {
-                break;
-            }
-            response.extend_from_slice(&buffer[..read]);
-            if let Some(parsed) = parse_http_response(&response) {
-                if response.len() >= parsed.body_offset + parsed.content_length {
-                    break;
+            if let Some(parsed) = parse_response_head(&response)? {
+                let body = &response[parsed.body_offset..];
+                if body.len() > MAX_RESPONSE_BODY {
+                    return Err(AuthError::Http("HTTP response body exceeds 1 MiB".into()));
+                }
+                match parsed.body_mode {
+                    BodyMode::ContentLength(length) if body.len() == length => {
+                        return Ok(parsed.into_response(body.to_vec()));
+                    }
+                    BodyMode::ContentLength(length) if body.len() > length => {
+                        return Err(AuthError::Http(
+                            "HTTP response exceeds its Content-Length".into(),
+                        ));
+                    }
+                    BodyMode::Chunked => {
+                        if let Some(body) = parse_chunked_body(body)? {
+                            return Ok(parsed.into_response(body));
+                        }
+                    }
+                    _ => {}
                 }
             }
+            if eof {
+                break;
+            }
+            let read = transport.read(&mut buffer).map_err(map_net_error)?;
+            if read == 0 {
+                eof = true;
+                continue;
+            }
+            if response.len().saturating_add(read) > MAX_RESPONSE_TOTAL {
+                return Err(AuthError::Http(
+                    "HTTP response exceeds its size limit".into(),
+                ));
+            }
+            response.extend_from_slice(&buffer[..read]);
         }
-        let parsed = parse_http_response(&response)
-            .ok_or_else(|| AuthError::Http("incomplete HTTP response".into()))?;
-        Ok(HttpResponse {
-            status: parsed.status,
-            headers: parsed.headers,
-            body: response[parsed.body_offset..].to_vec(),
-        })
+
+        let parsed = parse_response_head(&response)?
+            .ok_or_else(|| AuthError::Http("incomplete HTTP response headers".into()))?;
+        let body = &response[parsed.body_offset..];
+        match parsed.body_mode {
+            BodyMode::UntilClose => Ok(parsed.into_response(body.to_vec())),
+            BodyMode::ContentLength(_) => {
+                Err(AuthError::Http("truncated HTTP response body".into()))
+            }
+            BodyMode::Chunked => Err(AuthError::Http("truncated chunked HTTP body".into())),
+        }
     }
 
-    fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), AuthError> {
-        let (tls, rest) = if let Some(rest) = url.strip_prefix("https://") {
-            (true, rest)
-        } else if let Some(rest) = url.strip_prefix("http://") {
-            (false, rest)
-        } else {
-            return Err(AuthError::InvalidConfig(
-                "token URL must use http:// or https://".into(),
-            ));
-        };
-        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((host, port)) if !host.is_empty() => {
-                let port = port
-                    .parse::<u16>()
-                    .map_err(|_| AuthError::InvalidConfig("invalid token port".into()))?;
-                (host.to_string(), port)
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct HttpUrl {
+        https: bool,
+        host: String,
+        port: u16,
+        path: String,
+    }
+
+    impl HttpUrl {
+        fn parse(url: &str) -> Result<Self, AuthError> {
+            if url.is_empty() || url.len() > MAX_URL_LENGTH || !url.is_ascii() {
+                return Err(AuthError::InvalidConfig(
+                    "OAuth URL must be nonempty ASCII of at most 8 KiB".into(),
+                ));
             }
-            _ => (authority.to_string(), if tls { 443 } else { 80 }),
-        };
-        if host.is_empty() {
-            return Err(AuthError::InvalidConfig("token URL is missing host".into()));
+            let (https, rest) = if let Some(rest) = url.strip_prefix("https://") {
+                (true, rest)
+            } else if let Some(rest) = url.strip_prefix("http://") {
+                (false, rest)
+            } else {
+                return Err(AuthError::InvalidConfig(
+                    "OAuth URL must use http:// or https://".into(),
+                ));
+            };
+            if rest.contains('#') || rest.contains('@') || rest.contains('\\') {
+                return Err(AuthError::InvalidConfig(
+                    "OAuth URL credentials, fragments, and backslashes are forbidden".into(),
+                ));
+            }
+            let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+            let authority = &rest[..authority_end];
+            let suffix = &rest[authority_end..];
+            let path = if suffix.is_empty() {
+                "/".to_string()
+            } else if suffix.starts_with('?') {
+                format!("/{suffix}")
+            } else {
+                suffix.to_string()
+            };
+            if path.bytes().any(|byte| byte <= 0x20 || byte == 0x7f) {
+                return Err(AuthError::InvalidConfig(
+                    "OAuth URL contains invalid request-target characters".into(),
+                ));
+            }
+            let default_port = if https { 443 } else { 80 };
+            let (host, port) = if authority.starts_with('[') {
+                let close = authority
+                    .find(']')
+                    .ok_or_else(|| AuthError::InvalidConfig("unterminated IPv6 URL host".into()))?;
+                let host = &authority[1..close];
+                host.parse::<std::net::Ipv6Addr>().map_err(|_| {
+                    AuthError::InvalidConfig("invalid bracketed IPv6 URL host".into())
+                })?;
+                let trailing = &authority[close + 1..];
+                let port = if trailing.is_empty() {
+                    default_port
+                } else {
+                    parse_port(trailing.strip_prefix(':').ok_or_else(|| {
+                        AuthError::InvalidConfig("invalid IPv6 URL authority".into())
+                    })?)?
+                };
+                (host.to_string(), port)
+            } else {
+                if authority.matches(':').count() > 1 {
+                    return Err(AuthError::InvalidConfig(
+                        "IPv6 URL hosts must use brackets".into(),
+                    ));
+                }
+                match authority.rsplit_once(':') {
+                    Some((host, port)) => (host.to_string(), parse_port(port)?),
+                    None => (authority.to_string(), default_port),
+                }
+            };
+            let dns_host = host.strip_suffix('.').unwrap_or(&host);
+            let valid_dns_host = !dns_host.is_empty()
+                && dns_host.len() <= 253
+                && dns_host.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && label
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                });
+            if host.parse::<std::net::IpAddr>().is_err() && !valid_dns_host {
+                return Err(AuthError::InvalidConfig(
+                    "OAuth URL host must be a valid DNS name or IP address".into(),
+                ));
+            }
+            Ok(Self {
+                https,
+                host,
+                port,
+                path,
+            })
         }
-        Ok((tls, host, port, format!("/{path}")))
+
+        fn host_header(&self) -> String {
+            let host = if self.host.contains(':') {
+                format!("[{}]", self.host)
+            } else {
+                self.host.clone()
+            };
+            if self.port == if self.https { 443 } else { 80 } {
+                host
+            } else {
+                format!("{host}:{}", self.port)
+            }
+        }
+    }
+
+    fn parse_port(port: &str) -> Result<u16, AuthError> {
+        let port = port
+            .parse::<u16>()
+            .map_err(|_| AuthError::InvalidConfig("invalid OAuth URL port".into()))?;
+        if port == 0 {
+            return Err(AuthError::InvalidConfig("OAuth URL port is zero".into()));
+        }
+        Ok(port)
+    }
+
+    #[derive(Clone, Copy)]
+    enum BodyMode {
+        ContentLength(usize),
+        Chunked,
+        UntilClose,
     }
 
     struct ParsedResponse {
         status: u16,
-        headers: std::collections::BTreeMap<String, String>,
-        content_length: usize,
+        headers: BTreeMap<String, String>,
+        body_mode: BodyMode,
         body_offset: usize,
     }
 
-    fn parse_http_response(data: &[u8]) -> Option<ParsedResponse> {
-        let header_end = data.windows(4).position(|window| window == b"\r\n\r\n")? + 4;
-        let text = std::str::from_utf8(&data[..header_end]).ok()?;
-        let mut lines = text.split("\r\n");
-        let status = lines
-            .next()?
-            .split_whitespace()
-            .nth(1)?
-            .parse::<u16>()
-            .ok()?;
-        let mut headers = std::collections::BTreeMap::new();
-        let mut content_length = 0;
-        for line in lines {
-            if let Some((name, value)) = line.split_once(':') {
-                let name = name.trim().to_ascii_lowercase();
-                let value = value.trim().to_string();
-                if name == "content-length" {
-                    content_length = value.parse().unwrap_or(0);
-                }
-                headers.insert(name, value);
+    impl ParsedResponse {
+        fn into_response(self, body: Vec<u8>) -> HttpResponse {
+            HttpResponse {
+                status: self.status,
+                headers: self.headers,
+                body,
             }
         }
-        Some(ParsedResponse {
+    }
+
+    fn parse_response_head(data: &[u8]) -> Result<Option<ParsedResponse>, AuthError> {
+        let Some(header_position) = data.windows(4).position(|window| window == b"\r\n\r\n") else {
+            if data.len() > MAX_RESPONSE_HEADERS {
+                return Err(AuthError::Http(
+                    "HTTP response headers exceed 32 KiB".into(),
+                ));
+            }
+            return Ok(None);
+        };
+        let body_offset = header_position + 4;
+        if body_offset > MAX_RESPONSE_HEADERS {
+            return Err(AuthError::Http(
+                "HTTP response headers exceed 32 KiB".into(),
+            ));
+        }
+        let text = std::str::from_utf8(&data[..body_offset])
+            .map_err(|_| AuthError::Http("HTTP response headers are not UTF-8".into()))?;
+        let mut lines = text[..text.len() - 4].split("\r\n");
+        let status_line = lines
+            .next()
+            .ok_or_else(|| AuthError::Http("missing HTTP status line".into()))?;
+        let mut status_parts = status_line.split_whitespace();
+        let version = status_parts.next().unwrap_or_default();
+        if version != "HTTP/1.1" && version != "HTTP/1.0" {
+            return Err(AuthError::Http("unsupported HTTP response version".into()));
+        }
+        let status_text = status_parts.next().unwrap_or_default();
+        if status_text.len() != 3 || !status_text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(AuthError::Http("invalid HTTP status code".into()));
+        }
+        let status = status_text
+            .parse::<u16>()
+            .map_err(|_| AuthError::Http("invalid HTTP status code".into()))?;
+        if (100..200).contains(&status) {
+            return Err(AuthError::Unsupported("interim HTTP responses"));
+        }
+
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            if line.starts_with([' ', '\t']) {
+                return Err(AuthError::Http("folded HTTP headers are forbidden".into()));
+            }
+            let (name, value) = line
+                .split_once(':')
+                .ok_or_else(|| AuthError::Http("malformed HTTP header".into()))?;
+            if !valid_header_name(name) || value.bytes().any(|byte| byte == 0) {
+                return Err(AuthError::Http("invalid HTTP header".into()));
+            }
+            let name = name.to_ascii_lowercase();
+            let value = value.trim_matches([' ', '\t']).to_string();
+            if headers.insert(name, value).is_some() {
+                return Err(AuthError::Http("duplicate HTTP response header".into()));
+            }
+            if headers.len() > 100 {
+                return Err(AuthError::Http("too many HTTP response headers".into()));
+            }
+        }
+        let content_length = headers
+            .get("content-length")
+            .map(|value| {
+                value
+                    .parse::<usize>()
+                    .map_err(|_| AuthError::Http("invalid HTTP Content-Length".into()))
+            })
+            .transpose()?;
+        if content_length.is_some_and(|length| length > MAX_RESPONSE_BODY) {
+            return Err(AuthError::Http("HTTP response body exceeds 1 MiB".into()));
+        }
+        let transfer_encoding = headers.get("transfer-encoding");
+        if transfer_encoding.is_some() && content_length.is_some() {
+            return Err(AuthError::Http(
+                "HTTP response has both Transfer-Encoding and Content-Length".into(),
+            ));
+        }
+        let chunked = transfer_encoding
+            .map(|value| {
+                if value.eq_ignore_ascii_case("chunked") {
+                    Ok(true)
+                } else {
+                    Err(AuthError::Unsupported("HTTP transfer coding"))
+                }
+            })
+            .transpose()?
+            .unwrap_or(false);
+        if headers
+            .get("content-encoding")
+            .is_some_and(|value| !value.eq_ignore_ascii_case("identity"))
+        {
+            return Err(AuthError::Unsupported("compressed HTTP responses"));
+        }
+        let body_mode = if chunked {
+            BodyMode::Chunked
+        } else if let Some(length) = content_length {
+            BodyMode::ContentLength(length)
+        } else {
+            BodyMode::UntilClose
+        };
+        Ok(Some(ParsedResponse {
             status,
             headers,
-            content_length,
-            body_offset: header_end,
-        })
+            body_mode,
+            body_offset,
+        }))
+    }
+
+    fn parse_chunked_body(data: &[u8]) -> Result<Option<Vec<u8>>, AuthError> {
+        let mut position = 0_usize;
+        let mut output = Vec::new();
+        loop {
+            let Some(line_length) = data[position..]
+                .windows(2)
+                .position(|window| window == b"\r\n")
+            else {
+                return Ok(None);
+            };
+            if line_length == 0 || line_length > 16 {
+                return Err(AuthError::Http("invalid HTTP chunk size line".into()));
+            }
+            let size_text = std::str::from_utf8(&data[position..position + line_length])
+                .map_err(|_| AuthError::Http("invalid HTTP chunk size".into()))?;
+            if !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(AuthError::Unsupported("HTTP chunk extensions"));
+            }
+            let size = usize::from_str_radix(size_text, 16)
+                .map_err(|_| AuthError::Http("invalid HTTP chunk size".into()))?;
+            position += line_length + 2;
+            if size == 0 {
+                if data.len() < position + 2 {
+                    return Ok(None);
+                }
+                if &data[position..position + 2] != b"\r\n" {
+                    return Err(AuthError::Unsupported("HTTP chunk trailers"));
+                }
+                position += 2;
+                if position != data.len() {
+                    return Err(AuthError::Http("data follows the final HTTP chunk".into()));
+                }
+                return Ok(Some(output));
+            }
+            if output.len().saturating_add(size) > MAX_RESPONSE_BODY {
+                return Err(AuthError::Http("HTTP response body exceeds 1 MiB".into()));
+            }
+            let end = position
+                .checked_add(size)
+                .ok_or_else(|| AuthError::Http("HTTP chunk size overflow".into()))?;
+            let record_end = end
+                .checked_add(2)
+                .ok_or_else(|| AuthError::Http("HTTP chunk size overflow".into()))?;
+            if data.len() < record_end {
+                return Ok(None);
+            }
+            if &data[end..record_end] != b"\r\n" {
+                return Err(AuthError::Http(
+                    "HTTP chunk is missing its terminator".into(),
+                ));
+            }
+            output.extend_from_slice(&data[position..end]);
+            position = record_end;
+        }
+    }
+
+    fn valid_header_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(
+                        byte,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn system_urls_are_https_or_loopback_only() {
+            assert!(validate_system_url("https://id.twitch.tv/oauth2/token").is_ok());
+            assert!(validate_system_url("http://127.0.0.1:8080/token").is_ok());
+            assert!(validate_system_url("http://[::1]:8080/token").is_ok());
+            assert!(validate_system_url("http://localhost/token").is_ok());
+            assert!(validate_system_url("http://example.com/token").is_err());
+            assert!(validate_system_url("https://user@example.com/token").is_err());
+            assert!(validate_system_url("https://example.com/token#fragment").is_err());
+            assert!(validate_system_url("https://::1/token").is_err());
+            assert!(validate_system_url("https://exa mple.com/token").is_err());
+            assert!(validate_system_url("https://example..com/token").is_err());
+            assert!(validate_system_url("https://bad_host.example/token").is_err());
+        }
+
+        #[test]
+        fn injected_https_never_writes_plaintext() {
+            let mut transport = liucast_net::MemoryTransport::default();
+            assert!(matches!(
+                post_form(
+                    &mut transport,
+                    "https://id.twitch.tv/oauth2/token",
+                    &[],
+                    "secret=value"
+                ),
+                Err(AuthError::TlsUnavailable)
+            ));
+            assert!(transport.written().is_empty());
+        }
+
+        #[test]
+        fn response_framing_is_strict_and_bounded() {
+            let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+            let parsed = parse_response_head(response).unwrap().unwrap();
+            assert_eq!(parsed.status, 200);
+            assert!(matches!(parsed.body_mode, BodyMode::ContentLength(2)));
+            assert!(
+                parse_response_head(b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n").is_err()
+            );
+            assert!(parse_response_head(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"
+            )
+            .is_err());
+            assert!(
+                parse_response_head(b"HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n").is_err()
+            );
+
+            let mut close_delimited = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+            close_delimited.resize(close_delimited.len() + MAX_RESPONSE_BODY + 1, b'x');
+            let mut transport = liucast_net::MemoryTransport::new(close_delimited);
+            assert!(post_form(&mut transport, "http://localhost/token", &[], "").is_err());
+        }
+
+        #[test]
+        fn chunked_response_decoding_is_bounded_and_rejects_trailing_data() {
+            assert_eq!(
+                parse_chunked_body(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n").unwrap(),
+                Some(b"Wikipedia".to_vec())
+            );
+            assert!(parse_chunked_body(b"4\r\nWiki").unwrap().is_none());
+            assert!(parse_chunked_body(b"0\r\n\r\ntrailing").is_err());
+            assert!(parse_chunked_body(b"1;x=y\r\na\r\n0\r\n\r\n").is_err());
+        }
     }
 }
 
@@ -793,6 +1329,74 @@ mod tests {
         assert_eq!(tokens.refresh_token.as_deref(), Some("refresh"));
         assert_eq!(tokens.expires_in, Some(3600));
         assert!(!format!("{tokens:?}").contains("\"access\""));
+    }
+
+    #[test]
+    fn system_oauth_uses_loopback_tcp_and_fresh_connections() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for request_index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                loop {
+                    let count = stream.read(&mut buffer).unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&buffer[..count]);
+                    let Some(header_end) = request
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                        .map(|position| position + 4)
+                    else {
+                        continue;
+                    };
+                    let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+                    let content_length = headers
+                        .split("\r\n")
+                        .find_map(|line| line.strip_prefix("Content-Length: "))
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap();
+                    if request.len() >= header_end + content_length {
+                        break;
+                    }
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.starts_with("POST /token HTTP/1.1\r\n"));
+                if request_index == 0 {
+                    assert!(request.contains("grant_type=authorization_code"));
+                    assert!(request.contains("code_verifier=verifier"));
+                } else {
+                    assert!(request.contains("grant_type=refresh_token"));
+                    assert!(request.contains("refresh_token=refresh"));
+                }
+                let body = r#"{"access_token":"access","refresh_token":"refresh"}"#;
+                let split = body.len() / 2;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{split:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                    &body[..split],
+                    body.len() - split,
+                    &body[split..]
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+
+        let mut config =
+            OAuthProvider::Twitch.config("client", "http://127.0.0.1/callback", vec![]);
+        config.token_url = format!("http://{address}/token");
+        let client = SystemOAuthClient::new(config, std::time::Duration::from_secs(2)).unwrap();
+        let exchanged = client.exchange_code("code", "verifier").unwrap();
+        assert_eq!(exchanged.access_token, "access");
+        let refreshed = client.refresh("refresh").unwrap();
+        assert_eq!(refreshed.access_token, "access");
+        server.join().unwrap();
     }
 
     #[test]

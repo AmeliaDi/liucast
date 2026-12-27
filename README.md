@@ -17,9 +17,32 @@ C/GStreamer/GTK se conserva en `legacy/`, fuera del workspace.
 - **Software de referencia:** captura sintética RGBA/PCM, codificador software
   RAW/PCM, mezclador de audio y grabación a MKV. Es una ruta real y verificable,
   pero no comprime vídeo ni audio.
+- **VA-API H.264 en Linux:** sesión real sobre `renderD*` AMD/amdgpu mediante
+  carga dinámica de `libva`/`libva-drm`, superficies NV12, CBR, 30/60 FPS e
+  intervalo de keyframes. `liucast vaapi-smoke` codifica 60–120 frames reales a
+  MKV y valida avcC, NAL y bloques. En el host se probaron `1002:73ff` y
+  `1002:1681`.
+- **Captura real Linux:** vídeo de escritorio por `xdg-desktop-portal` ScreenCast
+  + PipeWire (`WaylandPortal`), con PipeWire directo a un nodo explícito y
+  respaldo DRM/KMS sobre framebuffer lineal 8-bit. Audio por ALSA (`S16_LE`)
+  conectado al `AudioMixer` interno. `liucast record-live` graba 10 s reales a
+  MKV con VA-API H.264 + PCM, sincroniza PTS/DTS en un timeline común y reporta
+  latencia, CPU/GPU y `drop_reasons` de `liucast-stream`.
+- **TLS 1.3 mínimo fail-closed:** X25519, AES-128-GCM, SHA-256/HKDF, X.509 con
+  raíces del sistema Linux, hostname/SAN, vigencia, BasicConstraints/EKU y
+  firmas P-256/RSA. RTMPS y OAuth de producción usan TLS sin degradar a texto
+  plano; handshakes reales sin credenciales contra Twitch y Google pasan. En
+  Windows las raíces del sistema aún no están implementadas: falla cerrado.
 - **Multistreaming:** salidas independientes con lienzos 16:9 y 9:16, FPS,
   bitrates, colas acotadas, descarte por salida, workers, reconexión con backoff
-  y métricas. Una salida lenta no bloquea a las demás.
+  y métricas. Una salida lenta no bloquea a las demás. El video RAW/sintético
+  hacia destinos externos se bloquea por defecto; `--allow-synthetic` es solo
+  una excepción explícita para pruebas con sinks falsos.
+- **Preflight:** `liucast preflight --platform P --ingest rtmps://...` valida
+  antes de emitir: GPU/encoder `Verified` mediante smoke real VA-API de 3
+  frames, captura PipeWire/Wayland portal + ALSA `Live`, resolución/bitrate/IDR,
+  handshake TLS 1.3 fail-closed contra el endpoint `rtmps://` y credencial en el
+  llavero (`org.liucast.LiuCast`). Cualquier check fallido bloquea la emisión.
 - **RTMP:** handshake, connect/publish, chunks AMF0, FLV packetization y sink
   integrable con el motor multistream. No se ha validado contra un ingest real.
 - **OAuth:** Authorization Code + PKCE S256, SHA-256 interno, `state`, receptor
@@ -39,32 +62,48 @@ C/GStreamer/GTK se conserva en `legacy/`, fuera del workspace.
 
 ## Contratos, detección y límites reales
 
-- **Encoders comprimidos:** no hay codificador H.264/H.265/AV1/VP9 software
-  implementado. VA-API, Vulkan Video, V4L2/M2M, NVENC, AMF, QSV, Media
-  Foundation y DXGI se detectan mediante APIs nativas cuando existen, pero sus
-  sesiones de codificación no están implementadas. Se reportan como `Detected`
-  o `Unavailable`, nunca como `Live`.
-- **Captura nativa:** PipeWire, xdg-desktop-portal/Wayland, DRM/KMS, V4L2,
-  DXGI Desktop Duplication, WGC, ALSA y WASAPI tienen backend y sonda de
-  runtime. La captura real y zero-copy está pendiente. La fuente sintética es la
-  única captura `Live` actual.
-- **Transportes:** RTMPS no tiene TLS y devuelve `TlsUnavailable`. SRT tiene
-  codecs de paquetes y estructuras de handshake, pero no sesión caller/listener.
-  WHIP tiene señalización HTTP/SDP y parsing de offer/answer, pero no ICE,
-  DTLS ni SRTP. RTMP/RTMPS no se validaron contra un ingest externo.
-- **OAuth:** el intercambio por HTTPS de producción requiere TLS, por lo que el
-  flujo real contra Twitch/YouTube/TikTok no puede completarse todavía. El
-  contrato HTTP local y el almacenamiento de tokens sí están probados. TikTok
-  se marca como dependiente de acceso/scopes aprobados; no se asume API pública.
+- **Encoders comprimidos:** VA-API H.264 es `Live` en Linux cuando abre una
+  sesión real y pasa validación de NAL; no hay codificador H.264 software.
+  Vulkan Video, V4L2/M2M, NVENC, AMF, QSV, Media Foundation y DXGI se detectan
+  mediante APIs nativas cuando existen, pero sus sesiones de codificación no
+  están implementadas y se reportan como `Detected` o `Unavailable`.
+- **Captura nativa:** en Linux, `WaylandPortal`, `PipeWire`, `DrmKms` y `Alsa`
+  son `Live` cuando el runtime y los permisos están presentes; `record-live`
+  usó portal + PipeWire y ALSA reales en el host. V4L2, DXGI Desktop Duplication,
+  WGC y WASAPI siguen siendo sondas `Detected` sin sesión. La importación
+  DMA-BUF zero-copy y la conversión SIMD están marcadas con `TODO(opt-hw)` en
+  captura y VA-API; hoy hay una copia CPU por frame y conversión escalar.
+- **Transportes:** RTMPS usa TLS 1.3 fail-closed en Linux; `preflight` verifica
+  el handshake real contra el endpoint `rtmps://` antes de emitir, pero no se
+  validó un publish completo contra un ingest externo. SRT tiene codecs de
+  paquetes y estructuras de handshake, pero no sesión caller/listener. WHIP
+  tiene señalización HTTP/SDP y parsing de offer/answer, pero no ICE, DTLS ni
+  SRTP.
+- **Política RAW/sintético:** `OutputConfig::allow_synthetic` y
+  `--allow-synthetic` están desactivados por defecto; `liucast-stream`,
+  `StudioController`, `platform` y los sinks RTMP rechazan RAW/sintético hacia
+  destinos externos. Las salidas locales `File`/MKV no se bloquean.
+- **TLS:** el subconjunto mínimo acepta TLS 1.3, X25519 y AES-128-GCM-SHA256.
+  Rechaza TLS 1.2, HelloRetryRequest, PSK/resumption, 0-RTT, grupos no X25519,
+  revocación online y raíces de sistema no Linux; siempre falla cerrado. No se
+  ha ejecutado un flujo OAuth completo con secretos reales.
+- **OAuth:** en Linux el exchange/refresh de producción usa
+  `SystemOAuthClient` sobre TLS verificado y guarda tokens en el llavero;
+  `auth-token` expone ese flujo. El contrato HTTP local sigue disponible para
+  pruebas y solo admite loopback. TikTok se marca como dependiente de
+  acceso/scopes aprobados; no se asume API pública.
 - **UI:** modelo, eventos y backend headless. No hay ventana nativa ni
   persistencia de layout.
-- **Hardware/plataformas/widgets:** `hw-probe` detecta hardware real y caché,
-  pero los perfiles siguen `Unverified` hasta una prueba de encoder real.
-  TikTok requiere acceso aprobado. Los widgets son funcionales en headless;
-  el renderer visual nativo sigue pendiente.
-- **Criterios de producto:** 1080p60 durante una hora, deriva A/V, pérdida de
-  cuadros, tolerancia a fallos de red/widgets y grabación real de escritorio no
-  están verificados.
+- **Hardware/plataformas/widgets:** `hw-probe` detecta hardware real y caché;
+  un perfil solo pasa a `Verified` tras una sesión de encode real con sus
+  parámetros y NAL válidos. Los perfiles fallidos o no ejecutables permanecen
+  `ProbeFailed`/`Unverified`. No se ha validado una hora a 1080p60 ni deriva A/V.
+  TikTok requiere acceso aprobado. Los widgets son funcionales en headless; el
+  renderer visual nativo sigue pendiente.
+- **Criterios de producto:** 1080p60 durante una hora, deriva A/V prolongada y
+  pérdida de cuadros bajo carga sostenida no están verificados. La grabación real
+  de escritorio se verificó 10 s en el host (2560x1440@30, portal/PipeWire +
+  ALSA + VA-API + MKV), no en sesiones largas ni en otros compositores.
 
 ## Ejecutar
 
@@ -80,6 +119,9 @@ cargo run -p liucast-app -- hw-probe --refresh --json
 cargo run -p liucast-app -- hw-probe --apply
 cargo run -p liucast-app -- platforms
 cargo run -p liucast-app -- platform validate --platform twitch --stream-key KEY
+cargo run -p liucast-app -- preflight --platform twitch \
+  --ingest rtmps://id.twitch.tv:443/app --width 1920 --height 1080 --fps 60 \
+  --bitrate 6000 --keyframe-interval 120
 cargo run -p liucast-app -- widget layout --output /tmp/liucast-layout.json
 cargo run -p liucast-app -- widget mock --layout /tmp/liucast-layout.json
 cargo run -p liucast-app -- replay test --output /tmp/liucast-replay.mkv
@@ -94,6 +136,18 @@ cargo run -p liucast-app -- record --synthetic \
   --output /tmp/liucast.mkv --container mkv \
   --video-codec raw --audio-codec pcm \
   --width 64 --height 36 --fps 10 --duration-ms 1000
+
+# Encode H.264 real por VA-API y validación del MKV resultante
+cargo run -p liucast-app -- vaapi-smoke \
+  --output /tmp/liucast-vaapi-smoke.mkv --frames 60 --fps 30
+
+# Grabación local real Linux de 10 s (portal/PipeWire + ALSA + VA-API + MKV)
+cargo run --release -p liucast-app -- record-live \
+  --output /tmp/liucast-live-10s.mkv --duration-ms 10000
+
+# Intercambio OAuth de producción sobre TLS (guarda el token en el llavero)
+cargo run -p liucast-app -- auth-token --provider twitch --client-id ID \
+  --code CODE --verifier PKCE_VERIFIER
 ```
 
 Si se selecciona `--video-codec h264` u otro códec comprimido sin un backend
@@ -107,11 +161,14 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 cargo run -p xtask -- verify
 cargo run -p xtask -- matrix
+cargo run -p xtask -- package
 cargo test -p liucast-secrets -- --ignored -- --test-threads=1
 ```
 
-`verify` ejecuta formato, clippy con `-D warnings`, todos los tests, self-test
-MKV y los paquetes Blood. `matrix` ejecuta `cargo check --workspace --all-targets`
+`verify` ejecuta formato, clippy con `-D warnings`, todos los tests (incluida la
+integración de reconexión con caída simulada, backoff, `DropOldest`/resync por
+keyframe y MKV local), self-test MKV y los paquetes Blood. `matrix` ejecuta
+`cargo check --workspace --all-targets`
 y `cargo clippy -- -D warnings` para:
 
 - `x86_64-unknown-linux-gnu`
@@ -120,9 +177,16 @@ y `cargo clippy -- -D warnings` para:
 - `aarch64-pc-windows-msvc`
 
 Las pruebas de runtime solo se ejecutan en el host. En compilación cruzada se
-omite la generación de Blood por falta de sysroots/linker; en Windows se
-compila el cargador dinámico real. Consulta `../HANDOFF_OPT.md` para la matriz
-exacta, el estado funcional de cada backend y las optimizaciones pendientes.
+omite la generación de Blood con el único flag `LIOCAST_BLOOD_SKIP_BUILD=1`; en
+Linux se usa un stub Rust explícito y en Windows solo se compila el cargador
+dinámico. La DLL de Blood no se enlaza en Windows hasta contar con enlace nativo
+contra el callback del host; el ejecutable informa Blood no disponible. Consulta
+`docs/blood-rust-boundary.md` y `../HANDOFF_OPT.md`.
+
+`package` escribe en `dist/` (ignorado por Git) los cuatro artefactos de release
+y `SHA256SUMS.txt` con metadatos fijos, gzip almacenado y ar/tar implementados en
+Rust puro. El workflow `.github/workflows/release.yml` ejecuta `verify`, `matrix`
+y `package` en tags `v*` y comprueba checksums además de exigir un checkout limpio.
 
 ## Estructura
 

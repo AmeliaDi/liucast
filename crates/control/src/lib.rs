@@ -93,6 +93,7 @@ pub enum ControlError {
     Stream(StreamError),
     Transport(TransportError),
     MissingCredential(u64),
+    SyntheticBlocked(String),
 }
 
 impl fmt::Display for ControlError {
@@ -107,6 +108,9 @@ impl fmt::Display for ControlError {
             Self::Transport(error) => write!(f, "transport error: {error}"),
             Self::MissingCredential(id) => {
                 write!(f, "output {id} has no stream key/credential configured")
+            }
+            Self::SyntheticBlocked(message) => {
+                write!(f, "RAW/synthetic external output blocked: {message}")
             }
         }
     }
@@ -149,10 +153,13 @@ pub struct StudioController {
     frames_encoded: u64,
     audio_buffers_encoded: u64,
     bytes_encoded: u64,
+    allow_synthetic: bool,
+    synthetic_source: bool,
 }
 
 impl StudioController {
     pub fn new(profile: StudioProfile) -> Self {
+        let synthetic_source = profile.video.codec == VideoCodec::RawRgba;
         Self {
             profile,
             encoder_registry: EncoderRegistry::platform(),
@@ -164,7 +171,39 @@ impl StudioController {
             frames_encoded: 0,
             audio_buffers_encoded: 0,
             bytes_encoded: 0,
+            allow_synthetic: false,
+            synthetic_source,
         }
+    }
+
+    /// Explicit test-only override for sending RAW/synthetic video to external
+    /// destinations. Production callers must leave this disabled.
+    pub fn set_allow_synthetic(&mut self, allow: bool) {
+        self.allow_synthetic = allow;
+    }
+
+    /// Marks the active source as synthetic even when encoded to H.264.
+    pub fn set_synthetic_source(&mut self, synthetic: bool) {
+        self.synthetic_source = synthetic;
+    }
+
+    fn validate_output_safety(&self) -> Result<(), ControlError> {
+        let external: Vec<u64> = self
+            .profile
+            .outputs
+            .iter()
+            .filter(|output| output.transport != TransportKind::File)
+            .map(|output| output.id)
+            .collect();
+        if external.is_empty() || self.allow_synthetic {
+            return Ok(());
+        }
+        if self.synthetic_source || self.profile.video.codec == VideoCodec::RawRgba {
+            return Err(ControlError::SyntheticBlocked(format!(
+                "outputs {external:?} use external transports with RAW/synthetic video; pass --allow-synthetic only for tests"
+            )));
+        }
+        Ok(())
     }
 
     pub fn with_registries(
@@ -367,6 +406,7 @@ impl StudioController {
                 "outputs are already active".into(),
             ));
         }
+        self.validate_output_safety()?;
         if sinks.len() != self.profile.outputs.len() {
             return Err(ControlError::InvalidConfig(
                 "one sink per configured output is required".into(),
@@ -400,6 +440,7 @@ impl StudioController {
                 "at least one output is required".into(),
             ));
         }
+        self.validate_output_safety()?;
         let mut sinks: Vec<(u64, Box<dyn PacketSink>)> = Vec::new();
         for output in &self.profile.outputs {
             match output.transport {
@@ -611,6 +652,9 @@ mod tests {
         assert_eq!(profile.outputs[0].canvas.fps, 60);
         assert_eq!(profile.outputs[1].canvas.fps, 30);
         let mut controller = StudioController::new(profile);
+        // The raw reference profile is synthetic; external outputs require the
+        // explicit test-only override.
+        controller.set_allow_synthetic(true);
         let settings = EncoderSettings::new(
             Some(controller.profile().video.clone()),
             Some(controller.profile().audio.clone()),
@@ -685,12 +729,76 @@ mod tests {
 
     #[test]
     fn start_outputs_requires_credentials_without_touching_network() {
-        let mut profile = StudioProfile::raw_reference("test");
+        let mut profile = StudioProfile::new("test");
         profile.outputs = vec![OutputConfig::new(1, "RTMP", Canvas::landscape_1080p60())];
         let mut controller = StudioController::new(profile);
         assert!(matches!(
             controller.start_outputs(),
             Err(ControlError::MissingCredential(1))
         ));
+    }
+
+    #[test]
+    fn raw_or_synthetic_external_outputs_require_explicit_test_override() {
+        let mut profile = StudioProfile::raw_reference("test");
+        profile.outputs = vec![OutputConfig::new(
+            1,
+            "RTMP 16:9",
+            Canvas::landscape_1080p60(),
+        )];
+        let mut controller = StudioController::new(profile);
+        assert!(matches!(
+            controller.start_with_sinks(vec![(
+                1,
+                Box::new(CollectSink {
+                    packets: Arc::new(Mutex::new(Vec::new()))
+                })
+            )]),
+            Err(ControlError::SyntheticBlocked(_))
+        ));
+        controller.set_allow_synthetic(true);
+        controller
+            .start_with_sinks(vec![(
+                1,
+                Box::new(CollectSink {
+                    packets: Arc::new(Mutex::new(Vec::new())),
+                }),
+            )])
+            .unwrap();
+        controller.stop_outputs().unwrap();
+
+        // H.264-encoded synthetic capture is still blocked unless explicitly marked.
+        let mut profile = StudioProfile::new("h264-synthetic");
+        profile.outputs = vec![OutputConfig::new(
+            1,
+            "RTMP 16:9",
+            Canvas::landscape_1080p60(),
+        )];
+        let mut controller = StudioController::new(profile);
+        controller.set_synthetic_source(true);
+        assert!(matches!(
+            controller.start_with_sinks(vec![(
+                1,
+                Box::new(CollectSink {
+                    packets: Arc::new(Mutex::new(Vec::new())),
+                }),
+            )]),
+            Err(ControlError::SyntheticBlocked(_))
+        ));
+        // File/local destinations are never treated as external.
+        let mut profile = StudioProfile::raw_reference("local");
+        let mut output = OutputConfig::new(1, "local", Canvas::landscape_1080p60());
+        output.transport = TransportKind::File;
+        profile.outputs = vec![output];
+        let mut controller = StudioController::new(profile);
+        controller
+            .start_with_sinks(vec![(
+                1,
+                Box::new(CollectSink {
+                    packets: Arc::new(Mutex::new(Vec::new())),
+                }),
+            )])
+            .unwrap();
+        controller.stop_outputs().unwrap();
     }
 }

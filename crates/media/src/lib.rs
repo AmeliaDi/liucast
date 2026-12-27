@@ -236,9 +236,9 @@ pub struct PacketRecordingSession {
 }
 
 enum PacketMuxer {
-    Mkv(MkvMuxer<Box<dyn std::io::Write>>),
-    Flv(FlvMuxer<Box<dyn std::io::Write>>),
-    Fmp4(Fmp4Muxer<Box<dyn std::io::Write>>),
+    Mkv(MkvMuxer<Box<dyn std::io::Write + Send>>),
+    Flv(FlvMuxer<Box<dyn std::io::Write + Send>>),
+    Fmp4(Fmp4Muxer<Box<dyn std::io::Write + Send>>),
 }
 
 impl PacketMuxer {
@@ -258,7 +258,7 @@ impl PacketMuxer {
         }
     }
 
-    fn finish(self) -> Result<Box<dyn std::io::Write>, MediaError> {
+    fn finish(self) -> Result<Box<dyn std::io::Write + Send>, MediaError> {
         match self {
             Self::Mkv(muxer) => muxer.finish().map_err(MediaError::from),
             Self::Flv(muxer) => Muxer::finish(muxer).map_err(MediaError::from),
@@ -282,7 +282,7 @@ impl PacketRecordingSession {
         }
         let file = std::fs::File::create(&config.output_path)
             .map_err(|error| MediaError::Io(error.to_string()))?;
-        let writer: Box<dyn std::io::Write> = Box::new(file);
+        let writer: Box<dyn std::io::Write + Send> = Box::new(file);
         let muxer: PacketMuxer = match config.container {
             RecordingContainer::Mkv => {
                 let tracks = liucast_container::mkv_tracks(&config.tracks)?;

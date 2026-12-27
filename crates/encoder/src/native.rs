@@ -7,7 +7,7 @@ mod platform {
     use super::*;
     use std::ffi::{c_char, c_int, c_void, CString};
 
-    #[link(name = "dl")]
+    #[cfg_attr(not(target_env = "musl"), link(name = "dl"))]
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -71,29 +71,17 @@ mod platform {
     pub(crate) fn backends() -> Vec<Box<dyn EncoderBackend>> {
         use liucast_codec::{Codec, VideoCodec};
 
+        use crate::vaapi::VaapiBackend;
+
         let dri = device_exists("/dev/dri", "renderD") || device_exists("/dev/dri", "card");
         let video_devices = device_exists("/dev", "video");
-        let vaapi = dri && library_has_symbol("libva.so.2", "vaInitialize");
         let vulkan = dri && library_has_symbol("libvulkan.so.1", "vkCreateInstance");
         let nvenc = library_has_symbol("libnvidia-encode.so.1", "NvEncodeAPICreateInstance");
         let amf = library_has_symbol("libamfrt64.so", "AMFInit");
         let qsv = library_has_symbol("libmfx.so.1", "MFXInit");
 
         vec![
-            backend(
-                EncoderBackendKind::Vaapi,
-                "VA-API native probe",
-                true,
-                vec![
-                    Codec::Video(VideoCodec::H264),
-                    Codec::Video(VideoCodec::H265),
-                    Codec::Video(VideoCodec::Av1),
-                    Codec::Video(VideoCodec::Vp9),
-                ],
-                vaapi,
-                "libva and a DRM render node were found; encode session is not implemented",
-                "libva/DRM render node not available",
-            ),
+            Box::new(VaapiBackend::new()),
             backend(
                 EncoderBackendKind::VulkanVideo,
                 "Vulkan Video native probe",

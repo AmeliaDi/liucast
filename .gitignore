@@ -33,6 +33,7 @@ blood-cache/
 /legacy/
 
 # ── Salidas locales de liucast (record / self-test / replay) ───────────
+/dist/
 *.mkv
 *.flv
 *.mp4

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use liucast_auth::{OAuthClient, OAuthProvider, PkcePair};
+use liucast_auth::{OAuthClient, OAuthProvider, OAuthTokenStore, PkcePair, SystemOAuthClient};
 use liucast_capture::{
     AudioCaptureSettings, CaptureBackendKind, CaptureRegistry, VideoCaptureSettings,
 };
@@ -23,11 +23,16 @@ use liucast_platform::{
     ApiAccess, ConnectionRequest, PlatformKind, PlatformOutput, PlatformRegistry,
 };
 use liucast_replay::{PacketRingBuffer, ReplayConfig};
+use liucast_secrets::SystemSecretStore;
 use liucast_ui::{NativeBackend, UiBackend, UiError};
 use liucast_widget::{
     Anchor, CanvasSpec, EventSource, EventTopic, MockConnector, NormalizedRect, Widget,
     WidgetCanvas, WidgetConfig, WidgetKind, WidgetLayout, WidgetPlacement,
 };
+
+mod preflight;
+#[cfg(target_os = "linux")]
+mod record_live;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -63,6 +68,7 @@ fn run(arguments: Vec<String>) -> Result<(), String> {
         [command, rest @ ..] if command == "hw-probe" => hw_probe(rest),
         [command] if command == "platforms" => list_platforms(),
         [command, rest @ ..] if command == "platform" => platform_command(rest),
+        [command, rest @ ..] if command == "preflight" => preflight::run(rest),
         [command, rest @ ..] if command == "widget" => widget_command(rest),
         [command, rest @ ..] if command == "replay" => replay_command(rest),
         [command] if command == "self-test" => self_test(None),
@@ -70,7 +76,16 @@ fn run(arguments: Vec<String>) -> Result<(), String> {
             self_test(Some(PathBuf::from(path)))
         }
         [command, rest @ ..] if command == "record" => record(rest),
+        #[cfg(target_os = "linux")]
+        [command, rest @ ..] if command == "record-live" => record_live::run(rest),
+        #[cfg(not(target_os = "linux"))]
+        [command, rest @ ..] if command == "record-live" => {
+            let _ = rest;
+            Err("record-live is available only on Linux".into())
+        }
+        [command, rest @ ..] if command == "vaapi-smoke" => vaapi_smoke(rest),
         [command, rest @ ..] if command == "auth-url" => auth_url(rest),
+        [command, rest @ ..] if command == "auth-token" => auth_token(rest),
         [command] if command == "ui" => match NativeBackend.present(&empty_snapshot()) {
             Err(UiError::Unsupported(feature)) => Err(format!(
                 "native UI unavailable: {feature}; use `liucast self-test`"
@@ -99,7 +114,12 @@ Usage:\n\
   liucast platforms             List platform connectors and API requirements\n\
   liucast platform validate --platform P --stream-key KEY [--ingest URL]\n\
                                  [--vertical] [--credential-id ID]\n\
+                                 [--allow-synthetic] (test-only RAW override)\n\
   liucast platform plan ...     Build an output config without connecting\n\
+  liucast preflight --platform P [--ingest rtmps://...]\n\
+                                 Validate VA-API Verified encoder, PipeWire/ALSA,\n\
+                                 resolution/bitrate/IDR, TLS 1.3 handshake and\n\
+                                 keyring credentials before emitting\n\
   liucast widget layout --output PATH\n\
   liucast widget mock [--layout PATH]\n\
   liucast widget snap --layout PATH --widget ID --canvas ID --x X --y Y\n\
@@ -110,8 +130,14 @@ Usage:\n\
                                  Write and parse a synthetic MKV\n\
   liucast record --synthetic [options]\n\
                                  Run the synthetic capture/encoder/muxer path\n\
+  liucast record-live [options] Real 10s Linux recording: portal/PipeWire video,\n\
+                                 ALSA audio, VA-API H.264 + PCM, MKV + stream stats\n\
+  liucast vaapi-smoke [options]  Encode 60-120 real H.264 frames to MKV on VA-API\n\
   liucast auth-url --provider P --client-id ID [--redirect-uri URI] [--scope S]\n\
                                  Build an OAuth PKCE authorization URL\n\
+  liucast auth-token --provider P --client-id ID\n\
+                                 (--code CODE --verifier V | --refresh-token R)\n\
+                                 Exchange tokens over verified TLS into keyring\n\
   liucast ui                    Check native UI availability\n\
   liucast --version             Print version\n\
   liucast --help                Print this help\n\
@@ -124,8 +150,42 @@ Record options:\n\
   --encoder auto|software|vaapi|vulkan|v4l2|nvenc|amf|qsv|media-foundation|dxgi\n\
   --width N --height N --fps N  Video format (default: 64x36 at 10 fps)\n\
   --sample-rate N --channels N  Audio format (default: 48000 Hz, stereo)\n\
-  --bitrate N                   Video bitrate in kbps (default: 1000)\n\
-  --duration-ms N               Synthetic duration (default: 1000)\n\
+  --bitrate N                   Video bitrate in kbps (default 1000)\n\
+  --duration-ms N               Synthetic duration (default 1000)\n\
+\n\
+Record-live options (Linux):\n\
+  --output PATH                 Output MKV (default: temporary)\n\
+  --duration-ms N               Record duration (default: 10000)\n\
+  --fps N                       Video frame rate (default: 30)\n\
+  --bitrate N                   Video CBR kbps (default: 6000)\n\
+  --keyframe-interval N         IDR interval in frames (default: 30)\n\
+  --video-source auto|portal|pipewire|drm\n\
+  --pipewire-target NODE        PipeWire node id/name for --video-source pipewire\n\
+  --audio-device NAME           ALSA PCM name (default: default)\n\
+  --sample-rate N --channels N  Audio format (default: 48000 Hz, 2 channels)\n\
+  --width N --height N          Force target dimensions (default: native portal size)\n\
+  --device PATH                 VA-API DRM render node (default: auto-detect)\n\
+  --queue-capacity N            liucast-stream queue capacity (default: 2048)\n\
+\n\
+Preflight options:\n\
+  --platform P                  twitch|youtube|tiktok|rtmp|rtmps\n\
+  --ingest URL                  rtmps:// ingest URL (required for TLS 1.3 check)\n\
+  --width N --height N --fps N  Output video parameters\n\
+  --bitrate N --audio-bitrate N Video/audio bitrates\n\
+  --keyframe-interval N         IDR interval in frames (max 10 s)\n\
+  --credential-id ID            Output credential id (metadata only)\n\
+  --keyring-service NAME        Keyring service (default: org.liucast.LiuCast)\n\
+  --timeout-ms N                TLS/network timeout (default: 5000)\n\
+  --allow-synthetic             Test-only override; production blocks RAW/synthetic\n\
+\n\
+VA-API smoke options:\n\
+  --output PATH                 Output MKV (default: temporary)\n\
+  --frames N                    Real frames to encode, 60..=120 (default: 60)\n\
+  --width N --height N          Video dimensions (default: 1280x720)\n\
+  --fps 30|60                   Frame rate (default: 30)\n\
+  --bitrate N                   CBR bitrate in kbps (default: 2500)\n\
+  --keyframe-interval N         IDR interval in frames (default: 30)\n\
+  --device PATH                 DRM render node (default: auto-detect)\n\
 \n\
 Without a live native encoder, compressed recording fails explicitly; it is\
 never replaced by a fake compressed stream. RAW/PCM is the live reference path.\n"
@@ -421,6 +481,7 @@ fn platform_command(arguments: &[String]) -> Result<(), String> {
     let mut stream_key = None;
     let mut credential_id = None;
     let mut vertical = false;
+    let mut allow_synthetic = false;
     let mut index = 1;
     while index < arguments.len() {
         match arguments[index].as_str() {
@@ -460,6 +521,7 @@ fn platform_command(arguments: &[String]) -> Result<(), String> {
                 );
             }
             "--vertical" => vertical = true,
+            "--allow-synthetic" => allow_synthetic = true,
             other => return Err(format!("unknown platform option `{other}`")),
         }
         index += 1;
@@ -485,6 +547,7 @@ fn platform_command(arguments: &[String]) -> Result<(), String> {
         } else {
             PlatformOutput::twitch_youtube_1080p60()
         },
+        allow_synthetic,
     };
     let registry = PlatformRegistry::new();
     let connector = registry
@@ -508,7 +571,7 @@ fn platform_command(arguments: &[String]) -> Result<(), String> {
             .build_plan(&request)
             .map_err(|error| error.to_string())?;
         println!(
-            "plan: {} {:?} {}x{}@{} video={} audio={} destination={}",
+            "plan: {} {:?} {}x{}@{} video={} audio={} destination={} allow_synthetic={}",
             plan.descriptor.display_name,
             plan.transport,
             plan.output.canvas.width,
@@ -516,7 +579,8 @@ fn platform_command(arguments: &[String]) -> Result<(), String> {
             plan.output.canvas.fps,
             plan.output.video_codec.name(),
             plan.output.audio_codec.name(),
-            plan.output.destination
+            plan.output.destination,
+            plan.output.allow_synthetic
         );
     } else {
         println!("validation: ok");
@@ -591,6 +655,86 @@ fn auth_url(arguments: &[String]) -> Result<(), String> {
         );
     }
     println!("{url}");
+    Ok(())
+}
+
+fn auth_token(arguments: &[String]) -> Result<(), String> {
+    enum Grant {
+        Code { code: String, verifier: String },
+        Refresh { refresh_token: String },
+    }
+    let mut provider = None;
+    let mut client_id = None;
+    let mut redirect_uri = "http://127.0.0.1:53682/callback".to_string();
+    let mut scopes = Vec::new();
+    let mut code = None;
+    let mut verifier = None;
+    let mut refresh_token = None;
+    let mut timeout_ms = 30_000_u64;
+    let mut index = 0;
+    while index < arguments.len() {
+        let option = arguments[index].as_str();
+        let value = arguments
+            .get(index + 1)
+            .ok_or_else(|| format!("missing {option} value"))?;
+        match option {
+            "--provider" => provider = Some(value.as_str()),
+            "--client-id" => client_id = Some(value.clone()),
+            "--redirect-uri" => redirect_uri = value.clone(),
+            "--scope" => scopes.push(value.clone()),
+            "--code" => code = Some(value.clone()),
+            "--verifier" => verifier = Some(value.clone()),
+            "--refresh-token" => refresh_token = Some(value.clone()),
+            "--timeout-ms" => timeout_ms = parse_number(value, "--timeout-ms")?,
+            other => return Err(format!("unknown auth-token option `{other}`")),
+        }
+        index += 2;
+    }
+    let provider = match provider {
+        Some("twitch") => OAuthProvider::Twitch,
+        Some("youtube") => OAuthProvider::YouTube,
+        Some("tiktok") => OAuthProvider::TikTok,
+        _ => return Err("--provider must be twitch, youtube or tiktok".into()),
+    };
+    let client_id = client_id.ok_or_else(|| "--client-id is required".to_string())?;
+    if timeout_ms == 0 || timeout_ms > 300_000 {
+        return Err("--timeout-ms must be within 1..=300000".into());
+    }
+    let grant = match (code, verifier, refresh_token) {
+        (Some(code), Some(verifier), None) => Grant::Code { code, verifier },
+        (None, None, Some(refresh_token)) => Grant::Refresh { refresh_token },
+        _ => {
+            return Err(
+                "provide exactly one grant: --code with --verifier, or --refresh-token".into(),
+            )
+        }
+    };
+    let config = provider.config(client_id, redirect_uri, scopes);
+    let client = SystemOAuthClient::new(config, Duration::from_millis(timeout_ms))
+        .map_err(|error| error.to_string())?;
+    let tokens = match grant {
+        Grant::Code { code, verifier } => client
+            .exchange_code(&code, &verifier)
+            .map_err(|error| error.to_string())?,
+        Grant::Refresh { refresh_token } => client
+            .refresh(&refresh_token)
+            .map_err(|error| error.to_string())?,
+    };
+    let store = OAuthTokenStore::new(
+        SystemSecretStore::new(format!("org.liucast.oauth.{}", provider.name())),
+        provider,
+    );
+    store.save(&tokens).map_err(|error| error.to_string())?;
+    if provider.requires_approved_live_scope() {
+        println!("note: TikTok live access requires approved scopes.");
+    }
+    println!(
+        "auth-token: ok provider={} token_type={} expires_in={:?} refresh={} stored=keyring",
+        provider.name(),
+        tokens.token_type,
+        tokens.expires_in,
+        tokens.refresh_token.is_some()
+    );
     Ok(())
 }
 
@@ -1149,6 +1293,310 @@ impl RecordOptions {
     }
 }
 
+struct VaapiSmokeOptions {
+    output: Option<PathBuf>,
+    frames: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    keyframe_interval: u32,
+    device: Option<PathBuf>,
+}
+
+fn parse_vaapi_smoke_options(arguments: &[String]) -> Result<VaapiSmokeOptions, String> {
+    let mut options = VaapiSmokeOptions {
+        output: None,
+        frames: 60,
+        width: 1_280,
+        height: 720,
+        fps: 30,
+        bitrate_kbps: 2_500,
+        keyframe_interval: 30,
+        device: None,
+    };
+    let mut index = 0;
+    while index < arguments.len() {
+        let option = arguments[index].as_str();
+        let value = arguments
+            .get(index + 1)
+            .ok_or_else(|| format!("missing value for {option}"))?;
+        match option {
+            "--output" => options.output = Some(PathBuf::from(value)),
+            "--frames" => options.frames = parse_number(value, "--frames")?,
+            "--width" => options.width = parse_number(value, "--width")?,
+            "--height" => options.height = parse_number(value, "--height")?,
+            "--fps" => options.fps = parse_number(value, "--fps")?,
+            "--bitrate" => options.bitrate_kbps = parse_number(value, "--bitrate")?,
+            "--keyframe-interval" => {
+                options.keyframe_interval = parse_number(value, "--keyframe-interval")?
+            }
+            "--device" => options.device = Some(PathBuf::from(value)),
+            _ => return Err(format!("unknown vaapi-smoke option `{option}`")),
+        }
+        index += 2;
+    }
+    if !(60..=120).contains(&options.frames) {
+        return Err("vaapi-smoke --frames must be between 60 and 120".into());
+    }
+    if options.width == 0
+        || options.height == 0
+        || !options.width.is_multiple_of(2)
+        || !options.height.is_multiple_of(2)
+    {
+        return Err("vaapi-smoke dimensions must be non-zero and even for 4:2:0".into());
+    }
+    if !matches!(options.fps, 30 | 60) {
+        return Err("vaapi-smoke --fps must be 30 or 60".into());
+    }
+    if options.bitrate_kbps == 0 {
+        return Err("vaapi-smoke --bitrate must be non-zero".into());
+    }
+    if options.keyframe_interval == 0 || options.keyframe_interval > options.frames {
+        return Err("vaapi-smoke --keyframe-interval must be within 1..=frames".into());
+    }
+    if let Some(output) = &options.output {
+        if output.extension().and_then(|value| value.to_str()) != Some("mkv") {
+            return Err("vaapi-smoke --output must use the .mkv extension".into());
+        }
+    }
+    Ok(options)
+}
+
+#[cfg(target_os = "linux")]
+fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
+    use liucast_encoder::{EncoderBackend as _, RateControl, VaapiBackend};
+
+    let options = parse_vaapi_smoke_options(arguments)?;
+    let output = options.output.clone().unwrap_or_else(temporary_output);
+    let mut video = VideoParameters::new(
+        VideoCodec::H264,
+        options.width,
+        options.height,
+        FrameRate::fps(options.fps),
+    );
+    video.bitrate_kbps = options.bitrate_kbps;
+    video.max_b_frames = 0;
+    let mut settings = EncoderSettings::new(Some(video.clone()), None);
+    settings.rate_control = RateControl::Cbr {
+        bitrate_kbps: options.bitrate_kbps,
+    };
+    settings.keyframe_interval = options.keyframe_interval;
+    settings.max_b_frames = 0;
+    settings.low_latency = true;
+
+    let backend = match &options.device {
+        Some(path) => VaapiBackend::with_device(path),
+        None => VaapiBackend::new(),
+    };
+    let mut session = backend
+        .open(&settings)
+        .map_err(|error| format!("VA-API H.264 session failed: {error}"))?;
+    let config = CodecConfig::video(video.clone()).map_err(|error| error.to_string())?;
+    let mut recorder = PacketRecorder::new(EncodedRecordingConfig {
+        output_path: output.clone(),
+        container: RecordingContainer::Mkv,
+        tracks: vec![TrackSpec::new(1, config.clone()).named("video")],
+    });
+    recorder.start().map_err(|error| error.to_string())?;
+
+    let capture = CaptureRegistry::platform();
+    let mut source = capture
+        .open_video(
+            CaptureBackendKind::Synthetic,
+            &VideoCaptureSettings::new(options.width, options.height, options.fps),
+        )
+        .map_err(|error| error.to_string())?;
+    let mut packets = 0_usize;
+    let mut keyframes = 0_usize;
+    let mut encoded_bytes = 0_usize;
+    for frame_index in 0..options.frames {
+        let frame = source.next_frame().map_err(|error| error.to_string())?;
+        let expected_keyframe = frame_index.is_multiple_of(options.keyframe_interval);
+        for packet in session
+            .encode_video(&frame)
+            .map_err(|error| format!("VA-API encode failed at frame {frame_index}: {error}"))?
+        {
+            if packet.codec != Codec::Video(VideoCodec::H264)
+                || packet.format != liucast_codec::BitstreamFormat::AnnexB
+                || packet.track_id != 1
+                || packet.pts != i64::from(frame_index)
+                || packet.dts != i64::from(frame_index)
+                || packet.timebase_num != 1
+                || packet.timebase_den != options.fps
+                || packet.keyframe != expected_keyframe
+            {
+                return Err(format!(
+                    "VA-API packet metadata mismatch at frame {frame_index}"
+                ));
+            }
+            packet.validate().map_err(|error| error.to_string())?;
+            validate_annex_b_packet(&packet.data, expected_keyframe, frame_index as usize)?;
+            encoded_bytes += packet.data.len();
+            packets += 1;
+            keyframes += usize::from(packet.keyframe);
+            recorder
+                .write_packet(&packet)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    for packet in session.flush().map_err(|error| error.to_string())? {
+        validate_annex_b_packet(&packet.data, packet.keyframe, packets)?;
+        encoded_bytes += packet.data.len();
+        packets += 1;
+        recorder
+            .write_packet(&packet)
+            .map_err(|error| error.to_string())?;
+    }
+    let summary = recorder.finish().map_err(|error| error.to_string())?;
+    let bytes =
+        std::fs::read(&output).map_err(|error| format!("read {}: {error}", output.display()))?;
+    let parsed = parse_mkv(&bytes).map_err(|error| error.to_string())?;
+    if parsed.tracks.len() != 1
+        || parsed.tracks[0].codec_id != "V_MPEG4/ISO/AVC"
+        || parsed.tracks[0].codec_private != config.codec_private
+    {
+        return Err("VA-API MKV track header does not match H.264 avcC".into());
+    }
+    if parsed.blocks.len() != packets || packets != options.frames as usize {
+        return Err(format!(
+            "VA-API MKV packet count mismatch: encoded={packets}, muxed={}, frames={}",
+            parsed.blocks.len(),
+            options.frames
+        ));
+    }
+    for (frame_index, block) in parsed.blocks.iter().enumerate() {
+        let expected_timestamp = (frame_index as u64 * 1_000) / u64::from(options.fps);
+        let expected_keyframe = (frame_index as u32).is_multiple_of(options.keyframe_interval);
+        if block.track_id != 1
+            || block.timestamp_ms != expected_timestamp
+            || block.keyframe != expected_keyframe
+        {
+            return Err(format!(
+                "VA-API MKV block metadata mismatch at frame {frame_index}"
+            ));
+        }
+        validate_mkv_h264_block(&block.data, expected_keyframe, frame_index)?;
+    }
+    println!(
+        "vaapi-smoke: ok (encoder={} device={} {}x{}@{} CBR {} kbps, frames={}, keyframes={}, packets={}, encoded={} bytes, mkv={} bytes, duration={:?})",
+        backend.info().kind.name(),
+        options
+            .device
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "auto".into()),
+        options.width,
+        options.height,
+        options.fps,
+        options.bitrate_kbps,
+        options.frames,
+        keyframes,
+        packets,
+        encoded_bytes,
+        summary.bytes_written,
+        summary.duration
+    );
+    println!("mkv: {}", output.display());
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
+    let _ = parse_vaapi_smoke_options(arguments)?;
+    Err("VA-API H.264 encoding is available only on Linux".into())
+}
+
+#[cfg(target_os = "linux")]
+fn validate_annex_b_packet(
+    data: &[u8],
+    keyframe: bool,
+    frame_index: usize,
+) -> Result<Vec<u8>, String> {
+    let nals = liucast_codec::bitstream::split_annex_b(data)
+        .map_err(|error| format!("invalid Annex-B at frame {frame_index}: {error}"))?;
+    let mut types = Vec::new();
+    for nal in nals {
+        let Some(header) = nal.first() else {
+            return Err(format!("empty H.264 NAL at frame {frame_index}"));
+        };
+        if header & 0x80 != 0 {
+            return Err(format!("forbidden_zero_bit set at frame {frame_index}"));
+        }
+        let kind = header & 0x1f;
+        if kind == 0 || kind > 23 {
+            return Err(format!(
+                "invalid H.264 NAL unit type {kind} at frame {frame_index}"
+            ));
+        }
+        types.push(kind);
+    }
+    if keyframe {
+        if !types.contains(&5) || !types.contains(&7) || !types.contains(&8) {
+            return Err(format!(
+                "VA-API keyframe {frame_index} is missing SPS/PPS/IDR"
+            ));
+        }
+    } else if !types.contains(&1) {
+        return Err(format!(
+            "VA-API non-keyframe {frame_index} has no non-IDR slice"
+        ));
+    }
+    Ok(types)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_mkv_h264_block(data: &[u8], keyframe: bool, frame_index: usize) -> Result<(), String> {
+    let mut offset = 0_usize;
+    let mut types = Vec::new();
+    while offset < data.len() {
+        let end = offset
+            .checked_add(4)
+            .ok_or_else(|| "MKV NAL length overflow".to_string())?;
+        let length_bytes: [u8; 4] = data
+            .get(offset..end)
+            .ok_or_else(|| format!("truncated MKV NAL length at frame {frame_index}"))?
+            .try_into()
+            .map_err(|_| "invalid MKV NAL length".to_string())?;
+        let length = u32::from_be_bytes(length_bytes) as usize;
+        if length == 0 {
+            return Err(format!("zero-length MKV NAL at frame {frame_index}"));
+        }
+        let end = end
+            .checked_add(length)
+            .ok_or_else(|| "MKV NAL length overflow".to_string())?;
+        let nal = data
+            .get(offset + 4..end)
+            .ok_or_else(|| format!("truncated MKV NAL payload at frame {frame_index}"))?;
+        if nal[0] & 0x80 != 0 {
+            return Err(format!(
+                "forbidden_zero_bit set in MKV NAL at frame {frame_index}"
+            ));
+        }
+        let kind = nal[0] & 0x1f;
+        if kind == 0 || kind > 23 {
+            return Err(format!(
+                "invalid MKV H.264 NAL type {kind} at frame {frame_index}"
+            ));
+        }
+        types.push(kind);
+        offset = end;
+    }
+    if types.is_empty() {
+        return Err(format!("empty MKV H.264 block at frame {frame_index}"));
+    }
+    if keyframe {
+        if !types.contains(&5) || !types.contains(&7) || !types.contains(&8) {
+            return Err(format!("MKV keyframe {frame_index} is missing SPS/PPS/IDR"));
+        }
+    } else if !types.contains(&1) {
+        return Err(format!(
+            "MKV non-keyframe {frame_index} has no non-IDR slice"
+        ));
+    }
+    Ok(())
+}
+
 fn codec_name(codec: Codec) -> &'static str {
     codec.name()
 }
@@ -1309,6 +1757,28 @@ mod tests {
         self_test(Some(path.clone())).unwrap();
         assert!(path.exists());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn vaapi_smoke_parser_enforces_real_encode_range_and_defaults() {
+        let defaults = parse_vaapi_smoke_options(&[]).unwrap();
+        assert_eq!(defaults.frames, 60);
+        assert_eq!(defaults.fps, 30);
+        assert!(parse_vaapi_smoke_options(&["--frames".into(), "59".into()]).is_err());
+        assert!(parse_vaapi_smoke_options(&["--frames".into(), "121".into()]).is_err());
+        assert!(parse_vaapi_smoke_options(&["--fps".into(), "24".into()]).is_err());
+        assert!(parse_vaapi_smoke_options(&["--output".into(), "/tmp/smoke.webm".into()]).is_err());
+        let valid = parse_vaapi_smoke_options(&[
+            "--frames".into(),
+            "120".into(),
+            "--fps".into(),
+            "60".into(),
+            "--output".into(),
+            "/tmp/smoke.mkv".into(),
+        ])
+        .unwrap();
+        assert_eq!(valid.frames, 120);
+        assert_eq!(valid.fps, 60);
     }
 
     #[test]

@@ -23,6 +23,8 @@ liucast-mkv = { path = "../mkv" }
 liucast-net = { path = "../net" }
 liucast-platform = { path = "../platform" }
 liucast-replay = { path = "../replay" }
+liucast-rtmp = { path = "../rtmp" }
+liucast-secrets = { path = "../secrets" }
 liucast-stream = { path = "../stream" }
 liucast-sys = { path = "../sys" }
 liucast-transport = { path = "../transport" }

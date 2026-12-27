@@ -133,7 +133,7 @@ impl RateControlKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ValidationState {
     Unverified,
-    ProbePassed,
+    Verified,
     ProbeFailed,
 }
 
@@ -141,7 +141,7 @@ impl ValidationState {
     fn as_str(self) -> &'static str {
         match self {
             Self::Unverified => "unverified",
-            Self::ProbePassed => "probe-passed",
+            Self::Verified => "verified",
             Self::ProbeFailed => "probe-failed",
         }
     }
@@ -149,7 +149,7 @@ impl ValidationState {
     fn parse(value: &str) -> Option<Self> {
         match value {
             "unverified" => Some(Self::Unverified),
-            "probe-passed" => Some(Self::ProbePassed),
+            "verified" | "probe-passed" => Some(Self::Verified),
             "probe-failed" => Some(Self::ProbeFailed),
             _ => None,
         }
@@ -400,7 +400,15 @@ pub fn probe(options: &ProbeOptions) -> Result<HardwareProfile, HwProbeError> {
                                 .saturating_sub(cached.generated_at_unix_ms as u128);
                             if fresh && age <= options.cache_ttl.as_millis() {
                                 validate_selection(&cached.gpus, &options.selection)?;
-                                cached.recommendation = recommend(&cached.gpus, &options.selection);
+                                let previous_profiles = cached.recommendation.profiles.clone();
+                                let mut recommendation =
+                                    recommend(&cached.gpus, &options.selection);
+                                preserve_profile_validation(
+                                    &mut recommendation.profiles,
+                                    &previous_profiles,
+                                );
+                                refresh_validation_warnings(&mut recommendation);
+                                cached.recommendation = recommendation;
                                 cached.cache = CacheStatus {
                                     state: CacheState::Fresh,
                                     path: Some(path.clone()),
@@ -455,7 +463,9 @@ pub fn probe(options: &ProbeOptions) -> Result<HardwareProfile, HwProbeError> {
 pub fn probe_uncached(selection: &GpuSelection) -> Result<HardwareProfile, HwProbeError> {
     let gpus = detect_gpus()?;
     validate_selection(&gpus, selection)?;
-    let recommendation = recommend(&gpus, selection);
+    let mut recommendation = recommend(&gpus, selection);
+    verify_recommendation(&mut recommendation);
+    refresh_validation_warnings(&mut recommendation);
     let fingerprint = current_fingerprint();
     let probe_id = format!("hw-{:016x}", fingerprint_hash(&fingerprint));
     Ok(HardwareProfile {
@@ -717,6 +727,108 @@ fn recommend(gpus: &[GpuCapability], selection: &GpuSelection) -> HardwareRecomm
         ],
         rationale,
         warnings,
+    }
+}
+
+fn preserve_profile_validation(profiles: &mut [OutputProfile], previous: &[OutputProfile]) {
+    for profile in profiles {
+        if let Some(previous) = previous.iter().find(|candidate| {
+            candidate.id == profile.id
+                && candidate.width == profile.width
+                && candidate.height == profile.height
+                && candidate.fps == profile.fps
+                && candidate.video_codec == profile.video_codec
+                && candidate.video_bitrate_kbps == profile.video_bitrate_kbps
+                && candidate.keyframe_interval == profile.keyframe_interval
+        }) {
+            profile.validation = previous.validation;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn verify_recommendation(recommendation: &mut HardwareRecommendation) {
+    use liucast_codec::{FrameRate, VideoParameters};
+    use liucast_encoder::{EncoderBackend as _, EncoderSettings, RateControl, VaapiBackend};
+
+    if recommendation.encoder_backend != Some(EncoderBackendKind::Vaapi) {
+        return;
+    }
+    let backend = VaapiBackend::new();
+    if !backend.info().availability.is_live() {
+        return;
+    }
+    for profile in &mut recommendation.profiles {
+        if profile.video_codec != Codec::Video(VideoCodec::H264) {
+            profile.validation = ValidationState::Unverified;
+            continue;
+        }
+        let mut video = VideoParameters::new(
+            VideoCodec::H264,
+            profile.width,
+            profile.height,
+            FrameRate::fps(profile.fps),
+        );
+        video.bitrate_kbps = profile.video_bitrate_kbps;
+        video.max_b_frames = profile.max_b_frames;
+        let mut settings = EncoderSettings::new(Some(video), None);
+        settings.rate_control = RateControl::Cbr {
+            bitrate_kbps: profile.video_bitrate_kbps,
+        };
+        settings.keyframe_interval = profile.keyframe_interval.max(1);
+        settings.max_b_frames = profile.max_b_frames;
+        let passed = backend.smoke_test(&settings, 3).is_ok_and(|report| {
+            report.frames == 3
+                && report.packets == 3
+                && report.keyframes >= 1
+                && report.encoded_bytes > 0
+                && report.nal_unit_types.contains(&5)
+                && report.nal_unit_types.contains(&7)
+                && report.nal_unit_types.contains(&8)
+                && report.nal_unit_types.contains(&1)
+        });
+        profile.validation = if passed {
+            ValidationState::Verified
+        } else {
+            ValidationState::ProbeFailed
+        };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_recommendation(_recommendation: &mut HardwareRecommendation) {}
+
+fn refresh_validation_warnings(recommendation: &mut HardwareRecommendation) {
+    recommendation
+        .warnings
+        .retain(|warning| !warning.starts_with("profiles are targets until"));
+    let verified = recommendation
+        .profiles
+        .iter()
+        .filter(|profile| profile.validation == ValidationState::Verified)
+        .count();
+    let failed = recommendation
+        .profiles
+        .iter()
+        .filter(|profile| profile.validation == ValidationState::ProbeFailed)
+        .count();
+    if verified > 0 {
+        recommendation.warnings.insert(
+            0,
+            format!(
+                "{verified} profile(s) marked Verified after a real encoder session; unverified profiles remain targets"
+            ),
+        );
+    } else if failed > 0 {
+        recommendation.warnings.insert(
+            0,
+            format!("{failed} profile(s) failed a real encoder probe and are not Verified"),
+        );
+    } else {
+        recommendation.warnings.insert(
+            0,
+            "no profile is Verified: each requires a real encode on this host".into(),
+        );
     }
 }
 
@@ -1508,6 +1620,34 @@ mod tests {
         let third = probe(&options).unwrap();
         assert_eq!(third.cache.state, CacheState::Invalidated);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn profiles_start_unverified_and_parse_verified_state() {
+        let recommendation = HardwareRecommendation {
+            composition_gpu: Some(GpuId::new("0000:03:00.0")),
+            encoder_gpu: Some(GpuId::new("0000:03:00.0")),
+            encoder_backend: Some(EncoderBackendKind::Vaapi),
+            profiles: vec![
+                OutputProfile::twitch_youtube_1080p60(),
+                OutputProfile::tiktok_vertical_1080x1920_30(),
+            ],
+            rationale: vec![],
+            warnings: vec![],
+        };
+        assert!(recommendation
+            .profiles
+            .iter()
+            .all(|profile| profile.validation == ValidationState::Unverified));
+        assert_eq!(
+            ValidationState::parse("verified"),
+            Some(ValidationState::Verified)
+        );
+        assert_eq!(ValidationState::Verified.as_str(), "verified");
+        let mut validated = recommendation;
+        validated.profiles[0].validation = ValidationState::Verified;
+        refresh_validation_warnings(&mut validated);
+        assert!(validated.warnings[0].contains("marked Verified"));
     }
 
     #[test]

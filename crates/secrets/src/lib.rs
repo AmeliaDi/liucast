@@ -62,6 +62,20 @@ pub trait SecretStore {
     fn delete(&self, key: SecretKey) -> Result<(), SecretError>;
 }
 
+impl<T: SecretStore + ?Sized> SecretStore for &T {
+    fn get(&self, key: SecretKey) -> Result<Option<String>, SecretError> {
+        (**self).get(key)
+    }
+
+    fn set(&self, key: SecretKey, value: &str) -> Result<(), SecretError> {
+        (**self).set(key, value)
+    }
+
+    fn delete(&self, key: SecretKey) -> Result<(), SecretError> {
+        (**self).delete(key)
+    }
+}
+
 #[derive(Default)]
 pub struct MemorySecretStore {
     values: Mutex<HashMap<SecretKey, String>>,

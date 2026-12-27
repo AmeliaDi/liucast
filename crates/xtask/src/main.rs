@@ -1,3 +1,5 @@
+mod package;
+
 use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -24,6 +26,7 @@ fn main() -> ExitCode {
         [command] if command == "verify" => verify(),
         [command] if command == "matrix" => matrix(false),
         [command, option] if command == "matrix" && option == "--allow-missing" => matrix(true),
+        [command, rest @ ..] if command == "package" => package::command(rest),
         [command] => Err(format!("unknown command `{command}`; run `xtask help`")),
         _ => Err("too many arguments; run `xtask help`".into()),
     };
@@ -45,7 +48,9 @@ Usage:\n\
   cargo run -p xtask -- verify               Run all host checks\n\
   cargo run -p xtask -- matrix               Check all four Rust targets\n\
   cargo run -p xtask -- matrix --allow-missing\n\
-                                             Skip targets whose Rust std is absent\n"
+                                             Skip targets whose Rust std is absent\n\
+  cargo run -p xtask -- package [--output DIR]\n\
+                                             Build and write deterministic release artifacts\n"
     );
 }
 
@@ -102,11 +107,7 @@ fn matrix(allow_missing: bool) -> Result<(), String> {
             missing.push(*target);
             continue;
         }
-        let environment = if *target == host {
-            Vec::new()
-        } else {
-            vec![("LIOCAST_BLOOD_SKIP_BUILD", "1")]
-        };
+        let environment = blood_build_environment(target, &host);
         println!("matrix: {target}: checking");
         let result = run(
             "cargo",
@@ -160,6 +161,14 @@ fn matrix(allow_missing: bool) -> Result<(), String> {
         TARGETS.len()
     );
     Ok(())
+}
+
+fn blood_build_environment<'a>(target: &str, host: &str) -> Vec<(&'a str, &'a str)> {
+    if target == host {
+        Vec::new()
+    } else {
+        vec![("LIOCAST_BLOOD_SKIP_BUILD", "1")]
+    }
 }
 
 fn workspace_root() -> PathBuf {
@@ -279,5 +288,17 @@ mod tests {
     #[test]
     fn workspace_root_contains_the_manifest() {
         assert!(workspace_root().join("Cargo.toml").is_file());
+    }
+
+    #[test]
+    fn cross_targets_use_the_single_blood_skip_flag() {
+        for target in TARGETS {
+            if *target != rustc_host().unwrap() {
+                assert_eq!(
+                    blood_build_environment(target, &rustc_host().unwrap()),
+                    vec![("LIOCAST_BLOOD_SKIP_BUILD", "1")]
+                );
+            }
+        }
     }
 }

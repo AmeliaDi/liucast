@@ -17,19 +17,25 @@ fn main() {
     let host = env::var("HOST").expect("HOST");
     let cross = target != host;
 
-    if env::var_os("LIOCAST_BLOOD_SKIP_BUILD").is_some() {
-        // Linux static-library targets need an explicit stub when the Blood
-        // compiler/cross-linker is unavailable. Windows keeps compiling its
-        // dynamic loader: the DLL is optional at build time and loaded at
-        // runtime, so this also verifies the Win32 FFI path.
-        let mode = if target.contains("windows") {
+    let skip_build = blood_skip_requested();
+
+    if skip_build {
+        // LIOCAST_BLOOD_SKIP_BUILD is the single cross-compilation escape hatch.
+        // Linux targets get an explicit stub when the Blood compiler/linker is
+        // unavailable. Windows keeps compiling its dynamic loader, but the Blood
+        // DLL itself cannot be linked until Blood has native Windows linking and
+        // can resolve the Rust host-callback import (liucast_host_emit).
+        if target.contains("windows") {
             println!("cargo:rustc-cfg=blood_skip_build");
-            "the DLL build was skipped; compiling the dynamic loader"
+            println!(
+                "cargo:warning=Blood DLL build skipped for Windows; only the optional dynamic loader is compiled. liucast probe will report Blood unavailable at runtime until native DLL linking is available"
+            );
         } else {
             println!("cargo:rustc-cfg=blood_stub");
-            "using explicit stub"
-        };
-        println!("cargo:warning=Blood runtime build skipped; {mode}");
+            println!(
+                "cargo:warning=Blood runtime build skipped for {target}; using explicit Rust stub (liucast probe will report Blood unavailable)"
+            );
+        }
         println!("cargo:rustc-env=LIOCAST_BLOOD_LIBRARY=");
         return;
     }
@@ -41,7 +47,7 @@ fn main() {
             "liucast_blood_probe.probe",
             "libliucast_blood_probe.a",
         ),
-        "aarch64-unknown-linux-gnu" => (
+        "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl" => (
             "linux-arm64",
             "staticlib",
             "liucast_blood_probe.probe",
@@ -99,6 +105,20 @@ fn main() {
     if emit == "staticlib" {
         println!("cargo:rustc-link-search=native={}", out_dir.display());
         println!("cargo:rustc-link-lib=static=liucast_blood_probe");
+    }
+}
+
+fn blood_skip_requested() -> bool {
+    let Some(value) = env::var_os("LIOCAST_BLOOD_SKIP_BUILD") else {
+        return false;
+    };
+    let value = value.to_string_lossy();
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "" | "0" | "false" | "no" | "off" => false,
+        other => panic!(
+            "invalid LIOCAST_BLOOD_SKIP_BUILD={other:?}; use 1 to skip the Blood build or 0/omit it to build normally"
+        ),
     }
 }
 
