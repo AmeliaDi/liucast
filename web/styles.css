@@ -934,7 +934,9 @@ body.noise-on .noise-layer {
 .playground-window,
 .platform-intro,
 .platform-panel,
-.status-window {
+.status-window,
+.download-grid,
+.download-supplement {
   max-width: 1200px;
   margin-left: auto;
   margin-right: auto;
@@ -2103,6 +2105,120 @@ body.noise-on .widget-stage {
   box-shadow: inset 2px 2px 0 var(--white);
 }
 
+.platform-downloads {
+  display: flex;
+  flex-wrap: wrap;
+  grid-column: 1 / -1;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 12px;
+  border: 2px solid var(--black);
+  background: var(--silver-light);
+  box-shadow: 4px 4px 0 var(--black), inset 1px 1px 0 var(--white);
+}
+
+.platform-download-link {
+  padding: 8px 12px;
+  font-size: 7px;
+}
+
+.platform-download-none {
+  font-family: var(--pixel);
+  font-size: 7px;
+  line-height: 1.6;
+  color: #3a3a36;
+}
+
+/* ---------- Descargas ---------- */
+
+.downloads {
+  border-top: 4px solid var(--black);
+  background: var(--paper-2);
+}
+
+.download-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  max-width: 1200px;
+  margin: 0 auto 18px;
+}
+
+.download-card {
+  background: var(--silver);
+  box-shadow: 6px 6px 0 rgba(0, 0, 0, 0.5);
+}
+
+.download-card__body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 16px;
+  background: var(--silver);
+  box-shadow: inset 2px 2px 0 var(--silver-light), inset -2px -2px 0 var(--silver-dark);
+}
+
+.download-format {
+  padding: 5px 7px;
+  border: 2px solid var(--black);
+  background: var(--yellow);
+  color: var(--black);
+  font-family: var(--pixel);
+  font-size: 7px;
+  line-height: 1.5;
+  box-shadow: 2px 2px 0 var(--black);
+}
+
+.download-card__body strong {
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 24px;
+  line-height: 1.05;
+  word-break: break-all;
+}
+
+.download-card__body p {
+  margin: 0;
+  color: #23231f;
+  font-family: var(--mono);
+  font-size: 20px;
+  line-height: 1.1;
+}
+
+.download-card__body code,
+.download-hint code {
+  padding: 1px 4px;
+  background: var(--ink);
+  color: var(--paper);
+  font-family: var(--mono);
+  font-size: 18px;
+}
+
+.download-button {
+  margin-top: 2px;
+}
+
+.download-supplement {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 14px 16px;
+  border: 3px solid var(--black);
+  background: var(--paper);
+  box-shadow: 6px 6px 0 var(--teal-dark), inset 2px 2px 0 var(--white);
+}
+
+.download-hint {
+  color: #23231f;
+  font-family: var(--mono);
+  font-size: 19px;
+  line-height: 1.1;
+}
+
 /* ---------- Estado del sistema ---------- */
 
 .system-status {
@@ -2535,6 +2651,16 @@ body.noise-on .widget-stage {
 
   .feature-grid {
     grid-template-columns: 1fr;
+  }
+
+  .download-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .download-supplement .bevel-button,
+  .download-button,
+  .platform-download-link {
+    width: 100%;
   }
 
   .tech-stats {

@@ -81,4 +81,45 @@ describe("modelo de plataformas", () => {
     expect(PLATFORMS.windows.x64.kind).toBe("build");
     expect(PLATFORMS.macos.x64.kind).toBe("pending");
   });
+
+  test("cada plataforma declara sus descargas disponibles", async () => {
+    const { DOWNLOADS, PLATFORMS } = await import("../app.js");
+    expect(PLATFORMS.linux.downloads).toEqual(["linux_x64", "linux_arm64"]);
+    expect(PLATFORMS.windows.downloads).toEqual(["windows_x64", "windows_arm64"]);
+    expect(PLATFORMS.macos.downloads).toEqual([]);
+    for (const platform of Object.values(PLATFORMS)) {
+      for (const id of platform.downloads) {
+        expect(DOWNLOADS[id]).toBeDefined();
+        expect(DOWNLOADS[id].url).toMatch(/^https:\/\/github\.com\/AmeliaDi\/liucast\/releases\/download\/v0\.1\.1\//);
+      }
+    }
+  });
+});
+
+describe("descargas", () => {
+  test("el sitio enlaza los cuatro paquetes del release y sus checksums", async () => {
+    const { DOWNLOADS } = await import("../app.js");
+    const expected = [
+      "liucast_0.1.1_amd64.deb",
+      "liucast_0.1.1_arm64.deb",
+      "liucast_0.1.1_windows_x64.exe",
+      "liucast_0.1.1_windows_arm64.exe",
+      "SHA256SUMS.txt",
+    ];
+    for (const file of expected) {
+      expect(html).toContain(`releases/download/v0.1.1/${file}`);
+      expect(html).toContain(`download="${file}"`);
+    }
+    for (const item of Object.values(DOWNLOADS)) {
+      expect(html).toContain(item.url);
+    }
+  });
+
+  test("la seccion de descargas y el ancla del menu existen", () => {
+    expect(html).toContain('id="descargas"');
+    expect(html).toContain('href="#descargas"');
+    expect(html).toContain('id="platform-downloads"');
+    expect(css).toContain(".download-grid");
+    expect(app).toContain('getElementById("platform-downloads")');
+  });
 });

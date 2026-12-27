@@ -18,6 +18,28 @@ import {
 
 const STORAGE_KEY = "liucast.widget-bench.v1";
 
+export const RELEASE_TAG = "v0.1.1";
+export const RELEASE_BASE = `https://github.com/AmeliaDi/liucast/releases/download/${RELEASE_TAG}`;
+export const RELEASE_PAGE = `https://github.com/AmeliaDi/liucast/releases/tag/${RELEASE_TAG}`;
+export const RELEASES_LATEST = "https://github.com/AmeliaDi/liucast/releases/latest";
+
+const asset = (id, file, label, size, note) => Object.freeze({
+  id,
+  file,
+  label,
+  size,
+  note,
+  url: `${RELEASE_BASE}/${file}`,
+});
+
+export const DOWNLOADS = Object.freeze({
+  linux_x64: asset("linux_x64", "liucast_0.1.1_amd64.deb", "LINUX X64 (.DEB)", "1.8 MB", "glibc >= 2.34 // runtime Blood enlazado"),
+  linux_arm64: asset("linux_arm64", "liucast_0.1.1_arm64.deb", "LINUX ARM64 (.DEB)", "1.7 MB", "musl estático // runtime Blood enlazado"),
+  windows_x64: asset("windows_x64", "liucast_0.1.1_windows_x64.exe", "WINDOWS X64 (.EXE)", "1.0 MB", "MSVC x64 // loader de Blood incluido"),
+  windows_arm64: asset("windows_arm64", "liucast_0.1.1_windows_arm64.exe", "WINDOWS ARM64 (.EXE)", "0.9 MB", "MSVC ARM64 // Blood DLL omitida"),
+  checksums: asset("checksums", "SHA256SUMS.txt", "SHA256SUMS.TXT", "374 B", "SHA-256 de los cuatro paquetes"),
+});
+
 export const PLATFORMS = Object.freeze({
   linux: {
     title: "LINUX // TARGET_INFO",
@@ -25,6 +47,7 @@ export const PLATFORMS = Object.freeze({
     tagline: "CASA MATRIZ. EL NÚCLEO LATE AQUÍ.",
     x64: { label: "RUNTIME + TESTS", kind: "live" },
     arm: { label: "BUILD VERIFICADO", kind: "build" },
+    downloads: ["linux_x64", "linux_arm64"],
     note: "Linux x64 ejecuta tests, VA-API H.264, portal/PipeWire, ALSA, TLS 1.3 y llavero. Linux ARM64 pasa check y Clippy; la ejecución nativa sigue pendiente.",
   },
   windows: {
@@ -33,6 +56,7 @@ export const PLATFORMS = Object.freeze({
     tagline: "COMPILA EN x64 Y ARM64. DLL NATIVA EN CAMINO.",
     x64: { label: "CHECK + CLIPPY", kind: "build" },
     arm: { label: "CHECK + CLIPPY", kind: "build" },
+    downloads: ["windows_x64", "windows_arm64"],
     note: "Windows x64 y ARM64 pasan check y Clippy con el cargador de Blood. Sin ejecución nativa, sin captura DXGI/WGC ni raíces TLS del sistema: los módulos fallan cerrado.",
   },
   macos: {
@@ -41,6 +65,7 @@ export const PLATFORMS = Object.freeze({
     tagline: "RUTA ABIERTA. SOPORTE AÚN NO VERIFICADO.",
     x64: { label: "SIN CARRIL", kind: "pending" },
     arm: { label: "SIN CARRIL", kind: "pending" },
+    downloads: [],
     note: "El HAL contempla nombres de plataforma, pero macOS no está en la matriz de verificación ni tiene captura, encoder o llavero implementados. No se anuncia como soportado.",
   },
 });
@@ -130,6 +155,33 @@ function initPlatforms() {
   const note = document.getElementById("platform-note");
   const x64 = document.getElementById("x64-state");
   const arm = document.getElementById("arm-state");
+  const downloadsHost = document.getElementById("platform-downloads");
+
+  const renderDownloads = (info) => {
+    if (!downloadsHost) {
+      return;
+    }
+    downloadsHost.replaceChildren();
+    for (const id of info.downloads) {
+      const item = DOWNLOADS[id];
+      if (!item) {
+        continue;
+      }
+      const link = document.createElement("a");
+      link.className = "bevel-button bevel-button--dark platform-download-link";
+      link.href = item.url;
+      link.setAttribute("download", item.file);
+      link.rel = "noopener noreferrer";
+      link.textContent = `DESCARGAR ${item.label} (${item.size})`;
+      downloadsHost.append(link);
+    }
+    if (!info.downloads.length) {
+      const note = document.createElement("span");
+      note.className = "platform-download-none";
+      note.textContent = "SIN PAQUETE PARA ESTA PLATAFORMA // SOLO CÓDIGO";
+      downloadsHost.append(note);
+    }
+  };
 
   const select = (key) => {
     const info = PLATFORMS[key];
@@ -156,6 +208,7 @@ function initPlatforms() {
       arm.textContent = info.arm.label;
       arm.className = `arch-state arch-state--${info.arm.kind}`;
     }
+    renderDownloads(info);
   };
 
   for (const tab of tabs) {
