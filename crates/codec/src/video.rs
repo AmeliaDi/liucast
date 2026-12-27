@@ -1,7 +1,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::bitstream::{annexb_nal, obu, BitWriter};
+use crate::bitstream::{annexb_from_nal, escape_rbsp, obu, split_annex_b, BitWriter};
 use crate::{
     ChromaSubsampling, Codec, CodecConfig, CodecError, VideoCodec, VideoParameters, VideoProfile,
 };
@@ -59,22 +59,11 @@ pub fn h264_config(parameters: VideoParameters) -> Result<CodecConfig, CodecErro
     }
     let sps_rbsp = h264_sps(&parameters, profile_idc, compatibility)?;
     let pps_rbsp = h264_pps(parameters.profile);
-    let mut bitstream_header = annexb_nal(&[0x67], &sps_rbsp);
-    bitstream_header.extend_from_slice(&annexb_nal(&[0x68], &pps_rbsp));
-
-    let mut codec_private = vec![
-        1,
-        profile_idc,
-        compatibility,
-        parameters.level as u8,
-        0xff,
-        0xe1,
-    ];
-    codec_private.extend_from_slice(&(sps_rbsp.len() as u16).to_be_bytes());
-    codec_private.extend_from_slice(&sps_rbsp);
-    codec_private.push(1);
-    codec_private.extend_from_slice(&(pps_rbsp.len() as u16).to_be_bytes());
-    codec_private.extend_from_slice(&pps_rbsp);
+    let sps_nal = h264_nal(0x67, &sps_rbsp);
+    let pps_nal = h264_nal(0x68, &pps_rbsp);
+    let mut bitstream_header = annexb_from_nal(&sps_nal);
+    bitstream_header.extend_from_slice(&annexb_from_nal(&pps_nal));
+    let codec_private = h264_avcc_from_parameter_sets(&sps_nal, &pps_nal)?;
 
     Ok(CodecConfig {
         codec: Codec::Video(VideoCodec::H264),
@@ -83,6 +72,83 @@ pub fn h264_config(parameters: VideoParameters) -> Result<CodecConfig, CodecErro
         codec_private,
         bitstream_header,
     })
+}
+
+fn h264_nal(header: u8, rbsp: &[u8]) -> Vec<u8> {
+    let escaped = escape_rbsp(rbsp);
+    let mut nal = Vec::with_capacity(1 + escaped.len());
+    nal.push(header);
+    nal.extend_from_slice(&escaped);
+    nal
+}
+
+/// Builds an ISO/IEC 14496-15 `AVCDecoderConfigurationRecord` (avcC) from
+/// complete SPS and PPS NAL units, including their NAL header bytes and any
+/// emulation-prevention bytes exactly as they appear in the elementary stream.
+pub fn h264_avcc_from_parameter_sets(
+    sps_nal: &[u8],
+    pps_nal: &[u8],
+) -> Result<Vec<u8>, CodecError> {
+    if sps_nal.len() < 4 || sps_nal[0] & 0x1f != 7 {
+        return Err(CodecError::Invalid("H.264 SPS NAL is missing or too short"));
+    }
+    if pps_nal.len() < 2 || pps_nal[0] & 0x1f != 8 {
+        return Err(CodecError::Invalid("H.264 PPS NAL is missing or too short"));
+    }
+    let sps_len = u16::try_from(sps_nal.len())
+        .map_err(|_| CodecError::Invalid("H.264 SPS exceeds 16-bit length"))?;
+    let pps_len = u16::try_from(pps_nal.len())
+        .map_err(|_| CodecError::Invalid("H.264 PPS exceeds 16-bit length"))?;
+    let mut codec_private = Vec::with_capacity(11 + sps_nal.len() + pps_nal.len());
+    codec_private.extend_from_slice(&[1, sps_nal[1], sps_nal[2], sps_nal[3], 0xff, 0xe1]);
+    codec_private.extend_from_slice(&sps_len.to_be_bytes());
+    codec_private.extend_from_slice(sps_nal);
+    codec_private.push(1);
+    codec_private.extend_from_slice(&pps_len.to_be_bytes());
+    codec_private.extend_from_slice(pps_nal);
+    Ok(codec_private)
+}
+
+/// First SPS (NAL type 7) and PPS (NAL type 8) extracted from an access unit.
+pub type H264ParameterSets = (Vec<u8>, Vec<u8>);
+
+/// Extracts the first SPS (NAL type 7) and PPS (NAL type 8) from an Annex-B
+/// access unit. Returns `None` when either parameter set is absent.
+pub fn h264_annexb_parameter_sets(annexb: &[u8]) -> Result<Option<H264ParameterSets>, CodecError> {
+    let nals = split_annex_b(annexb)?;
+    let mut sps = None;
+    let mut pps = None;
+    for nal in nals {
+        let Some(header) = nal.first() else {
+            continue;
+        };
+        match header & 0x1f {
+            7 if sps.is_none() && nal.len() >= 4 => sps = Some(nal.to_vec()),
+            8 if pps.is_none() && nal.len() >= 2 => pps = Some(nal.to_vec()),
+            _ => {}
+        }
+    }
+    Ok(match (sps, pps) {
+        (Some(sps), Some(pps)) => Some((sps, pps)),
+        _ => None,
+    })
+}
+
+/// Builds an H.264 `CodecConfig` whose avcC matches the real parameter sets
+/// emitted by an encoder. Falls back to the synthetic configuration when the
+/// keyframe carries no SPS/PPS.
+pub fn h264_config_from_keyframe(
+    parameters: VideoParameters,
+    keyframe_annexb: &[u8],
+) -> Result<CodecConfig, CodecError> {
+    let mut config = h264_config(parameters)?;
+    if let Some((sps, pps)) = h264_annexb_parameter_sets(keyframe_annexb)? {
+        config.codec_private = h264_avcc_from_parameter_sets(&sps, &pps)?;
+        let mut header = annexb_from_nal(&sps);
+        header.extend_from_slice(&annexb_from_nal(&pps));
+        config.bitstream_header = header;
+    }
+    Ok(config)
 }
 
 fn h264_sps(
@@ -616,7 +682,7 @@ pub fn vp9_uncompressed_keyframe_header(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bitstream::{annexb_to_length_prefixed, split_annex_b};
+    use crate::bitstream::{annexb_nal, annexb_to_length_prefixed, split_annex_b};
     use crate::FrameRate;
 
     #[test]
@@ -636,6 +702,64 @@ mod tests {
         assert!(!annexb_to_length_prefixed(&config.bitstream_header, 4)
             .unwrap()
             .is_empty());
+        // The avcC must embed complete NAL units (headers included), not raw RBSP.
+        assert_eq!(
+            &config.codec_private[6..8],
+            &(nals[0].len() as u16).to_be_bytes()
+        );
+        assert_eq!(&config.codec_private[8..8 + nals[0].len()], nals[0]);
+        let pps_offset = 8 + nals[0].len();
+        assert_eq!(config.codec_private[pps_offset], 1);
+        assert_eq!(
+            &config.codec_private[pps_offset + 1..pps_offset + 3],
+            &(nals[1].len() as u16).to_be_bytes()
+        );
+        assert_eq!(&config.codec_private[pps_offset + 3..], nals[1]);
+    }
+
+    #[test]
+    fn h264_avcc_tracks_real_encoder_parameter_sets() {
+        let parameters = VideoParameters::new(VideoCodec::H264, 1920, 1080, FrameRate::fps(60));
+        let generated = h264_config(parameters.clone()).unwrap();
+        let (sps, pps) = h264_annexb_parameter_sets(&generated.bitstream_header)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            h264_avcc_from_parameter_sets(&sps, &pps).unwrap(),
+            generated.codec_private
+        );
+
+        // Simulate a driver emitting its own SPS/PPS inside the IDR access unit.
+        let mut real_sps = sps.clone();
+        real_sps[3] = 0x28; // level_idc = 4.0 instead of 4.1
+        let real_pps = pps.clone();
+        let mut keyframe = annexb_from_nal(&real_sps);
+        keyframe.extend_from_slice(&annexb_from_nal(&real_pps));
+        keyframe.extend_from_slice(&annexb_nal(&[0x65], &[0x88, 0x84]));
+        let derived = h264_config_from_keyframe(parameters.clone(), &keyframe).unwrap();
+        assert_eq!(
+            &derived.codec_private[1..4],
+            &[real_sps[1], real_sps[2], real_sps[3]]
+        );
+        assert_ne!(derived.codec_private, generated.codec_private);
+        assert_eq!(&derived.bitstream_header[..4], &[0, 0, 0, 1]);
+        let (derived_sps, derived_pps) = h264_annexb_parameter_sets(&derived.bitstream_header)
+            .unwrap()
+            .unwrap();
+        assert_eq!(derived_sps, real_sps);
+        assert_eq!(derived_pps, real_pps);
+
+        // A keyframe without parameter sets keeps the synthetic fallback.
+        let bare = annexb_nal(&[0x65], &[0x88, 0x84]);
+        let fallback = h264_config_from_keyframe(parameters, &bare).unwrap();
+        assert_eq!(fallback.codec_private, generated.codec_private);
+    }
+
+    #[test]
+    fn h264_avcc_rejects_malformed_parameter_sets() {
+        assert!(h264_avcc_from_parameter_sets(&[0x68, 0xee, 0x3c, 0x80], &[0x68, 0xee]).is_err());
+        assert!(h264_avcc_from_parameter_sets(&[0x67, 0x64], &[0x68, 0xee]).is_err());
+        assert!(h264_avcc_from_parameter_sets(&[0x67, 0x64, 0x00, 0x29], &[0x67]).is_err());
     }
 
     #[test]

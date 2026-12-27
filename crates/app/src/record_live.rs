@@ -14,7 +14,7 @@ use liucast_capture::{
     VideoCaptureSettings,
 };
 use liucast_codec::{
-    AudioCodec, AudioParameters, Codec, CodecConfig, EncodedPacket, FrameRate, RawVideoFrame,
+    AudioCodec, AudioParameters, Codec, CodecConfig, EncodedPacket, FrameRate, RawAudioBuffer,
     VideoCodec, VideoParameters,
 };
 use liucast_container::TrackSpec;
@@ -279,30 +279,27 @@ impl WorkerShared {
 fn video_worker(
     mut source: Box<dyn liucast_capture::VideoCaptureSource>,
     mut session: Box<dyn EncoderSession>,
-    mut pending_frame: Option<(RawVideoFrame, Instant)>,
+    initial_due_ns: Option<i64>,
     shared: WorkerShared,
     fps: u32,
 ) -> Result<(), String> {
     let period_ns = 1_000_000_000_u64 / u64::from(fps.max(1));
-    let mut next_due_ns: Option<i64> = None;
+    let mut next_due_ns: Option<i64> = initial_due_ns;
     loop {
         if shared.stop.load(Ordering::Acquire) {
             break;
         }
-        let (mut frame, capture_instant) = match pending_frame.take() {
-            Some(pair) => pair,
-            None => match source.next_frame() {
-                Ok(frame) => {
-                    let instant = source.last_frame_instant().unwrap_or_else(Instant::now);
-                    (frame, instant)
-                }
-                Err(CaptureError::Timeout) => continue,
-                Err(error) => {
-                    let message = format!("video capture: {error}");
-                    shared.error(message.clone());
-                    return Err(message);
-                }
-            },
+        let (mut frame, capture_instant) = match source.next_frame() {
+            Ok(frame) => {
+                let instant = source.last_frame_instant().unwrap_or_else(Instant::now);
+                (frame, instant)
+            }
+            Err(CaptureError::Timeout) => continue,
+            Err(error) => {
+                let message = format!("video capture: {error}");
+                shared.error(message.clone());
+                return Err(message);
+            }
         };
         if shared.stop.load(Ordering::Acquire) {
             break;
@@ -362,22 +359,32 @@ fn audio_worker(
     mut source: Box<dyn liucast_capture::AudioCaptureSource>,
     mut mixer: AudioMixer,
     mut session: Box<dyn EncoderSession>,
+    mut pending_audio: Option<(RawAudioBuffer, Instant)>,
     shared: WorkerShared,
     sample_rate: u32,
     channels: u16,
 ) -> Result<(), String> {
-    let mut anchor_instant: Option<Instant> = None;
+    let mut anchor_instant: Option<Instant> = pending_audio.as_ref().map(|(_, start)| *start);
     loop {
         if shared.stop.load(Ordering::Acquire) {
             break;
         }
-        let buffer = match source.next_buffer() {
-            Ok(buffer) => buffer,
-            Err(CaptureError::Timeout) => continue,
-            Err(error) => {
-                let message = format!("audio capture: {error}");
-                shared.error(message.clone());
-                return Err(message);
+        let (buffer, buffer_start) = match pending_audio.take() {
+            Some(pair) => pair,
+            None => {
+                let buffer = match source.next_buffer() {
+                    Ok(buffer) => buffer,
+                    Err(CaptureError::Timeout) => continue,
+                    Err(error) => {
+                        let message = format!("audio capture: {error}");
+                        shared.error(message.clone());
+                        return Err(message);
+                    }
+                };
+                let start = source
+                    .last_buffer_start_instant()
+                    .unwrap_or_else(Instant::now);
+                (buffer, start)
             }
         };
         if shared.stop.load(Ordering::Acquire) {
@@ -391,9 +398,6 @@ fn audio_worker(
             shared.error(message.clone());
             return Err(message);
         }
-        let buffer_start = source
-            .last_buffer_start_instant()
-            .unwrap_or_else(Instant::now);
         if anchor_instant.is_none() {
             anchor_instant = Some(buffer_start);
         }
@@ -568,7 +572,6 @@ impl ProcessSampler {
 pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
     let options = parse_record_live_options(arguments)?;
     let output = options.output.clone().unwrap_or_else(temporary_output_path);
-    let origin = Instant::now();
 
     let capture_registry = CaptureRegistry::platform();
     let video_kind = choose_video_backend(&capture_registry, &options.video_source)?;
@@ -585,7 +588,7 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
     if let Some(device) = &options.audio_device {
         audio_settings.device = Some(device.clone());
     }
-    let audio_source = capture_registry
+    let mut audio_source = capture_registry
         .open_audio(audio_kind, &audio_settings)
         .map_err(|error| format!("open ALSA audio capture: {error}"))?;
 
@@ -605,6 +608,26 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
     let first_instant = video_source
         .last_frame_instant()
         .unwrap_or_else(Instant::now);
+    let first_audio_deadline = Instant::now() + Duration::from_secs(10);
+    let first_audio = loop {
+        assert!(
+            Instant::now() < first_audio_deadline,
+            "audio capture startup timed out"
+        );
+        match audio_source.next_buffer() {
+            Ok(buffer) => {
+                let start = audio_source
+                    .last_buffer_start_instant()
+                    .unwrap_or_else(Instant::now);
+                break (buffer, start);
+            }
+            Err(CaptureError::Timeout) => continue,
+            Err(error) => return Err(format!("first audio buffer failed: {error}")),
+        }
+    };
+    // Anchor the shared timeline at the earliest captured media instant so the
+    // segment starts near 0 ms instead of the portal permission setup delay.
+    let origin = first_instant.min(first_audio.1);
     let capture_format = first_frame.format;
     let width = first_frame.width;
     let height = first_frame.height;
@@ -640,9 +663,22 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
         .as_ref()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "auto".into());
-    let video_session = vaapi
+    let mut video_session = vaapi
         .open(&video_encoder_settings)
         .map_err(|error| format!("open VA-API H.264 session: {error}"))?;
+
+    let first_video_pts_ns = first_instant
+        .saturating_duration_since(origin)
+        .as_nanos()
+        .min(i64::MAX as u128) as i64;
+    let mut first_frame = first_frame;
+    first_frame.pts = first_video_pts_ns;
+    first_frame.dts = first_video_pts_ns;
+    first_frame.timebase_num = TIMELINE_TIMEBASE_NUM;
+    first_frame.timebase_den = TIMELINE_TIMEBASE_DEN;
+    let first_packets = video_session
+        .encode_video(&first_frame)
+        .map_err(|error| format!("VA-API encode first frame: {error}"))?;
 
     let audio_params =
         AudioParameters::new(AudioCodec::PcmS16Le, options.sample_rate, options.channels);
@@ -651,7 +687,12 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
         .open(&audio_encoder_settings)
         .map_err(|error| format!("open PCM audio session: {error}"))?;
 
-    let video_config = CodecConfig::video(video_params.clone()).map_err(|e| e.to_string())?;
+    let mut video_config = CodecConfig::video(video_params.clone()).map_err(|e| e.to_string())?;
+    if let Some(keyframe) = first_packets.iter().find(|packet| packet.keyframe) {
+        video_config =
+            liucast_codec::video::h264_config_from_keyframe(video_params.clone(), &keyframe.data)
+                .map_err(|error| error.to_string())?;
+    }
     let audio_config = CodecConfig::audio(audio_params.clone()).map_err(|e| e.to_string())?;
     let mut recorder = PacketRecorder::new(EncodedRecordingConfig {
         output_path: output.clone(),
@@ -687,6 +728,13 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
     .map_err(|error| format!("start liucast-stream: {error}"))?;
     let stream = Arc::new(Mutex::new(stream));
 
+    if let Ok(mut guard) = metrics.lock() {
+        guard.register(1, first_video_pts_ns, first_instant);
+    }
+    for packet in &first_packets {
+        broadcast(&stream, packet)?;
+    }
+
     let stop = Arc::new(AtomicBool::new(false));
     let error_slot = Arc::new(Mutex::new(None));
     let mut mixer = AudioMixer::new(options.sample_rate, options.channels)
@@ -705,12 +753,13 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
             error_slot: Arc::clone(&error_slot),
             origin,
         };
-        let pending = Some((first_frame, first_instant));
         let fps = options.fps;
+        let period_ns = 1_000_000_000_u64 / u64::from(fps.max(1));
+        let initial_due_ns = Some(first_video_pts_ns + period_ns as i64);
         thread::Builder::new()
             .name("liucast-record-video".into())
             .spawn(move || {
-                let result = video_worker(video_source, video_session, pending, shared, fps);
+                let result = video_worker(video_source, video_session, initial_due_ns, shared, fps);
                 if let Err(error) = &result {
                     record_error(&error_slot, &stop, error.clone());
                 }
@@ -730,6 +779,7 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
         };
         let sample_rate = options.sample_rate;
         let channels = options.channels;
+        let pending_audio = Some(first_audio);
         thread::Builder::new()
             .name("liucast-record-audio".into())
             .spawn(move || {
@@ -737,6 +787,7 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
                     audio_source,
                     mixer,
                     audio_session,
+                    pending_audio,
                     shared,
                     sample_rate,
                     channels,

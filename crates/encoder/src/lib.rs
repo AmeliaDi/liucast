@@ -331,12 +331,21 @@ impl EncoderSession for SoftwareSession {
                 codec: Codec::Audio(settings.codec),
             });
         }
+        let frames = audio.data.len() / (usize::from(settings.channels.max(1)) * 2);
+        let duration = if audio.timebase_num == 0 || audio.timebase_den == 0 {
+            0
+        } else {
+            let ticks = frames as u128 * u128::from(audio.timebase_den)
+                / (u128::from(settings.sample_rate.max(1)) * u128::from(audio.timebase_num));
+            ticks.min(u128::from(u64::MAX)) as u64
+        };
         let mut packet = EncodedPacket::new(
             Codec::Audio(AudioCodec::PcmS16Le),
             audio.pts,
             audio.data.clone(),
         )
         .with_timebase(audio.timebase_num, audio.timebase_den)
+        .with_duration(duration)
         .with_format(liucast_codec::BitstreamFormat::PcmS16Le)
         .with_keyframe(true);
         packet.track_id = 2;
@@ -600,6 +609,8 @@ mod tests {
             opened.session.encode_audio(&audio).unwrap()[0].codec,
             Codec::Audio(AudioCodec::PcmS16Le)
         );
+        // 32 PCM bytes = 16 mono samples at 48 kHz -> 16 ticks in a 1/48000 timebase.
+        assert_eq!(opened.session.encode_audio(&audio).unwrap()[0].duration, 16);
     }
 
     #[test]

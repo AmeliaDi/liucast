@@ -1362,6 +1362,7 @@ fn parse_vaapi_smoke_options(arguments: &[String]) -> Result<VaapiSmokeOptions, 
 
 #[cfg(target_os = "linux")]
 fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
+    use liucast_codec::EncodedPacket;
     use liucast_encoder::{EncoderBackend as _, RateControl, VaapiBackend};
 
     let options = parse_vaapi_smoke_options(arguments)?;
@@ -1389,14 +1390,6 @@ fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
     let mut session = backend
         .open(&settings)
         .map_err(|error| format!("VA-API H.264 session failed: {error}"))?;
-    let config = CodecConfig::video(video.clone()).map_err(|error| error.to_string())?;
-    let mut recorder = PacketRecorder::new(EncodedRecordingConfig {
-        output_path: output.clone(),
-        container: RecordingContainer::Mkv,
-        tracks: vec![TrackSpec::new(1, config.clone()).named("video")],
-    });
-    recorder.start().map_err(|error| error.to_string())?;
-
     let capture = CaptureRegistry::platform();
     let mut source = capture
         .open_video(
@@ -1407,6 +1400,8 @@ fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
     let mut packets = 0_usize;
     let mut keyframes = 0_usize;
     let mut encoded_bytes = 0_usize;
+    let mut first_keyframe: Option<EncodedPacket> = None;
+    let mut encoded_packets: Vec<EncodedPacket> = Vec::new();
     for frame_index in 0..options.frames {
         let frame = source.next_frame().map_err(|error| error.to_string())?;
         let expected_keyframe = frame_index.is_multiple_of(options.keyframe_interval);
@@ -1429,20 +1424,39 @@ fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
             }
             packet.validate().map_err(|error| error.to_string())?;
             validate_annex_b_packet(&packet.data, expected_keyframe, frame_index as usize)?;
+            if packet.keyframe && first_keyframe.is_none() {
+                first_keyframe = Some(packet.clone());
+            }
             encoded_bytes += packet.data.len();
             packets += 1;
             keyframes += usize::from(packet.keyframe);
-            recorder
-                .write_packet(&packet)
-                .map_err(|error| error.to_string())?;
+            encoded_packets.push(packet);
         }
     }
     for packet in session.flush().map_err(|error| error.to_string())? {
         validate_annex_b_packet(&packet.data, packet.keyframe, packets)?;
         encoded_bytes += packet.data.len();
         packets += 1;
+        encoded_packets.push(packet);
+    }
+    // The avcC must describe the parameter sets the driver actually emitted in
+    // the IDR access unit, not the synthetic SPS/PPS used for configuration.
+    let config = match &first_keyframe {
+        Some(keyframe) => {
+            liucast_codec::video::h264_config_from_keyframe(video.clone(), &keyframe.data)
+                .map_err(|error| error.to_string())?
+        }
+        None => CodecConfig::video(video.clone()).map_err(|error| error.to_string())?,
+    };
+    let mut recorder = PacketRecorder::new(EncodedRecordingConfig {
+        output_path: output.clone(),
+        container: RecordingContainer::Mkv,
+        tracks: vec![TrackSpec::new(1, config.clone()).named("video")],
+    });
+    recorder.start().map_err(|error| error.to_string())?;
+    for packet in &encoded_packets {
         recorder
-            .write_packet(&packet)
+            .write_packet(packet)
             .map_err(|error| error.to_string())?;
     }
     let summary = recorder.finish().map_err(|error| error.to_string())?;
@@ -1476,7 +1490,7 @@ fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
         validate_mkv_h264_block(&block.data, expected_keyframe, frame_index)?;
     }
     println!(
-        "vaapi-smoke: ok (encoder={} device={} {}x{}@{} CBR {} kbps, frames={}, keyframes={}, packets={}, encoded={} bytes, mkv={} bytes, duration={:?})",
+        "vaapi-smoke: ok (encoder={} device={} {}x{}@{} CBR {} kbps, frames={}, keyframes={}, packets={}, encoded={} bytes, mkv={} bytes, duration={:?}, mkv_duration_ms={})",
         backend.info().kind.name(),
         options
             .device
@@ -1492,7 +1506,8 @@ fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
         packets,
         encoded_bytes,
         summary.bytes_written,
-        summary.duration
+        summary.duration,
+        parsed.duration_ms
     );
     println!("mkv: {}", output.display());
     Ok(())

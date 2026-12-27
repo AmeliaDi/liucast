@@ -255,6 +255,7 @@ pub struct MkvMuxer<W: Write> {
     writer: W,
     tracks: Vec<Track>,
     duration_ms: u64,
+    duration_offset: Option<usize>,
     segment_prefix: Vec<u8>,
     clusters: Vec<u8>,
     bytes_written: u64,
@@ -266,6 +267,7 @@ impl<W: Write> MkvMuxer<W> {
             writer,
             tracks,
             duration_ms: 0,
+            duration_offset: None,
             segment_prefix: Vec::new(),
             clusters: Vec::new(),
             bytes_written: 0,
@@ -284,7 +286,22 @@ impl<W: Write> MkvMuxer<W> {
         keyframe: bool,
         data: &[u8],
     ) -> Result<(), MkvError> {
-        self.duration_ms = self.duration_ms.max(timestamp_ms);
+        self.write_frame_with_duration(track_id, timestamp_ms, 0, keyframe, data)
+    }
+
+    /// Writes a block and extends the segment duration by the block duration.
+    /// `duration_ms` is the presentation duration of the block in milliseconds.
+    pub fn write_frame_with_duration(
+        &mut self,
+        track_id: u64,
+        timestamp_ms: u64,
+        duration_ms: u64,
+        keyframe: bool,
+        data: &[u8],
+    ) -> Result<(), MkvError> {
+        self.duration_ms = self
+            .duration_ms
+            .max(timestamp_ms.saturating_add(duration_ms));
         let mut block_payload = Vec::new();
         write_ebml_size_into(&mut block_payload, track_id)?;
         block_payload.extend_from_slice(&0_i16.to_be_bytes());
@@ -323,12 +340,27 @@ impl<W: Write> MkvMuxer<W> {
             ) => liucast_codec::audio::adts_payload(&packet.data)?,
             _ => packet.data.clone(),
         };
-        self.write_frame(packet.track_id, packet.pts_ms(), packet.keyframe, &data)
+        let duration_ms = packet.timestamp_ms(packet.duration.min(i64::MAX as u64) as i64);
+        self.write_frame_with_duration(
+            packet.track_id,
+            packet.pts_ms(),
+            duration_ms,
+            packet.keyframe,
+            &data,
+        )
     }
 
     pub fn finish(mut self) -> Result<W, MkvError> {
-        let mut segment = Vec::new();
-        segment.extend_from_slice(&self.segment_prefix);
+        let duration_offset = self.duration_offset;
+        let mut segment = self.segment_prefix;
+        if let Some(offset) = duration_offset {
+            let slot = segment
+                .get_mut(offset..offset + 8)
+                .ok_or(MkvError::Invalid(
+                    "duration placeholder offset out of range",
+                ))?;
+            slot.copy_from_slice(&(self.duration_ms as f64).to_be_bytes());
+        }
         segment.extend_from_slice(&self.clusters);
         let mut segment_element = Vec::new();
         write_element_into(&mut segment_element, 0x18538067, &segment)?;
@@ -357,12 +389,19 @@ impl<W: Write> MkvMuxer<W> {
         let ebml = make_element(0x1a45dfa3, &ebml_payload)?;
         self.writer.write_all(&ebml)?;
 
+        let mut info_payload = Vec::new();
+        write_element_into(&mut info_payload, 0x2ad7b1, &1_000_000_u64.to_be_bytes())?;
+        write_element_into(&mut info_payload, 0x4d80, b"LiuCast")?;
+        write_element_into(&mut info_payload, 0x5741, b"LiuCast")?;
+        // Duration (0x4489) is patched in finish() once the segment end is known.
+        // 0x4489 is a 2-byte ID and the 8-byte payload always uses a 1-byte size.
+        let duration_payload_in_payload = info_payload.len() + 3;
+        write_element_into(&mut info_payload, 0x4489, &0_f64.to_be_bytes())?;
         let mut info = Vec::new();
-        write_element_into(&mut info, 0x2ad7b1, &1_000_000_u64.to_be_bytes())?;
-        write_element_into(&mut info, 0x4d80, b"LiuCast")?;
-        write_element_into(&mut info, 0x5741, b"LiuCast")?;
-        write_element_into(&mut info, 0x4489, &0_f64.to_be_bytes())?;
-        let info = make_element(0x1549a966, &info)?;
+        write_id(&mut info, 0x1549a966)?;
+        write_ebml_size_into(&mut info, info_payload.len() as u64)?;
+        let duration_offset = info.len() + duration_payload_in_payload;
+        info.extend_from_slice(&info_payload);
 
         let mut tracks_payload = Vec::new();
         for track in &self.tracks {
@@ -390,6 +429,14 @@ impl<W: Write> MkvMuxer<W> {
                 write_element_into(&mut video, 0xb0, &u64::from(width).to_be_bytes())?;
                 write_element_into(&mut video, 0xba, &u64::from(height).to_be_bytes())?;
                 write_element_into(&mut video, 0x9a, &[0])?;
+                if matches!(track.codec, TrackCodec::UncompressedVideo { .. }) {
+                    // ffmpeg/Matroska identify raw RGBA through ColourSpace.
+                    write_element_into(&mut video, 0x2eb524, b"RGBA")?;
+                    let mut colour = Vec::new();
+                    write_element_into(&mut colour, 0x55b1, &[0])?; // matrix: identity
+                    write_element_into(&mut colour, 0x55b9, &[2])?; // range: full
+                    write_element_into(&mut video, 0x55b0, &colour)?;
+                }
                 write_element_into(&mut entry, 0xe0, &video)?;
             } else if let Some((sample_rate, channels)) = track.codec.audio_parameters() {
                 let mut audio = Vec::new();
@@ -407,6 +454,7 @@ impl<W: Write> MkvMuxer<W> {
         let mut segment = Vec::new();
         segment.extend_from_slice(&info);
         segment.extend_from_slice(&tracks);
+        self.duration_offset = Some(duration_offset);
         self.segment_prefix = segment;
         self.bytes_written += (ebml.len() + self.segment_prefix.len()) as u64;
         Ok(())
@@ -425,38 +473,80 @@ pub struct MkvTrackInfo {
 pub struct MkvSummary {
     pub tracks: Vec<MkvTrackInfo>,
     pub blocks: Vec<MkvBlock>,
+    /// Segment Duration in milliseconds, or 0 when the file leaves it unset.
+    pub duration_ms: u64,
 }
 
 pub fn parse_mkv(data: &[u8]) -> Result<MkvSummary, MkvError> {
     let mut reader = ByteReader::new(data);
     let mut tracks = Vec::new();
     let mut blocks = Vec::new();
+    let mut duration_ms = 0_u64;
 
     while reader.remaining() > 0 {
         let (id, payload) = read_element(&mut reader)?;
         if id == 0x18538067 {
-            parse_segment(payload, &mut tracks, &mut blocks)?;
+            parse_segment(payload, &mut tracks, &mut blocks, &mut duration_ms)?;
         }
     }
 
-    Ok(MkvSummary { tracks, blocks })
+    Ok(MkvSummary {
+        tracks,
+        blocks,
+        duration_ms,
+    })
 }
 
 fn parse_segment(
     payload: &[u8],
     tracks: &mut Vec<MkvTrackInfo>,
     blocks: &mut Vec<MkvBlock>,
+    duration_ms: &mut u64,
 ) -> Result<(), MkvError> {
     let mut reader = ByteReader::new(payload);
     while reader.remaining() > 0 {
         let (id, payload) = read_element(&mut reader)?;
         match id {
+            0x1549a966 => parse_info(payload, duration_ms)?,
             0x1654ae6b => parse_tracks(payload, tracks)?,
             0x1f43b675 => parse_cluster(payload, blocks)?,
             _ => {}
         }
     }
     Ok(())
+}
+
+fn parse_info(payload: &[u8], duration_ms: &mut u64) -> Result<(), MkvError> {
+    let mut reader = ByteReader::new(payload);
+    let mut timecode_scale_ns = 1_000_000_u64;
+    let mut duration_ticks = None;
+    while reader.remaining() > 0 {
+        let (id, value) = read_element(&mut reader)?;
+        match id {
+            0x2ad7b1 => timecode_scale_ns = read_uint(value)?,
+            0x4489 => duration_ticks = read_float(value),
+            _ => {}
+        }
+    }
+    if let Some(ticks) = duration_ticks {
+        let millis = ticks * timecode_scale_ns as f64 / 1_000_000.0;
+        if millis.is_finite() && millis > 0.0 {
+            *duration_ms = millis.round().min(u64::MAX as f64) as u64;
+        }
+    }
+    Ok(())
+}
+
+fn read_float(value: &[u8]) -> Option<f64> {
+    match value.len() {
+        4 => Some(f64::from(f32::from_bits(u32::from_be_bytes([
+            value[0], value[1], value[2], value[3],
+        ])))),
+        8 => Some(f64::from_bits(u64::from_be_bytes([
+            value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7],
+        ]))),
+        _ => None,
+    }
 }
 
 fn parse_tracks(payload: &[u8], tracks: &mut Vec<MkvTrackInfo>) -> Result<(), MkvError> {
@@ -707,6 +797,44 @@ mod tests {
         assert_eq!(summary.blocks[2].timestamp_ms, 33);
         assert!(summary.blocks[0].keyframe);
         assert_eq!(summary.blocks[0].data.len(), 64);
+        assert_eq!(summary.duration_ms, 33);
+        // Raw RGBA tracks carry ColourSpace so demuxers pick a pixel format.
+        assert!(bytes
+            .windows(8)
+            .any(|w| w == [0x2e, 0xb5, 0x24, 0x84, b'R', b'G', b'B', b'A']));
+    }
+
+    #[test]
+    fn duration_tracks_block_durations_and_is_patched_at_finish() {
+        let tracks = vec![Track {
+            id: 1,
+            kind: TrackKind::Video,
+            codec: TrackCodec::UncompressedVideo {
+                width: 2,
+                height: 2,
+            },
+            name: "video".into(),
+        }];
+        let mut muxer = MkvMuxer::new(Vec::new(), tracks).unwrap();
+        muxer
+            .write_frame_with_duration(1, 0, 40, true, &[0x11; 16])
+            .unwrap();
+        muxer
+            .write_frame_with_duration(1, 40, 40, false, &[0x22; 16])
+            .unwrap();
+        let bytes = muxer.finish().unwrap();
+        let summary = parse_mkv(&bytes).unwrap();
+        assert_eq!(summary.duration_ms, 80);
+        // The header placeholder must not survive as a zeroed Duration.
+        let info = bytes
+            .windows(2)
+            .position(|w| w == [0x44, 0x89])
+            .expect("Duration element present");
+        let payload = &bytes[info + 3..info + 11];
+        assert_eq!(
+            f64::from_bits(u64::from_be_bytes(payload.try_into().unwrap())),
+            80.0
+        );
     }
 
     #[test]
@@ -747,14 +875,16 @@ mod tests {
         )
         .with_track(1)
         .with_format(liucast_codec::BitstreamFormat::AnnexB)
-        .with_keyframe(true);
+        .with_keyframe(true)
+        .with_duration(33);
         packet.timebase_num = 1;
         packet.timebase_den = 1_000;
         muxer.write_packet(&packet).unwrap();
         let mut audio_packet =
-            EncodedPacket::new(Codec::Audio(AudioCodec::AacLc), 0, vec![0x11, 0x22])
+            EncodedPacket::new(Codec::Audio(AudioCodec::AacLc), 20, vec![0x11, 0x22])
                 .with_track(2)
-                .with_format(liucast_codec::BitstreamFormat::AacRaw);
+                .with_format(liucast_codec::BitstreamFormat::AacRaw)
+                .with_duration(20);
         audio_packet.timebase_num = 1;
         audio_packet.timebase_den = 1_000;
         muxer.write_packet(&audio_packet).unwrap();
@@ -764,6 +894,7 @@ mod tests {
         assert_eq!(summary.tracks[0].codec_private, video.codec_private);
         assert_eq!(summary.tracks[1].codec_id, "A_AAC");
         assert_eq!(summary.blocks[0].data[0..4], [0, 0, 0, 3]);
+        assert_eq!(summary.duration_ms, 40);
     }
 
     #[test]
