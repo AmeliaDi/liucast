@@ -1,6 +1,8 @@
 //! Real Linux local recording: Wayland portal/PipeWire video + ALSA audio,
 //! VA-API H.264 + PCM through `liucast-stream` into a local MKV.
 
+use crate::outln;
+
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
@@ -30,7 +32,8 @@ use liucast_graph::{
 use liucast_media::{EncodedRecordingConfig, PacketRecorder, RecordingContainer};
 use liucast_mkv::parse_mkv;
 use liucast_stream::{
-    Canvas, DropPolicy, MultiStream, OutputConfig, PacketSink, SinkError, TransportKind,
+    Canvas, DropPolicy, MultiStream, OutputConfig, OutputStats, PacketSink, SinkError,
+    TransportKind,
 };
 use liucast_ui_core::{RecordingMetrics, CANVAS_LANDSCAPE, CANVAS_PORTRAIT};
 use liucast_video::{
@@ -2366,7 +2369,90 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
     let options = parse_record_live_options(arguments)?;
     let output = options.output.clone().unwrap_or_else(temporary_output_path);
     let cancel = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    install_stop_signal_handlers();
     run_pipeline(&options, &output, &cancel).map(|_| ())
+}
+
+/// Set by `SIGINT`/`SIGTERM` so the capture loop can stop on a signal without
+/// killing the process mid-write. The handler itself only stores a flag: it
+/// touches no locks, allocations or file descriptors, so it is async-signal safe.
+#[cfg(unix)]
+static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_stop_signal(_signal: c_int) {
+    SIGNAL_STOP.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn signal(signum: c_int, handler: usize) -> usize;
+}
+
+/// Installs SIGINT/SIGTERM handlers once so `Ctrl-C` or `kill` finalizes the
+/// MKV cleanly instead of truncating it (SIGTERM) or being ignored (the shell
+/// starts background jobs with SIGINT ignored).
+#[cfg(unix)]
+fn install_stop_signal_handlers() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        const SIGINT: c_int = 2;
+        const SIGTERM: c_int = 15;
+        let handler = handle_stop_signal as *const () as usize;
+        // SAFETY: `signal(2)` with a valid function pointer and constant signal
+        // numbers is safe; the handler only stores to an atomic flag.
+        unsafe {
+            signal(SIGINT, handler);
+            signal(SIGTERM, handler);
+        }
+        liucast_log::info!(
+            "app::record_live",
+            "installed SIGINT/SIGTERM handlers for clean shutdown"
+        );
+    });
+}
+
+/// Returns true when a stop was requested through `cancel` or a caught signal.
+/// A caught signal is folded into `cancel` so every existing check (pipeline
+/// wait loop, workers, media buffer) observes the same flag.
+#[cfg(unix)]
+fn stop_requested(cancel: &Arc<AtomicBool>) -> bool {
+    if cancel.load(Ordering::Acquire) {
+        return true;
+    }
+    if SIGNAL_STOP.swap(false, Ordering::AcqRel) {
+        liucast_log::info!("app::record_live", "signal stop requested (SIGINT/SIGTERM)");
+        cancel.store(true, Ordering::Release);
+        return true;
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn stop_requested(cancel: &Arc<AtomicBool>) -> bool {
+    cancel.load(Ordering::Acquire)
+}
+
+#[cfg(not(unix))]
+fn install_stop_signal_handlers() {}
+
+/// Consumes a pending signal stop request (used by the UI event loop so
+/// `Ctrl-C` / `kill` finalizes the MKV and closes the window cleanly).
+#[cfg(unix)]
+pub(crate) fn take_signal_stop() -> bool {
+    SIGNAL_STOP.swap(false, Ordering::AcqRel)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn take_signal_stop() -> bool {
+    false
+}
+
+/// Installs signal handlers for the UI loop (same once-guard as recording).
+pub(crate) fn install_signal_handlers_for_ui() {
+    install_stop_signal_handlers();
 }
 
 /// Background recording session started from the native UI. `start` validates
@@ -2515,6 +2601,26 @@ impl MkvValidation {
 
 /// Validates one recorded MKV: track layout, codec private data, monotonic
 /// timestamps, packet accounting and accumulated A/V drift.
+/// Validates that the primary (16:9) local recording lane did not drop any
+/// packet. A local file sink that fails to write (disk full, revoked
+/// permissions, closed output) must abort the recording as an error instead of
+/// reporting `ok` with a truncated MKV.
+fn ensure_primary_recording_complete(output_id: u64, stats: &OutputStats) -> Result<(), String> {
+    let reasons = &stats.drop_reasons;
+    if reasons.total() == 0 {
+        return Ok(());
+    }
+    Err(format!(
+        "grabacion incompleta: la salida local {output_id} descarto {} paquetes (queue_full={}, awaiting_keyframe={}, sink_failed={}, output_closed={}, synthetic_blocked={}); posibles causas: disco lleno, permisos o error de escritura",
+        reasons.total(),
+        reasons.queue_full,
+        reasons.awaiting_keyframe,
+        reasons.sink_failed,
+        reasons.output_closed,
+        reasons.synthetic_blocked
+    ))
+}
+
 fn validate_recorded_mkv(
     path: &Path,
     expected_video_private: &[u8],
@@ -3297,10 +3403,7 @@ fn run_pipeline_with_preview(
     let mut last_metrics_sample = Instant::now();
     let mut last_metrics_frames = 0_u64;
     let mut last_metrics_bytes = 0_u64;
-    while Instant::now() < deadline
-        && !stop.load(Ordering::Acquire)
-        && !cancel.load(Ordering::Acquire)
-    {
+    while Instant::now() < deadline && !stop.load(Ordering::Acquire) && !stop_requested(cancel) {
         thread::sleep(Duration::from_millis(10));
         sampler.sample();
         // 1 Hz live telemetry for the UI: frames encoded per second, bytes
@@ -3472,6 +3575,7 @@ fn run_pipeline_with_preview(
     let output_stats = stats
         .first()
         .ok_or_else(|| "liucast-stream returned no output stats".to_string())?;
+    ensure_primary_recording_complete(output_stats.id, output_stats)?;
     let validation = validate_recorded_mkv(
         &expected_output,
         &video_config.codec_private,
@@ -3557,7 +3661,7 @@ fn run_pipeline_with_preview(
         fps_effective
     );
     let drop_reasons = &output_stats.drop_reasons;
-    println!(
+    outln!(
         "record-live: ok (capture={} device={} {}x{}@{} bitrate={}kbps keyframe={} format={:?} audio={} {}Hz/{}ch {} mkv_bytes={} bytes duration={:?} video_packets={} audio_packets={} keyframes={} capture_skipped={} packets_sent={} stream_bytes={} av_first_offset_ms={} av_last_offset_ms={} av_drift_ms={} latency_ms video_avg={:.2} video_p95={:.2} video_max={:.2} audio_avg={:.2} audio_p95={:.2} audio_max={:.2} sink_p95={:.2} sink_max={:.2} cpu_avg={:.1}% cpu_max={:.1}% gpu_avg={:.1}% gpu_max={:.1}% gpus={} drop_reasons={{queue_full={},awaiting_keyframe={},sink_failed={},output_closed={},total={}}} resyncs={} reconnects={} rss_kb={{start={},peak={},end={}}} vram_bytes={{start={},peak={},end={}}} elapsed_ms={} fps_effective={:.2})",
         video_kind.name(),
         device_label,
@@ -3611,7 +3715,7 @@ fn run_pipeline_with_preview(
         elapsed_ms,
         fps_effective
     );
-    println!("mkv: {}", expected_output.display());
+    outln!("mkv: {}", expected_output.display());
     let mut message = format!(
         "grabacion guardada: {} ({:.1} MB, {:?})",
         expected_output.display(),
@@ -3625,7 +3729,7 @@ fn run_pipeline_with_preview(
         portrait_stats.as_ref().and_then(|stats| stats.first()),
     ) {
         let dual_drop = &dual_stats.drop_reasons;
-        println!(
+        outln!(
             "dual-live: ok (output={} {}x{}@{} bitrate={}kbps mkv_bytes={} duration={:?} video_packets={} audio_packets={} keyframes={} av_first_offset_ms={} av_last_offset_ms={} av_drift_ms={} packets_sent={} drop_reasons={{queue_full={},awaiting_keyframe={},sink_failed={},output_closed={},total={}}} resyncs={} reconnects={})",
             dual_path.display(),
             options.dual_width,
@@ -3649,7 +3753,7 @@ fn run_pipeline_with_preview(
             dual_stats.resyncs,
             dual_stats.reconnects
         );
-        println!("dual-mkv: {}", dual_path.display());
+        outln!("dual-mkv: {}", dual_path.display());
         message.push_str(&format!(
             "; dual: {} ({:.1} MB, {:?})",
             dual_path.display(),
@@ -4917,5 +5021,44 @@ mod tests {
 
         let _ = std::fs::remove_file(&identity);
         let _ = std::fs::remove_file(&swap);
+    }
+
+    #[test]
+    fn primary_recording_health_accepts_clean_stats_and_rejects_any_drop() {
+        use liucast_stream::DropCounters;
+
+        let clean = OutputStats {
+            id: 1,
+            connected: true,
+            queued: 0,
+            packets_sent: 30,
+            bytes_sent: 12_345,
+            packets_dropped: 0,
+            drop_reasons: DropCounters::default(),
+            awaiting_keyframe: false,
+            resyncs: 0,
+            reconnects: 0,
+            bitrate_bps: 0,
+            last_error: None,
+        };
+        assert!(ensure_primary_recording_complete(clean.id, &clean).is_ok());
+
+        // Disk full / write failure: the local sink reports dropped packets and
+        // the run must fail instead of printing `record-live: ok`.
+        let mut disk_full = clean.clone();
+        disk_full.drop_reasons.sink_failed = 367;
+        disk_full.packets_dropped = 367;
+        let error = ensure_primary_recording_complete(disk_full.id, &disk_full).unwrap_err();
+        assert!(error.contains("grabacion incompleta"), "{error}");
+        assert!(error.contains("sink_failed=367"), "{error}");
+
+        // A queue overflow on the primary lane is also a lost recording.
+        let mut slow = clean.clone();
+        slow.drop_reasons.queue_full = 4;
+        slow.drop_reasons.awaiting_keyframe = 2;
+        slow.packets_dropped = 6;
+        let error = ensure_primary_recording_complete(slow.id, &slow).unwrap_err();
+        assert!(error.contains("queue_full=4"), "{error}");
+        assert!(error.contains("awaiting_keyframe=2"), "{error}");
     }
 }
