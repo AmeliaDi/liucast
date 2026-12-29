@@ -21,7 +21,9 @@
 
 use std::arch::aarch64::*;
 
-use liucast_codec::{PixelFormat, RawVideoFrame};
+#[cfg(test)]
+use liucast_codec::PixelFormat;
+use liucast_codec::RawVideoFrame;
 
 use crate::color::YuvCoefficients;
 use crate::dither::PixelEffects;
@@ -189,7 +191,7 @@ pub unsafe fn rgba_to_nv12_neon(
 ) {
     let width = frame.width as usize;
     let height = frame.height as usize;
-    let bgra = frame.format == PixelFormat::Bgra8;
+    let bgra = frame.format.is_blue_first();
     let pointer = frame.data.as_ptr();
     let out = output.as_mut_ptr();
     let chroma_context = ChromaContext {

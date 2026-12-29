@@ -39,8 +39,10 @@ pub(crate) struct ParsedVideoFormat {
 
 pub(crate) fn format_to_pixel_format(format: u32) -> Option<PixelFormat> {
     match format {
-        SPA_VIDEO_FORMAT_BGRX | SPA_VIDEO_FORMAT_BGRA => Some(PixelFormat::Bgra8),
-        SPA_VIDEO_FORMAT_RGBX | SPA_VIDEO_FORMAT_RGBA => Some(PixelFormat::Rgba8),
+        SPA_VIDEO_FORMAT_BGRX => Some(PixelFormat::Bgrx8),
+        SPA_VIDEO_FORMAT_BGRA => Some(PixelFormat::Bgra8),
+        SPA_VIDEO_FORMAT_RGBX => Some(PixelFormat::Rgbx8),
+        SPA_VIDEO_FORMAT_RGBA => Some(PixelFormat::Rgba8),
         _ => None,
     }
 }
@@ -168,7 +170,19 @@ mod tests {
         assert_eq!(parsed.format, SPA_VIDEO_FORMAT_BGRX);
         assert_eq!(
             format_to_pixel_format(parsed.format),
+            Some(PixelFormat::Bgrx8)
+        );
+        assert_eq!(
+            format_to_pixel_format(SPA_VIDEO_FORMAT_BGRA),
             Some(PixelFormat::Bgra8)
+        );
+        assert_eq!(
+            format_to_pixel_format(SPA_VIDEO_FORMAT_RGBX),
+            Some(PixelFormat::Rgbx8)
+        );
+        assert_eq!(
+            format_to_pixel_format(SPA_VIDEO_FORMAT_RGBA),
+            Some(PixelFormat::Rgba8)
         );
     }
 

@@ -23,13 +23,13 @@
 | Workspace | `liucast/` (30 crates internos; antes 25) |
 | Stack | Blood 0.0.23 + Rust 2021 + contratos de ensamblador/`TODO(opt-hw)`; sin C/GTK/GStreamer ni dependencias externas en `Cargo.lock` |
 | Versión de workspace | `0.2.0` (`Cargo.toml`); tags publicados en git: `v0.1.0`, `v0.1.1`, `v0.2.0` |
-| Archivos Rust | 118 `.rs`; 541 atributos `#[test]` en `crates/` |
+| Archivos Rust | 122 `.rs`; 619 atributos `#[test]` en `crates/` (conteo tras la fase 45; en la auditoría original eran 541) |
 | Blood | 3 paquetes: `blood/core`, `blood/probe`, `blood/probe-win` |
-| Marcadores de optimización | 77 `TODO(opt-hw)` en `crates/` + 22 referenciados en `HANDOFF_OPT.md` |
+| Marcadores de optimización | 85 `TODO(opt-hw)` en `crates/` + 22 referenciados en `HANDOFF_OPT.md` |
 | Documentación | `CHANGELOG.md`, `README.md`, `HANDOFF_OPT.md`, `PROJECT_CONTEXT_AND_PROMPTS.md`, `BITACORA_PROMPTS_Y_CAMBIOS.md`, `docs/ARCHITECTURE_SPEC.md` (848 líneas) y `docs/blood-rust-boundary.md`, todos en la raíz de `liucast/` |
 | Web | `liucast/web/` (tracked en el repo; `vercel.json` con `outputDirectory: "web"`, dominio `liucast.lol`) |
-| Verificación de esta sesión | `cargo run -q -p xtask -- verify` → `verify: all checks passed`; `cargo run -q -p xtask -- matrix` → 4/4 targets PASS (host + cross check/clippy); CI simulada `cargo test --workspace -- --test-threads=1` → 526 passed, 0 failed, 11 ignored; `bun test` en `web/` → 30 pass, 0 fail (fase 40) |
-| Git | Rama `main`; fases 20–41 consolidadas y pusheadas a `origin/main` (HEAD `252c43f`, tag `v0.2.0`); la fase 42 (viewport 1280x720 + preview real) está en el árbol de trabajo hasta el commit de cierre |
+| Verificación de esta sesión | **Fase 45 (2026-12-29):** `cargo run -q -p xtask -- verify` → `verify: all checks passed` (self-test `2 tracks, 8 blocks, 20844 bytes`; Blood `check/test/lint` OK); `cargo run -q -p xtask -- matrix` → 4/4 targets PASS (`-D warnings`); CI simulada `cargo test --workspace -- --test-threads=1` → 603 passed, 0 failed, 12 ignored; `bun test` en `web/` → 30 pass, 0 fail (fase 40) |
+| Git | Rama `main`; `HEAD` = `origin/main` = `31e1a57`; fases 42–45 están en el árbol de trabajo hasta el commit de cierre de la fase 45 |
 | Releases | `v0.1.0`, `v0.1.1` y `v0.2.0` publicados; `v0.2.0` lo genera `.github/workflows/release.yml` al empujar el tag (verify + matrix + package + `gh release create`) con los 4 paquetes y `SHA256SUMS.txt` |
 | QA visual | `qa-evidence/` en la raíz con 12 archivos (capturas y `ui-qa.log`) |
 | UI en Linux | Ejecutada en esta sesión: backend `X11`, ventana mapeada, VA-API H.264 real en AMD Radeon RX 6600M (`renderD128`), módulos `twitch/youtube/rtmp=Live`, `tiktok/srt=Contract` |
@@ -96,6 +96,7 @@ cambios acumulados.
 | 42 | Viewport adaptable 1280x720+ con grilla nítida (headless y fallback X11/Win32 intactos), separar `[GRABAR]` de `[EMITIR]`; monitor dual `PREVIA/PROGRAMA 16:9` + visor `9:16` con zonas seguras alimentado por el último frame real del pipeline (`GraphRunner::cache`) o mock etiquetado; thumbnails cacheados por nodo con `// TODO(opt-hw)` (zero-copy/DMA-BUF/dirty-rect); mantener `LIOCAST_LOG` + panic hook y tests de resize, 16:9/9:16, caché de miniaturas y estados `Live`/`Contract`/`Unavailable` en `ui-core` y `ui`. | `crates/ui/src/native/mod.rs`: `WIDE_WIDTH=1280`/`WIDE_HEIGHT=720`, `MIN_*` 960x540, `MAX_*` 3840x2160, `Layout`/`layout_for`/`render_ui_sized` (compacto 960x540 = coordenadas históricas exactas), `draw_rapido_center` con monitor 16:9 + visor 9:16 (~30 %) que solo publica `Widget`/`Grip` para el visor editable, `draw_preview_monitor` (`Real` blit nearest / `Mock` patrón dither / `None` `SIN SENAL`), `draw_preview_badge`, `paint_monitor` + nueva `paint_canvas_safe_area` (**bug corregido:** antes `paint_canvas_frame` se dibujaba después del preview y lo borraba), `draw_node_thumbnail(..., cached)` con blit puro sin outline si hay caché; `native/x11.rs`: ventana 1280x720, `PMinSize` 960x540, `ConfigureEvent`/`CONFIGURE_NOTIFY` → `resize()` con imagen nueva y `XDestroyImage` vieja; `native/win32.rs`: `WM_SIZE` → `RawInput::Resize` y campos 1280x720; `native/interaction.rs`: `clamp_window` con `hitmap.window` y `request_redraw` cfg linux/windows. `crates/ui-core/src/lib.rs`: `PreviewSource::{None,Mock,Real}`, `PreviewSlot`, `PreviewState`, `CANVAS_LANDSCAPE/PORTRAIT`, `PREVIEW_MAX_*`, `UiCore::{set_preview_frame, clear_preview, preview, set_node_thumbnail, node_thumbnail}` (valida lienzo/tamaño/len, ignora `seq <=` si el actual es `Real`, swap de buffers); `can_emit()` deja de depender de `recording`. `crates/ui/src/lib.rs`: `UiSnapshot` expone `preview` y `node_thumbnails`. `crates/graph/src/lib.rs`: `NodeThumbnail{seq,width,height,pixels}` (máx 12x10, `new()->Option`, `pixel_at()->Option`), `GraphRunner::{record_thumbnail, thumbnail, thumbnails}`, `new_carrying` conserva thumbnails de nodos supervivientes. `crates/control/src/lib.rs`: reexport `NodeThumbnail` y `StudioController::{record_node_thumbnail, graph_thumbnails}`. `crates/app/src/record_live.rs`: `PreviewSink` con `publish_frame` (downscale nearest `downscale_frame_to_rgb` para `Rgba8`/`Bgra8`/`Nv12`/`Yuv420p` a 160x90 / 90x160, throttle 500 ms, swap de buffers), `publish_audio` (barras en nodo 2), `take_latest() -> PreviewUpdate`, `RecordLiveHandle::preview()`; `run_pipeline` conserva firma vía `run_pipeline_with_preview`. `crates/app/src/main.rs`: `UiRecording` guarda `preview`, `poll()` drena cada ~100 ms y aplica `set_preview_frame`/`set_node_thumbnail`, limpia con `clear_preview` al terminar. Tests nuevos (5 en `ui`, 2 en `record_live`) y corrección de lints `needless_late_init`, `manual_contains`, `chunks_exact_to_as_chunks`. | **Verificado en esta sesión**: `xtask verify` PASS, `xtask matrix` 4/4 PASS (-D warnings), CI simulada 526 passed / 0 failed / 11 ignored; `cargo fmt --all -- --check` clean |
 | 43 | Panel izquierdo modular (`ESCENAS` CRUD, `CAPAS` con orden Z/`[O]`/`[L]` y vínculo capa↔nodo, `AGREGAR` con entradas de video/audio, filtros y widgets) e inspector contextual por tipo de nodo con controles reales (video, audio, filtros COLOR/TRAMA, widgets, salidas MKV/TWITCH/YOUTUBE/TIKTOK/RTMP/SRT), cero placeholders, aplicando cada edición por `StudioController::hot_swap_graph`/`apply_graph_edit` con rollback. | `crates/ui-core/src/lib.rs` (42 tests): `NodeParams::{value_for,set_value,step_control,toggle_control,cycle_control}` con clamps, labels públicos `format_label/scale_label/colorspace_label/range_label/bayer_label/color_label/codec_label`, `InspectorControl::{kind,step,param_key,label_es}`, `inspector_rows(kind)` (filas completas por tipo), `NodeInspector.{kind,rows}`, `UiCore::{commit_node_param,node_param_step,node_param_toggle,node_param_cycle,node_param_text_focus,node_param_trigger,create_scene,duplicate_scene,begin_rename_scene,scene_rename_char,scene_rename_backspace,scene_rename_commit,link_layer_node,unlink_layer_node}`, `UiCoreEvent::{CreateScene,DuplicateScene,BeginRenameScene,SceneRenameChar,SceneRenameBackspace,SceneRenameCommit,NodeParamStep,NodeParamToggle,NodeParamCycle,NodeParamTextFocus,NodeParamTrigger,LinkLayerNode,UnlinkLayerNode}`, snapshot `scene_rename`/`inspector_focus_control`. `crates/ui/src/lib.rs`: espejo de eventos/campos en `UiEvent`/`UiSnapshot`. `crates/ui/src/native/mod.rs`: `UiHit::{InspectorRow(control,action),AddNode,SceneAdd,SceneDup,SceneRename,LayerLink}`, `InspectorRowAction`, `NODE_PALETTE` (16 nodos), paleta compacta 2 columnas + rejilla `NODOS:` en wide/compacto, `[+]`/`[D]`/`[R]` en ESCENAS con campo de renombrado, botón `N` en CAPAS, `draw_node_inspector` pinta `inspector.rows` completas (Step/Toggle/Cycle/Text/Trigger) con valores reales en español. `crates/ui/src/native/interaction.rs`: `Key::Enter`, `scene_renaming` + `sync_flags` de 3 args, brazos de todos los hits nuevos. `crates/ui/src/native/{x11,win32}.rs`: `sync_flags(..., scene_rename.is_some())`. `crates/app/src/main.rs`: `apply_ui_event` con los 13 eventos nuevos. Tests: `ui-core` 7 nuevos, `ui` 5 nuevos + `dump_ui_bmps_for_visual_review` (`#[ignore]`, BMPs en `/tmp`), `interaction` 1 nuevo (`scene_renaming_owns_characters_and_enter_commits`). Lints corregidos: `needless_return`, `unnecessary_get_then_check`. | **Verificado en esta sesión**: `xtask verify` PASS, `xtask matrix` 4/4 PASS (-D warnings), CI simulada 546 passed / 0 failed / 12 ignored; `liucast-ui` 51 passed + 1 ignored, `liucast-ui-core` 42 passed, `liucast-app` 35 passed + 1 ignored |
 | 44 | Grafo de nodos robusto (puertos tipados, conectores, subgrafos colapsables, `[B][M][S]`, selección múltiple/marquee/desconexión rápida/búsqueda por categoría, todo en español, sin booleano crudo ni texto truncado) + mezclador inferior con vúmetros `MIC`/`SISTEMA`/`MASTER` (`[MUTE]`/`[SOLO]`/ganancia) y telemetría `CPU`/`GPU`/`ENC`/`FPS`/`DROPS`/`BITRATE`/`RSS`/`VRAM` + QA visual y estabilidad. | `crates/sys/src/lib.rs`: `rss_kb()`, `vram_used_total_bytes()` (Linux; `None` en otros objetivos) con `// TODO(opt-hw)`. `crates/ui-core/src/lib.rs`: `AudioChannel::{Mic,System,Master}` (`label_es`), `RecordingMetrics{fps,bytes_written,packets_dropped,bitrate_bps,encoder}` (`is_active`), `UiCoreEvent::{ToggleSolo,ChannelGainDelta}`, `UiCore::{set_solo,toggle_solo,adjust_gain,set_audio_level,set_system_telemetry,set_recording_metrics,clear_recording_metrics}`; snapshot con `master_muted/master_solo/master_gain_db/master_level/rss_kb/vram_used_bytes/vram_total_bytes/recording_metrics`; `StartRecording` resetea métricas y `report_recording_end` las limpia. `crates/ui/src/lib.rs`: `UiSnapshot.{recording_metrics}`. `crates/ui/src/native/mod.rs`: mezclador de 3 filas con 8 segmentos por nivel real, `[MUTE]`/`[SOLO]`/`-/+` (`UiHit::{MuteMaster,Solo,GainDown,GainUp}`), `telemetry_memory_line()` (`RSS`/`VRAM`), `telemetry_line()` con métricas locales si `recording && local.is_active()`, `wrap_words()` (3 líneas sin cortar palabras) + `MODULE_H=60`, `node_type_label_es()`. `crates/ui/src/native/interaction.rs`: brazos de los hits nuevos. `crates/app/src/main.rs`: `sample_system_telemetry` a 1 Hz, `hardware_status` con `vendor:device`, `apply_ui_event` con `ToggleSolo`/`ChannelGainDelta`, `UiRecording::poll` aplica `set_recording_metrics`/`clear_recording_metrics`. `crates/app/src/record_live.rs`: `PreviewSink::{record_encoded_frame,frames_encoded,set_encoder,publish_live_metrics}`, `PreviewUpdate.metrics`, muestreo a 1 Hz (fps, bytes, bitrate delta, `packets_dropped`), `system_peak_bits` con `// TODO(opt-hw)`, cancelación conserva MKV usable (`grabacion guardada: … | aviso: …`). `crates/capture/src/{linux,windows}/*`: throttle de avisos de cola llena (1.º y cada 120). `crates/transport/src/lib.rs` y `crates/ui-core/src/modules/*`: textos en español. Tests nuevos (9): `recording_metrics_publish_live_samples_and_clear_on_stop`, `master_bus_derives_level_and_solo_and_gain_clamp`, `system_telemetry_stores_rss_and_vram_samples` (`ui-core`), `rss_and_vram_samples_are_sane_when_available` (`sys`), `mixer_meters_reflect_real_levels_and_telemetry_reports_memory`, `telemetry_line_uses_live_local_metrics_while_recording`, `module_detail_wraps_at_word_boundaries_without_cutting_words` (`ui`), `preview_sink_exposes_mic_peak_even_when_thumbnail_is_throttled`, `preview_sink_publishes_live_recording_metrics_with_encoder_label` (`app`). | **Verificado en esta sesión**: `cargo fmt --all -- --check` clean; `xtask verify` PASS; `xtask matrix` 4/4 PASS (-D warnings); CI simulada 555 passed / 0 failed / 12 ignored; QA real X11 con OCR (`FPS 2 | DROPS 0 | BITRATE 1639 KBPS | SALIDAS ... ACTIVAS`), MKV conservado al cancelar (3.9 MB, `ffprobe` H.264 2560x1440 + AAC) y throttle confirmado (4 avisos en ~12 s vs ~411). Límites: `SISTEMA` en `0.0` honesto hasta captura del monitor sink; build debug a 2560x1440 no alcanza tiempo real |
+| 45 | Autorización explícita `Live`: formatos `BGRA8`/`RGBA8`/`BGRX8`/`RGBX8`, `NV12` y `P010` (10-bit); `BT.709`/`BT.2020` limitado/completo, transferencias `SDR`/`PQ`/`HLG` etiquetadas; LUT 1D/3D `.cube` (parser, tetraédrica/trilinear, intensidad, bypass, Log/Rec709, orden antes/después de TRAMA/RUIDO, caché); `CHROMA_KEY`/luma key (hex, similarity/smoothness, spill, luma preserve, clip black/white, `MASK_VIEW`, garbage matte, alpha premultiplicado); controles en el inspector (`FORMAT/COLOR`, `LUT`, `CHROMA_KEY`) y tests de equivalencia; `xtask verify`/`matrix` 4/4. | `crates/video/src/lut.rs` (`parse_cube`, `Lut`, `LutSpace::{Log,Rec709}`, `apply_lut_frame`, `apply_lut_frame_with_effects`, `apply_effects_plane_frame`, `LutCache`), `crates/video/src/key.rs` (`ChromaKeyConfig`, `LumaKeyConfig`, `parse_hex_color`, `apply_chroma_key`, `premultiply_keyed_frame`, `solid_frame`), `crates/video/src/pixel.rs` (`expand_padding_byte`, `rgba_to_p010`, `p010_to_nv12`), `crates/video/src/color.rs` (`ColorInfo::new`/`with_transfer`, `ColorSpace`, `TransferFunction`, `coefficients()`), `crates/video/src/nv12.rs` (`rgba_to_nv12` con `PixelEffects`), `crates/video/src/blend.rs` (mismo formato 4-byte), `crates/codec/src/color.rs` (`VideoColorInfo`, `BT709_LIMITED`/`BT2020_PQ_LIMITED`/`BT2020_HLG_LIMITED`) + `h264_config_with_color`/`h265_config_with_color`/`av1_config_with_color`, `PixelFormat::{Rgba8,Bgra8,Bgrx8,Rgbx8,Nv12,Yuv420p,P010}`, `crates/encoder/src/vaapi.rs` (`EncoderSettings.effects`, `frame_to_nv12_with_color`), `crates/capture/src/{linux/pod,linux/drm,windows/dxgi}.rs` (BGRX/RGBX), `crates/graph/src/lib.rs` (`FilterKind::{Lut,ChromaKey}`, `GraphNode::{param,set_param,remove_param}`, `Graph::{node_param,set_node_param}`), `crates/ui-core/src/lib.rs` (`NodeParams` con `colorspace,range,bayer,noise,noise_intensity,transfer,lut_file,lut_intensity,lut_space_in,lut_space_out,lut_order,lut_tetrahedral,lut_compare,key_color,key_similarity,key_smoothness,key_spill,key_luma_preserve,key_clip_black,key_clip_white,key_mask_view,luma_key,luma_threshold`, `ChromeState`, filas del inspector), `crates/ui/src/native/mod.rs` (`NODE_PALETTE` con LUT/KEY, `inspector_row_value`), `crates/app/src/record_live.rs` (`RecordLiveOptions` + flags `--lut*`, `--chroma-key`, `--key-*`, `--luma-key`, `--luma-threshold`, `--transfer`, `--colorspace`, `--range`, `--dither`, `--noise`, `--bayer`; `LutStage`/`FilterChain` con `build`, `is_active`, `key_active`, `encoder_effects`, `apply`, `flatten_keyed`; `video_worker` con cadena), `crates/app/src/main.rs` (`print_help`, `recording_filter_arguments` en Linux). Tests nuevos: 7 en `record_live` y 1 en `main` además de los de `video`/`codec`/`ui-core`. | **Verificado en esta sesión**: `cargo fmt --all -- --check` clean; `xtask verify` PASS; `xtask matrix` 4/4 PASS (`-D warnings`); CI simulada 603 passed / 0 failed / 12 ignored; prueba release real 16:9 con `.cube` identidad + `--chroma-key green --transfer pq --colorspace bt2020 --range completo --dither si --noise si --bayer 8x8 --lut-order despues` → drift -39 ms, 91 paquetes, `ffprobe` `h264 640x360 yuvj420p color_range=pc color_space=bt2020nc color_transfer=smpte2084` + `aac 48000/2`, `ffmpeg -f null -` exit 0; prueba dual 16:9+9:16 con luma key → 231330 + 192164 bytes, drift -9 ms. Límites: 10-bit real en VA-API `Unsupported`; HDR solo etiquetado; `NoiseConfig` sin intensidad en `record-live`; garbage matte/`luma_key.invert`/`lut_compare` no expuestos en parser/UI; build debug con filtros cae a ~5 fps |
 
 ### Prompts de continuación repetidos
 
@@ -112,16 +113,16 @@ y se agruparon por fase en la tabla.
 |---|---|---|
 | `crates/core` | Rust | Dominio `no_std`: escenas, fuentes, geometría, destinos. |
 | `crates/encoding` | Rust | Binario, LEB128, Base64, URL y JSON internos. |
-| `crates/codec` | Rust | Headers/bitstream H.264/H.265/AV1/VP9, AAC-LC (`aac.rs`, `aac_tables.rs`, fixtures), Opus (`opus.rs`), FLAC/PCM, PTS/DTS. |
+| `crates/codec` | Rust | Headers/bitstream H.264/H.265/AV1/VP9, AAC-LC (`aac.rs`, `aac_tables.rs`, fixtures), Opus (`opus.rs`), FLAC/PCM, PTS/DTS; `color.rs` (`VideoColorInfo`, BT.709/BT.2020 limitado/completo, PQ/HLG); 35 tests. |
 | `crates/encoder` | Rust | Registro/negociación/fallback; VA-API H.264/H.265/AV1 en `vaapi.rs`; software RAW/PCM. |
 | `crates/capture` | Rust | Linux: portal+PipeWire, PipeWire directo, DRM/KMS, ALSA (`linux/*.rs`). Windows: DXGI Desktop Duplication, WASAPI, COM, `wasapi_format.rs` (`windows/*.rs`). |
 | `crates/audio` | Rust | Resampler con compensación de deriva, DSP (ganancia, soft limiter, noise gate, sidechain ducking), mixer, ring buffer, pipeline; 25 tests. |
 | `crates/container` | Rust | Trait `Muxer`, FLV, fMP4 fragmentado con `flush_fragment`, adaptador MKV; tests `ffprobe_tolerance.rs`. |
-| `crates/graph` | Rust | DAG tipado, conversiones explícitas, subgrafos, availability/fallback, `BranchPlan`/`Branch`, `GraphRunner`, presets, `.lcg` v2, `new_carrying`, thumbnails cacheados por nodo; 24 tests. |
+| `crates/graph` | Rust | DAG tipado, conversiones explícitas, subgrafos, availability/fallback, `BranchPlan`/`Branch`, `GraphRunner`, presets, `.lcg` v2, `new_carrying`, thumbnails cacheados por nodo, `FilterKind::{Lut,ChromaKey}` y `Graph::{node_param,set_node_param}`; 29 tests. |
 | `crates/log` | Rust | `LIOCAST_LOG`/`LIOCAST_LOG_FILE`, timestamp monotónico, hilo/módulo, panic hook con flush. |
 | `crates/mkv` | Rust | Muxer/parser EBML/Matroska, streaming tolerante a cortes, fuzz de entradas malformadas. |
 | `crates/stream` | Rust | Multistreaming, doble lienzo, colas acotadas, `DropOldest` + resync por keyframe, `DropCounters`, reconexión/backoff, métricas. |
-| `crates/video` | Rust | Color BT.709/BT.2020 limitado/completo, Bayer 4x4/8x8 + ruido, alpha premultiplicado, crop/scale bilineal/bicúbico, NV12, SIMD AVX2/SSE4.1/NEON + fallback, composición 16:9+9:16; 64 tests. |
+| `crates/video` | Rust | Color BT.709/BT.2020 limitado/completo + transferencia SDR/PQ/HLG, Bayer 4x4/8x8 + ruido, LUT 1D/3D `.cube` (`lut.rs`, tetraédrica/trilinear, intensidad, `LutCache`), chroma/luma key + spill + `premultiply_keyed_frame` (`key.rs`), `expand_padding_byte`/`rgba_to_p010`/`p010_to_nv12` (`pixel.rs`), alpha premultiplicado, crop/scale bilineal/bicúbico, NV12 con `PixelEffects`, SIMD AVX2/SSE4.1/NEON + fallback, composición 16:9+9:16; 92 tests. |
 | `crates/transport` | Rust | RTMP/RTMPS (TLS), SRT (`srt.rs`), WHIP (`whip.rs`); estados `Live`/`Contract`/`Unavailable`. |
 | `crates/auth` | Rust | OAuth/PKCE/state/loopback, SHA-256, `SystemOAuthClient`, tokens en llavero. |
 | `crates/control` | Rust | Perfiles, escenas, salidas, encoder, telemetría, perfiles HW; `hot_swap_graph`/`apply_graph_edit`/toggles atómicos con rollback; `record_node_thumbnail`/`graph_thumbnails`. |
@@ -154,22 +155,43 @@ y se agruparon por fase en la tabla.
 
 ```sh
 cd "/home/marcy/Desktop/streamlabs linux blood/liucast"
+export PATH="$HOME/.blood/bin:$PATH"
 cargo fmt --all -- --check       # clean
 cargo run -q -p xtask -- verify
 # → verify: all checks passed
+#   self-test: ok (2 tracks, 8 blocks, 20844 bytes)
+#   blood/probe, blood/probe-win, blood/core: check/test/lint OK
 
 cargo run -q -p xtask -- matrix
 # → matrix: 4 of 4 targets checked; runtime tests only ran on the host target
 #   (x86_64/aarch64 Linux y Windows MSVC; aviso esperado de DLL Blood omitida en Windows cross)
 
-# Reproducción del entorno de CI (sin portal/ALSA/DRM; fase 41 y usada en la fase 44):
+# Reproducción del entorno de CI (sin portal/ALSA/DRM; fase 41 y usada en la fase 45):
 mkdir -p /tmp/empty-runtime
 env -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY \
   XDG_RUNTIME_DIR=/tmp/empty-runtime cargo test --workspace -- --test-threads=1
-# → 555 passed; 0 failed; 12 ignored
+# → 603 passed; 0 failed; 12 ignored
 
 cargo test -p liucast-ui -p liucast-ui-core -p liucast-control -p liucast-graph --lib
 # → 45 / 34 / 13 / 24 ok (fase 42); en fase 44: ui 55, ui-core 45, app 39
+```
+
+Prueba real release de la fase 45 (host Linux x64, build `--release`):
+
+```sh
+./target/release/liucast record-live --video-source synthetic --width 640 --height 360 \
+  --audio-capture synthetic --duration-ms 3000 --lut /tmp/liucast-identidad.cube \
+  --lut-intensity 80 --lut-order despues --chroma-key green --transfer pq \
+  --colorspace bt2020 --range completo --dither si --noise si --bayer 8x8
+# → ok, drift -39 ms, 91 paquetes de vídeo; filtros: color=ColorSpace{Bt2020,Full}/Pq
+#   lut=true key=true luma=false dither=Some(S8) noise=true orden=DESPUES rgb_ok=true
+# ffprobe: h264 640x360 yuvj420p color_range=pc color_space=bt2020nc color_transfer=smpte2084 + aac 48000/2
+# ffmpeg -f null - → exit 0
+
+./target/release/liucast record-live ... --dual-output /tmp/liucast-ported-916.mkv \
+  --dual-width 180 --dual-height 320 --lut ... --chroma-key green --luma-key si \
+  --luma-threshold 10 --lut-order antes --dither si --noise si --bayer 4x4
+# → ok, 16:9 231330 bytes + 9:16 192164 bytes, drift -9 ms
 ```
 
 QA real de la fase 44 (host Linux X11, 2560x1440, build debug):
@@ -227,9 +249,9 @@ esta sesión; la cobertura es la suite automática (`wide_layout_1280x720_*`,
 
 | Crate | Tests | Crate | Tests | Crate | Tests |
 |---|---:|---|---:|---|---:|
-| `video` | 64 | `net` | 64 | `ui` | 55 |
-| `ui-core` | 45 | `app` | 39 | `platform` | 30 |
-| `codec` | 29 | `graph` | 28 | `encoder` | 26 |
+| `video` | 92 | `net` | 64 | `ui` | 55 |
+| `app` | 47 | `ui-core` | 46 | `codec` | 35 |
+| `platform` | 30 | `encoder` | 30 | `graph` | 29 |
 | `audio` | 25 | `rtmp` | 17 | `control` | 15 |
 | `container` | 15 | `auth` | 13 | `xtask` | 12 |
 | `capture` | 12 | `transport` | 10 | `stream` | 9 |
@@ -237,18 +259,18 @@ esta sesión; la cobertura es la suite automática (`wide_layout_1280x720_*`,
 | `widget` | 6 | `media` | 6 | `log` | 6 |
 | `encoding` | 6 | `sys` | 5 | `core` | 4 |
 | `replay` | 3 | `secrets` | 2 | `hal` | 2 |
-| **Total** | **571** | | | | |
+| **Total** | **619** | | | | |
 
 ### 3.3 Conteo de `TODO(opt-hw)` y estado de git
 
-- `grep -rn "TODO(opt-hw)" crates --include='*.rs'` → **80** marcadores en
-  código fuente (antes 77).
+- `grep -rn "TODO(opt-hw)" crates --include='*.rs'` → **85** marcadores en
+  código fuente (antes 80).
 - `HANDOFF_OPT.md` → referencias/marcadores priorizados actualizados con la
-  fase 44.
-- `git log --oneline` → 22 commits en `main`; `HEAD` = `325792f`
-  (`origin/main` previo al commit de cierre de la fase 44); la fase 44 está en
-  el árbol de trabajo (18 archivos modificados) hasta el commit de cierre.
-- `git status --porcelain` → modificado durante la fase 44; vacío tras el
+  fase 45 (LUT/key/pixel/`FilterChain`).
+- `git log --oneline` → 22 commits en `main`; `HEAD` = `31e1a57`
+  (`origin/main` previo al commit de cierre de la fase 45); las fases 42–45
+  están en el árbol de trabajo hasta el commit de cierre.
+- `git status --porcelain` → modificado durante la fase 45; vacío tras el
   commit de cierre.
 - Tags locales/remotos: `v0.1.0` (`9345f9c`), `v0.1.1` (`5e9d657`) y `v0.2.0`
   (creado en la fase 40).
@@ -269,9 +291,7 @@ esta sesión; la cobertura es la suite automática (`wide_layout_1280x720_*`,
 
 ## 4. Límites honestos y deuda técnica abierta
 
-1. **Consolidación en git (fase 40):** las fases 20–39 (fiabilidad de nodos,
-   `.lcg`, hot-swap, AAC/Opus, video/audio, chat, Windows y release `0.2.0`) se
-   commitearon y pushearon a `main`; `HEAD` = `origin/main`.
+1. **Consolidación en git (fase 45):** las fases 42–45 (viewport/preview, panel modular/inspector, mezclador/telemetría y LUT/key/color/`FilterChain`) quedan en el árbol de trabajo hasta el commit de cierre de la fase 45 sobre `main`; `HEAD` anterior = `origin/main` = `31e1a57`. El push se hace directo a `main` (sin PRs).
 2. **Release `v0.2.0`:** tag `v0.2.0` empujado; el workflow
    `.github/workflows/release.yml` ejecuta verify/matrix/package y publica los
    cuatro artefactos y `SHA256SUMS.txt` con `gh release create`.
@@ -293,11 +313,12 @@ esta sesión; la cobertura es la suite automática (`wide_layout_1280x720_*`,
    credenciales reales; TikTok sigue `Contract`/`Unavailable`.
 7. **Seguridad:** secretos en `String`/`[u8]` sin zeroización; TLS es subconjunto
    mínimo no auditado; no usar aún como garantía de producción.
-8. **Rendimiento:** 80 `TODO(opt-hw)` pendientes (SIMD/AVX2/NEON, zero-copy
+8. **Rendimiento:** 85 `TODO(opt-hw)` pendientes (SIMD/AVX2/NEON, zero-copy
    DMA-BUF/D3D11, ring buffers SPSC, TLS con AES-NI/ARMv8, UI dirty-rect, RCU
    para hot-swap, MDCT AAC/Opus, downscale/blit del preview, caché de
    `rss_kb`/`vram_used_total_bytes` en `crates/sys`, captura del monitor sink
-   para el nivel `SISTEMA` en `PreviewSink::system_peak_bits`).
+   para el nivel `SISTEMA` en `PreviewSink::system_peak_bits`, LUT/key/pixel
+   10-bit escalares y `FilterChain::flatten_keyed` en el hilo de captura).
 11. **Preview en vivo solo en Linux:** `PreviewSink` lo alimenta `record-live`
     desde el hilo de captura; en Windows el monitor wide pinta patrón `Mock` o
     `SIN SENAL` y no hay prueba de rendimiento del renderer wide a 1280x720+
@@ -316,6 +337,15 @@ esta sesión; la cobertura es la suite automática (`wide_layout_1280x720_*`,
     `--release` para pruebas de grabación; `record-live` release mide
     30.02 fps con 61 ms). No hay test visual automatizado del mezclador: la
     evidencia es QA manual con OCR sobre captura X11.
+13. **Filtros de vídeo (fase 45):** LUT/chroma key/luma key/color/dither/ruido
+    se aplican en `record-live` y se editan en la UI, pero el motor de
+    `liucast-graph` no ejecuta aún las conversiones (solo modela nodos y
+    parámetros); el 10-bit `P010` no lo acepta VA-API y HDR es solo etiquetado
+    (`--transfer pq|hlg`); el build debug a 640x360 con filtros cae a ~5 fps y
+    puede superar el límite de deriva de 100 ms (usar `--release`);
+    `Graph::set_node_param` limita los valores a 128 bytes (rutas LUT largas
+    rechazadas); `NoiseConfig` no tiene intensidad en `record-live`;
+    `lut_compare`, garbage matte y `luma_key.invert` no se exponen en parser/UI.
 
 ---
 

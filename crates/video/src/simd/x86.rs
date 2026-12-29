@@ -34,7 +34,7 @@
 
 use std::arch::x86_64::*;
 
-use liucast_codec::{PixelFormat, RawVideoFrame};
+use liucast_codec::RawVideoFrame;
 
 use crate::color::YuvCoefficients;
 use crate::dither::PixelEffects;
@@ -398,7 +398,7 @@ pub unsafe fn rgba_to_nv12_avx2(
 ) {
     let width = frame.width as usize;
     let height = frame.height as usize;
-    let bgra = frame.format == PixelFormat::Bgra8;
+    let bgra = frame.format.is_blue_first();
     let pointer = frame.data.as_ptr();
     let out = output.as_mut_ptr();
     unsafe {
@@ -481,7 +481,7 @@ pub unsafe fn rgba_to_nv12_sse41(
 ) {
     let width = frame.width as usize;
     let height = frame.height as usize;
-    let bgra = frame.format == PixelFormat::Bgra8;
+    let bgra = frame.format.is_blue_first();
     let pointer = frame.data.as_ptr();
     let out = output.as_mut_ptr();
     let red_offset: i8 = if bgra { 2 } else { 0 };
@@ -583,6 +583,7 @@ mod tests {
     use crate::color::ColorSpace;
     use crate::dither::{BayerSize, NoiseConfig};
     use crate::nv12::rgba_to_nv12_portable;
+    use liucast_codec::PixelFormat;
 
     fn frame(width: u32, height: u32, format: PixelFormat, extra: usize) -> RawVideoFrame {
         let stride = width as usize * 4 + extra;

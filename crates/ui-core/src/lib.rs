@@ -171,6 +171,8 @@ impl PaletteCategory {
             Self::Filtro => vec![
                 NodeKind::Filter(FilterKind::ColorDitherNoise),
                 NodeKind::Filter(FilterKind::AudioMix),
+                NodeKind::Filter(FilterKind::Lut),
+                NodeKind::Filter(FilterKind::ChromaKey),
             ],
             Self::Widget => WidgetNodeKind::ALL
                 .iter()
@@ -249,6 +251,44 @@ pub struct NodeParams {
     pub noise: bool,
     /// Noise intensity percentage (`0..=100`).
     pub noise_intensity: u8,
+    /// Transfer function: `0=SDR`, `1=PQ`, `2=HLG`.
+    pub transfer: u8,
+    // --- LUT ------------------------------------------------------------
+    /// `.cube` LUT file path.
+    pub lut_file: String,
+    /// LUT intensity percentage (`0..=100`).
+    pub lut_intensity: u8,
+    /// LUT input space: `0=LOG`, `1=REC709`.
+    pub lut_space_in: u8,
+    /// LUT output space: `0=LOG`, `1=REC709`.
+    pub lut_space_out: u8,
+    /// Order relative to TRAMA/RUIDO: `0=antes`, `1=despues`.
+    pub lut_order: u8,
+    /// Tetrahedral interpolation (vs. trilinear).
+    pub lut_tetrahedral: bool,
+    /// A/B comparison toggle in the preview monitor.
+    pub lut_compare: bool,
+    // --- Chroma/Luma key ------------------------------------------------
+    /// Key color in `#RRGGBB` form.
+    pub key_color: String,
+    /// Key tolerance percentage (`0..=100`).
+    pub key_similarity: u8,
+    /// Key feather percentage (`0..=100`).
+    pub key_smoothness: u8,
+    /// Spill suppression percentage (`0..=100`).
+    pub key_spill: u8,
+    /// Luma preserve percentage for spill (`0..=100`).
+    pub key_luma_preserve: u8,
+    /// Black clip level (`0..=255`).
+    pub key_clip_black: u8,
+    /// White clip level (`0..=255`).
+    pub key_clip_white: u8,
+    /// Show the matte as an opaque greyscale mask.
+    pub key_mask_view: bool,
+    /// Additional luma key stage.
+    pub luma_key: bool,
+    /// Luma key threshold percentage (`0..=100`).
+    pub luma_threshold: u8,
     // --- Widget --------------------------------------------------------
     /// Widget position X in canvas percent (`0..=100`).
     pub pos_x: u16,
@@ -328,6 +368,24 @@ impl NodeParams {
             "bayer" => self.bayer.to_string(),
             "noise" => self.noise.to_string(),
             "noise_intensity" => self.noise_intensity.to_string(),
+            "transfer" => self.transfer.to_string(),
+            "lut_file" => self.lut_file.clone(),
+            "lut_intensity" => self.lut_intensity.to_string(),
+            "lut_space_in" => self.lut_space_in.to_string(),
+            "lut_space_out" => self.lut_space_out.to_string(),
+            "lut_order" => self.lut_order.to_string(),
+            "lut_tetrahedral" => self.lut_tetrahedral.to_string(),
+            "lut_compare" => self.lut_compare.to_string(),
+            "key_color" => self.key_color.clone(),
+            "key_similarity" => self.key_similarity.to_string(),
+            "key_smoothness" => self.key_smoothness.to_string(),
+            "key_spill" => self.key_spill.to_string(),
+            "key_luma_preserve" => self.key_luma_preserve.to_string(),
+            "key_clip_black" => self.key_clip_black.to_string(),
+            "key_clip_white" => self.key_clip_white.to_string(),
+            "key_mask_view" => self.key_mask_view.to_string(),
+            "luma_key" => self.luma_key.to_string(),
+            "luma_threshold" => self.luma_threshold.to_string(),
             "pos_x" => self.pos_x.to_string(),
             "pos_y" => self.pos_y.to_string(),
             "size_w" => self.size_w.to_string(),
@@ -453,6 +511,72 @@ impl NodeParams {
             "noise_intensity" => {
                 if let Some(v) = parse_clamped(value, 0, 100) {
                     self.noise_intensity = v as u8;
+                }
+            }
+            "transfer" => {
+                if let Some(v) = parse_clamped(value, 0, 2) {
+                    self.transfer = v as u8;
+                }
+            }
+            "lut_file" => self.lut_file = value.to_string(),
+            "lut_intensity" => {
+                if let Some(v) = parse_clamped(value, 0, 100) {
+                    self.lut_intensity = v as u8;
+                }
+            }
+            "lut_space_in" => {
+                if let Some(v) = parse_clamped(value, 0, 1) {
+                    self.lut_space_in = v as u8;
+                }
+            }
+            "lut_space_out" => {
+                if let Some(v) = parse_clamped(value, 0, 1) {
+                    self.lut_space_out = v as u8;
+                }
+            }
+            "lut_order" => {
+                if let Some(v) = parse_clamped(value, 0, 1) {
+                    self.lut_order = v as u8;
+                }
+            }
+            "lut_tetrahedral" => self.lut_tetrahedral = parse_bool(value),
+            "lut_compare" => self.lut_compare = parse_bool(value),
+            "key_color" => self.key_color = value.to_string(),
+            "key_similarity" => {
+                if let Some(v) = parse_clamped(value, 0, 100) {
+                    self.key_similarity = v as u8;
+                }
+            }
+            "key_smoothness" => {
+                if let Some(v) = parse_clamped(value, 0, 100) {
+                    self.key_smoothness = v as u8;
+                }
+            }
+            "key_spill" => {
+                if let Some(v) = parse_clamped(value, 0, 100) {
+                    self.key_spill = v as u8;
+                }
+            }
+            "key_luma_preserve" => {
+                if let Some(v) = parse_clamped(value, 0, 100) {
+                    self.key_luma_preserve = v as u8;
+                }
+            }
+            "key_clip_black" => {
+                if let Some(v) = parse_clamped(value, 0, 255) {
+                    self.key_clip_black = v as u8;
+                }
+            }
+            "key_clip_white" => {
+                if let Some(v) = parse_clamped(value, 0, 255) {
+                    self.key_clip_white = v as u8;
+                }
+            }
+            "key_mask_view" => self.key_mask_view = parse_bool(value),
+            "luma_key" => self.luma_key = parse_bool(value),
+            "luma_threshold" => {
+                if let Some(v) = parse_clamped(value, 0, 100) {
+                    self.luma_threshold = v as u8;
                 }
             }
             "pos_x" => {
@@ -586,6 +710,45 @@ impl NodeParams {
                     clamp(i64::from(self.noise_intensity) + i64::from(delta), 0, 100) as u8;
                 format!("ruido {}%", self.noise_intensity)
             }
+            C::LutIntensity => {
+                self.lut_intensity =
+                    clamp(i64::from(self.lut_intensity) + i64::from(delta), 0, 100) as u8;
+                format!("lut {}%", self.lut_intensity)
+            }
+            C::KeySimilarity => {
+                self.key_similarity =
+                    clamp(i64::from(self.key_similarity) + i64::from(delta), 0, 100) as u8;
+                format!("tolerancia {}%", self.key_similarity)
+            }
+            C::KeySmoothness => {
+                self.key_smoothness =
+                    clamp(i64::from(self.key_smoothness) + i64::from(delta), 0, 100) as u8;
+                format!("suavizado {}%", self.key_smoothness)
+            }
+            C::KeySpill => {
+                self.key_spill = clamp(i64::from(self.key_spill) + i64::from(delta), 0, 100) as u8;
+                format!("anti-spill {}%", self.key_spill)
+            }
+            C::KeyLumaPreserve => {
+                self.key_luma_preserve =
+                    clamp(i64::from(self.key_luma_preserve) + i64::from(delta), 0, 100) as u8;
+                format!("luma {}%", self.key_luma_preserve)
+            }
+            C::KeyClipBlack => {
+                self.key_clip_black =
+                    clamp(i64::from(self.key_clip_black) + i64::from(delta), 0, 255) as u8;
+                format!("negro {}", self.key_clip_black)
+            }
+            C::KeyClipWhite => {
+                self.key_clip_white =
+                    clamp(i64::from(self.key_clip_white) + i64::from(delta), 0, 255) as u8;
+                format!("blanco {}", self.key_clip_white)
+            }
+            C::LumaThreshold => {
+                self.luma_threshold =
+                    clamp(i64::from(self.luma_threshold) + i64::from(delta), 0, 100) as u8;
+                format!("umbral {}", self.luma_threshold)
+            }
             C::PosX => {
                 self.pos_x = clamp(i64::from(self.pos_x) + i64::from(delta), 0, 100) as u16;
                 format!("x {}%", self.pos_x)
@@ -660,6 +823,32 @@ impl NodeParams {
                 self.safe_snap = !self.safe_snap;
                 format!("zona segura {}", if self.safe_snap { "ON" } else { "OFF" })
             }
+            C::LutTetra => {
+                self.lut_tetrahedral = !self.lut_tetrahedral;
+                format!(
+                    "interpolacion {}",
+                    if self.lut_tetrahedral {
+                        "TETRAEDRICA"
+                    } else {
+                        "TRILINEAL"
+                    }
+                )
+            }
+            C::LutCompare => {
+                self.lut_compare = !self.lut_compare;
+                format!(
+                    "comparar A/B {}",
+                    if self.lut_compare { "ON" } else { "OFF" }
+                )
+            }
+            C::KeyMaskView => {
+                self.key_mask_view = !self.key_mask_view;
+                format!("mascara {}", if self.key_mask_view { "ON" } else { "OFF" })
+            }
+            C::LumaKey => {
+                self.luma_key = !self.luma_key;
+                format!("luma key {}", if self.luma_key { "ON" } else { "OFF" })
+            }
             _ => String::new(),
         }
     }
@@ -704,6 +893,22 @@ impl NodeParams {
             C::Codec => {
                 self.codec = (self.codec + 1) % 5;
                 format!("codec {}", codec_label(self.codec))
+            }
+            C::Transfer => {
+                self.transfer = (self.transfer + 1) % 3;
+                format!("transferencia {}", transfer_label(self.transfer))
+            }
+            C::LutSpaceIn => {
+                self.lut_space_in = (self.lut_space_in + 1) % 2;
+                format!("espacio entrada {}", lut_space_label(self.lut_space_in))
+            }
+            C::LutSpaceOut => {
+                self.lut_space_out = (self.lut_space_out + 1) % 2;
+                format!("espacio salida {}", lut_space_label(self.lut_space_out))
+            }
+            C::LutOrder => {
+                self.lut_order = (self.lut_order + 1) % 2;
+                format!("orden {}", lut_order_label(self.lut_order))
             }
             _ => String::new(),
         }
@@ -770,6 +975,28 @@ pub const fn codec_label(value: u8) -> &'static str {
     }
 }
 
+pub const fn transfer_label(value: u8) -> &'static str {
+    match value {
+        0 => "SDR",
+        1 => "PQ",
+        _ => "HLG",
+    }
+}
+
+pub const fn lut_space_label(value: u8) -> &'static str {
+    match value {
+        0 => "LOG",
+        _ => "REC709",
+    }
+}
+
+pub const fn lut_order_label(value: u8) -> &'static str {
+    match value {
+        0 => "ANTES",
+        _ => "DESPUES",
+    }
+}
+
 impl Default for NodeParams {
     fn default() -> Self {
         Self {
@@ -802,6 +1029,24 @@ impl Default for NodeParams {
             bayer: 0,
             noise: true,
             noise_intensity: 30,
+            transfer: 0,
+            lut_file: String::new(),
+            lut_intensity: 100,
+            lut_space_in: 1,
+            lut_space_out: 1,
+            lut_order: 0,
+            lut_tetrahedral: true,
+            lut_compare: false,
+            key_color: "#00B140".into(),
+            key_similarity: 40,
+            key_smoothness: 20,
+            key_spill: 80,
+            key_luma_preserve: 50,
+            key_clip_black: 0,
+            key_clip_white: 255,
+            key_mask_view: false,
+            luma_key: false,
+            luma_threshold: 30,
             pos_x: 10,
             pos_y: 10,
             size_w: 40,
@@ -856,6 +1101,26 @@ pub enum InspectorControl {
     Bayer,
     Noise,
     NoiseIntensity,
+    Transfer,
+    // LUT filter.
+    LutFile,
+    LutIntensity,
+    LutSpaceIn,
+    LutSpaceOut,
+    LutOrder,
+    LutTetra,
+    LutCompare,
+    // Chroma/Luma key filter.
+    KeyColor,
+    KeySimilarity,
+    KeySmoothness,
+    KeySpill,
+    KeyLumaPreserve,
+    KeyClipBlack,
+    KeyClipWhite,
+    KeyMaskView,
+    LumaKey,
+    LumaThreshold,
     // Widget.
     PosX,
     PosY,
@@ -923,6 +1188,24 @@ impl InspectorControl {
             Self::Bayer => "BAYER",
             Self::Noise => "RUIDO",
             Self::NoiseIntensity => "INTENS",
+            Self::Transfer => "TRANSFER",
+            Self::LutFile => "ARCH LUT",
+            Self::LutIntensity => "INTENS",
+            Self::LutSpaceIn => "ESP ENT",
+            Self::LutSpaceOut => "ESP SAL",
+            Self::LutOrder => "ORDEN",
+            Self::LutTetra => "TETRA",
+            Self::LutCompare => "A/B",
+            Self::KeyColor => "COLOR",
+            Self::KeySimilarity => "TOLER",
+            Self::KeySmoothness => "SUAVE",
+            Self::KeySpill => "ANTI-SP",
+            Self::KeyLumaPreserve => "LUMA PR",
+            Self::KeyClipBlack => "NEGRO",
+            Self::KeyClipWhite => "BLANCO",
+            Self::KeyMaskView => "MASCARA",
+            Self::LumaKey => "LUMA KEY",
+            Self::LumaThreshold => "UMBRAL",
             Self::PosX => "X",
             Self::PosY => "Y",
             Self::SizeW => "ANCHO",
@@ -957,6 +1240,14 @@ impl InspectorControl {
             | Self::GateThreshold
             | Self::DuckAmount
             | Self::NoiseIntensity
+            | Self::LutIntensity
+            | Self::KeySimilarity
+            | Self::KeySmoothness
+            | Self::KeySpill
+            | Self::KeyLumaPreserve
+            | Self::KeyClipBlack
+            | Self::KeyClipWhite
+            | Self::LumaThreshold
             | Self::PosX
             | Self::PosY
             | Self::SizeW
@@ -973,6 +1264,10 @@ impl InspectorControl {
             | Self::Noise
             | Self::Border
             | Self::SafeSnap
+            | Self::LutTetra
+            | Self::LutCompare
+            | Self::KeyMaskView
+            | Self::LumaKey
             | Self::Bypass => InspectorControlKind::Toggle,
             Self::Format
             | Self::ScaleMode
@@ -981,10 +1276,17 @@ impl InspectorControl {
             | Self::Range
             | Self::Bayer
             | Self::Color
-            | Self::Codec => InspectorControlKind::Cycle,
-            Self::Text | Self::Ingest | Self::VideoSource | Self::Device => {
-                InspectorControlKind::Text
-            }
+            | Self::Codec
+            | Self::Transfer
+            | Self::LutSpaceIn
+            | Self::LutSpaceOut
+            | Self::LutOrder => InspectorControlKind::Cycle,
+            Self::Text
+            | Self::Ingest
+            | Self::VideoSource
+            | Self::Device
+            | Self::LutFile
+            | Self::KeyColor => InspectorControlKind::Text,
             Self::MockTrigger | Self::Preflight => InspectorControlKind::Trigger,
         }
     }
@@ -1006,6 +1308,13 @@ impl InspectorControl {
             Self::Height => 120,
             Self::GateThreshold | Self::DuckAmount => 3,
             Self::NoiseIntensity | Self::Opacity => 10,
+            Self::LutIntensity
+            | Self::KeySimilarity
+            | Self::KeySmoothness
+            | Self::KeySpill
+            | Self::KeyLumaPreserve
+            | Self::LumaThreshold => 5,
+            Self::KeyClipBlack | Self::KeyClipWhite => 8,
             Self::Bitrate => 500,
             Self::Idr => 30,
             _ => 1,
@@ -1045,6 +1354,24 @@ impl InspectorControl {
             Self::Bayer => Some("bayer"),
             Self::Noise => Some("noise"),
             Self::NoiseIntensity => Some("noise_intensity"),
+            Self::Transfer => Some("transfer"),
+            Self::LutFile => Some("lut_file"),
+            Self::LutIntensity => Some("lut_intensity"),
+            Self::LutSpaceIn => Some("lut_space_in"),
+            Self::LutSpaceOut => Some("lut_space_out"),
+            Self::LutOrder => Some("lut_order"),
+            Self::LutTetra => Some("lut_tetrahedral"),
+            Self::LutCompare => Some("lut_compare"),
+            Self::KeyColor => Some("key_color"),
+            Self::KeySimilarity => Some("key_similarity"),
+            Self::KeySmoothness => Some("key_smoothness"),
+            Self::KeySpill => Some("key_spill"),
+            Self::KeyLumaPreserve => Some("key_luma_preserve"),
+            Self::KeyClipBlack => Some("key_clip_black"),
+            Self::KeyClipWhite => Some("key_clip_white"),
+            Self::KeyMaskView => Some("key_mask_view"),
+            Self::LumaKey => Some("luma_key"),
+            Self::LumaThreshold => Some("luma_threshold"),
             Self::PosX => Some("pos_x"),
             Self::PosY => Some("pos_y"),
             Self::SizeW => Some("size_w"),
@@ -1079,7 +1406,10 @@ pub fn inspector_controls(kind: NodeKind) -> Vec<InspectorControl> {
             vec![InspectorControl::Gain, InspectorControl::Mute]
         }
         NodeKind::Output(_) => vec![InspectorControl::Ingest],
-        NodeKind::Filter(FilterKind::ColorDitherNoise) | NodeKind::Capture(_) => Vec::new(),
+        NodeKind::Filter(FilterKind::ColorDitherNoise)
+        | NodeKind::Filter(FilterKind::Lut)
+        | NodeKind::Filter(FilterKind::ChromaKey)
+        | NodeKind::Capture(_) => Vec::new(),
     }
 }
 
@@ -1119,9 +1449,33 @@ pub fn inspector_rows(kind: NodeKind) -> Vec<InspectorControl> {
         NodeKind::Filter(FilterKind::ColorDitherNoise) => &[
             C::Colorspace,
             C::Range,
+            C::Transfer,
             C::Bayer,
             C::Noise,
             C::NoiseIntensity,
+            C::Bypass,
+        ],
+        NodeKind::Filter(FilterKind::Lut) => &[
+            C::LutFile,
+            C::LutIntensity,
+            C::LutSpaceIn,
+            C::LutSpaceOut,
+            C::LutOrder,
+            C::LutTetra,
+            C::LutCompare,
+            C::Bypass,
+        ],
+        NodeKind::Filter(FilterKind::ChromaKey) => &[
+            C::KeyColor,
+            C::KeySimilarity,
+            C::KeySmoothness,
+            C::KeySpill,
+            C::KeyLumaPreserve,
+            C::KeyClipBlack,
+            C::KeyClipWhite,
+            C::KeyMaskView,
+            C::LumaKey,
+            C::LumaThreshold,
             C::Bypass,
         ],
         NodeKind::Widget(WidgetNodeKind::Camera) => &[
@@ -2699,6 +3053,8 @@ impl UiCore {
             match control {
                 InspectorControl::VideoSource => return self.node_source_char(node, ch),
                 InspectorControl::Device => return self.node_device_char(node, ch),
+                InspectorControl::LutFile => return self.node_lut_file_char(node, ch),
+                InspectorControl::KeyColor => return self.node_key_color_char(node, ch),
                 _ => {}
             }
         }
@@ -2721,6 +3077,8 @@ impl UiCore {
             match control {
                 InspectorControl::VideoSource => return self.node_source_backspace(node),
                 InspectorControl::Device => return self.node_device_backspace(node),
+                InspectorControl::LutFile => return self.node_lut_file_backspace(node),
+                InspectorControl::KeyColor => return self.node_key_color_backspace(node),
                 _ => {}
             }
         }
@@ -2876,6 +3234,20 @@ impl UiCore {
                 self.status = format!("nodo {node}: edita el campo y pulsa ESC");
                 Ok(())
             }
+            InspectorControl::LutFile | InspectorControl::KeyColor => {
+                if self.inspector_text_focus
+                    && self.inspector_focus_control == Some(control)
+                    && self.selected_node == Some(node)
+                {
+                    self.blur_inspector();
+                    return Ok(());
+                }
+                self.selected_node = Some(node);
+                self.inspector_text_focus = true;
+                self.inspector_focus_control = Some(control);
+                self.status = format!("nodo {node}: edita el campo y pulsa ESC");
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -2921,6 +3293,55 @@ impl UiCore {
         params.device.pop();
         let value = params.device.clone();
         let _ = self.commit_node_param(node, InspectorControl::Device, &value);
+        Ok(())
+    }
+
+    /// Typed character for the LUT `.cube` file path field.
+    pub fn node_lut_file_char(&mut self, node: u64, ch: char) -> Result<(), UiCoreError> {
+        let Some(params) = self.node_params_entry(node) else {
+            return Err(UiCoreError::InvalidState("nodo no encontrado".into()));
+        };
+        if params.lut_file.chars().count() < 80 && !ch.is_control() {
+            params.lut_file.push(ch);
+        }
+        let value = params.lut_file.clone();
+        let _ = self.commit_node_param(node, InspectorControl::LutFile, &value);
+        Ok(())
+    }
+
+    pub fn node_lut_file_backspace(&mut self, node: u64) -> Result<(), UiCoreError> {
+        let Some(params) = self.node_params_entry(node) else {
+            return Err(UiCoreError::InvalidState("nodo no encontrado".into()));
+        };
+        params.lut_file.pop();
+        let value = params.lut_file.clone();
+        let _ = self.commit_node_param(node, InspectorControl::LutFile, &value);
+        Ok(())
+    }
+
+    /// Typed character for the chroma key colour (`#RRGGBB` only).
+    pub fn node_key_color_char(&mut self, node: u64, ch: char) -> Result<(), UiCoreError> {
+        let Some(params) = self.node_params_entry(node) else {
+            return Err(UiCoreError::InvalidState("nodo no encontrado".into()));
+        };
+        if params.key_color.chars().count() < 7
+            && (ch == '#' || ch.is_ascii_hexdigit())
+            && !ch.is_control()
+        {
+            params.key_color.push(ch);
+        }
+        let value = params.key_color.clone();
+        let _ = self.commit_node_param(node, InspectorControl::KeyColor, &value);
+        Ok(())
+    }
+
+    pub fn node_key_color_backspace(&mut self, node: u64) -> Result<(), UiCoreError> {
+        let Some(params) = self.node_params_entry(node) else {
+            return Err(UiCoreError::InvalidState("nodo no encontrado".into()));
+        };
+        params.key_color.pop();
+        let value = params.key_color.clone();
+        let _ = self.commit_node_param(node, InspectorControl::KeyColor, &value);
         Ok(())
     }
 
@@ -5752,5 +6173,171 @@ mod tests {
         assert_eq!(core.snapshot().recording_metrics.bytes_written, 0);
         core.report_recording_end("fin");
         assert!(!core.snapshot().recording_metrics.is_active());
+
+        core.report_recording_end("fin");
+        assert!(!core.snapshot().recording_metrics.is_active());
+    }
+
+    #[test]
+    fn lut_and_chroma_key_inspector_controls_edit_and_commit_params() {
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::SetViewMode(ViewMode::Nodos))
+            .unwrap();
+        // Add a LUT filter from the palette and verify its live rows.
+        let lut = core.palette_add(NodeKind::Filter(FilterKind::Lut)).unwrap();
+        let inspector = core.snapshot().node_inspector.expect("inspector");
+        assert_eq!(inspector.kind, NodeKind::Filter(FilterKind::Lut));
+        assert!(inspector.rows.contains(&InspectorControl::LutFile));
+        assert!(inspector.rows.contains(&InspectorControl::LutIntensity));
+        assert!(inspector.rows.contains(&InspectorControl::LutTetra));
+        assert_eq!(inspector.params.lut_intensity, 100);
+        assert_eq!(inspector.params.lut_space_in, 1);
+        assert_eq!(inspector.params.lut_space_out, 1);
+        assert!(inspector.params.lut_tetrahedral);
+        assert_eq!(inspector.params.transfer, 0);
+        assert_eq!(transfer_label(0), "SDR");
+        assert_eq!(transfer_label(1), "PQ");
+        assert_eq!(transfer_label(2), "HLG");
+
+        // Intensity step is clamped and mirrored on the node params.
+        for _ in 0..5 {
+            core.node_param_step(lut, InspectorControl::LutIntensity, -5)
+                .unwrap();
+        }
+        assert_eq!(
+            core.snapshot().node_inspector.unwrap().params.lut_intensity,
+            75
+        );
+        assert_eq!(
+            core.snapshot().graph.node_param(lut, "lut_intensity"),
+            Some("75")
+        );
+        core.node_param_toggle(lut, InspectorControl::LutTetra)
+            .unwrap();
+        assert!(
+            !core
+                .snapshot()
+                .node_inspector
+                .unwrap()
+                .params
+                .lut_tetrahedral
+        );
+        assert_eq!(
+            core.snapshot().graph.node_param(lut, "lut_tetrahedral"),
+            Some("false")
+        );
+        core.node_param_cycle(lut, InspectorControl::LutSpaceIn)
+            .unwrap();
+        assert_eq!(
+            core.snapshot().node_inspector.unwrap().params.lut_space_in,
+            0
+        );
+        core.node_param_cycle(lut, InspectorControl::LutOrder)
+            .unwrap();
+        assert_eq!(core.snapshot().node_inspector.unwrap().params.lut_order, 1);
+        // Text field: focus + typing + backspace commits the `.cube` path.
+        core.node_param_text_focus(lut, InspectorControl::LutFile)
+            .unwrap();
+        for ch in "cine.cube".chars() {
+            core.inspector_char(ch).unwrap();
+        }
+        assert_eq!(
+            core.snapshot().node_inspector.unwrap().params.lut_file,
+            "cine.cube"
+        );
+        core.inspector_backspace().unwrap();
+        assert_eq!(
+            core.snapshot().node_inspector.unwrap().params.lut_file,
+            "cine.cub"
+        );
+        assert_eq!(
+            core.snapshot().graph.node_param(lut, "lut_file"),
+            Some("cine.cub")
+        );
+        core.blur_inspector();
+
+        // Add a CHROMA KEY filter and edit colour + matte view.
+        let key = core
+            .palette_add(NodeKind::Filter(FilterKind::ChromaKey))
+            .unwrap();
+        let inspector = core.snapshot().node_inspector.expect("inspector");
+        assert_eq!(inspector.kind, NodeKind::Filter(FilterKind::ChromaKey));
+        assert_eq!(inspector.params.key_color, "#00B140");
+        assert_eq!(inspector.params.key_similarity, 40);
+        assert!(!inspector.params.key_mask_view);
+        for row in [
+            InspectorControl::KeyColor,
+            InspectorControl::KeySimilarity,
+            InspectorControl::KeySmoothness,
+            InspectorControl::KeySpill,
+            InspectorControl::KeyLumaPreserve,
+            InspectorControl::KeyClipBlack,
+            InspectorControl::KeyClipWhite,
+            InspectorControl::KeyMaskView,
+            InspectorControl::LumaKey,
+            InspectorControl::LumaThreshold,
+            InspectorControl::Bypass,
+        ] {
+            assert!(inspector.rows.contains(&row), "{row:?} missing");
+        }
+        core.node_param_step(key, InspectorControl::KeySimilarity, 5)
+            .unwrap();
+        assert_eq!(
+            core.snapshot()
+                .node_inspector
+                .unwrap()
+                .params
+                .key_similarity,
+            45
+        );
+        core.node_param_toggle(key, InspectorControl::KeyMaskView)
+            .unwrap();
+        assert_eq!(
+            core.snapshot().graph.node_param(key, "key_mask_view"),
+            Some("true")
+        );
+        core.node_param_toggle(key, InspectorControl::LumaKey)
+            .unwrap();
+        assert_eq!(
+            core.snapshot().graph.node_param(key, "luma_key"),
+            Some("true")
+        );
+        // Hex colour field only accepts `#` + hex digits.
+        core.node_param_text_focus(key, InspectorControl::KeyColor)
+            .unwrap();
+        for _ in 0..7 {
+            core.inspector_backspace().unwrap();
+        }
+        assert_eq!(core.snapshot().node_inspector.unwrap().params.key_color, "");
+        for ch in "#00ff7fZZ".chars() {
+            core.inspector_char(ch).unwrap();
+        }
+        assert_eq!(
+            core.snapshot().node_inspector.unwrap().params.key_color,
+            "#00ff7f"
+        );
+        assert_eq!(
+            core.snapshot().graph.node_param(key, "key_color"),
+            Some("#00ff7f")
+        );
+        core.blur_inspector();
+
+        // COLOR/TRAMA exposes the transfer selector alongside the legacy rows.
+        let rows = inspector_rows(NodeKind::Filter(FilterKind::ColorDitherNoise));
+        assert!(rows.contains(&InspectorControl::Transfer));
+        assert_eq!(
+            inspector_controls(NodeKind::Filter(FilterKind::Lut)),
+            Vec::new()
+        );
+        assert_eq!(
+            inspector_controls(NodeKind::Filter(FilterKind::ChromaKey)),
+            Vec::new()
+        );
+        assert!(PaletteCategory::Filtro
+            .kinds()
+            .contains(&NodeKind::Filter(FilterKind::Lut)));
+        assert!(PaletteCategory::Filtro
+            .kinds()
+            .contains(&NodeKind::Filter(FilterKind::ChromaKey)));
     }
 }

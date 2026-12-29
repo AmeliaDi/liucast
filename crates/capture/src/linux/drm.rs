@@ -177,8 +177,10 @@ fn zeroed_fb2() -> DrmModeFbCmd2 {
 
 fn pixel_format_for_drm(fourcc: u32) -> Option<PixelFormat> {
     match fourcc {
-        DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888 => Some(PixelFormat::Bgra8),
-        DRM_FORMAT_XBGR8888 | DRM_FORMAT_ABGR8888 => Some(PixelFormat::Rgba8),
+        DRM_FORMAT_XRGB8888 => Some(PixelFormat::Bgrx8),
+        DRM_FORMAT_ARGB8888 => Some(PixelFormat::Bgra8),
+        DRM_FORMAT_XBGR8888 => Some(PixelFormat::Rgbx8),
+        DRM_FORMAT_ABGR8888 => Some(PixelFormat::Rgba8),
         _ => None,
     }
 }
@@ -536,7 +538,15 @@ mod tests {
     fn drm_fourcc_mapping_is_explicit() {
         assert_eq!(
             pixel_format_for_drm(DRM_FORMAT_XRGB8888),
+            Some(PixelFormat::Bgrx8)
+        );
+        assert_eq!(
+            pixel_format_for_drm(DRM_FORMAT_ARGB8888),
             Some(PixelFormat::Bgra8)
+        );
+        assert_eq!(
+            pixel_format_for_drm(DRM_FORMAT_XBGR8888),
+            Some(PixelFormat::Rgbx8)
         );
         assert_eq!(
             pixel_format_for_drm(DRM_FORMAT_ABGR8888),

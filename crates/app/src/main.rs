@@ -33,7 +33,7 @@ use liucast_secrets::{SecretStore, SystemSecretStore};
 use liucast_stream::OutputConfig;
 use liucast_ui::{NativeBackend, NativeBackendKind, UiBackend, UiEvent, UiSnapshot};
 #[cfg(target_os = "linux")]
-use liucast_ui_core::AudioChannel;
+use liucast_ui_core::{AudioChannel, ChromeState};
 use liucast_ui_core::{OutputDraft, UiCore, UiCoreCommand, UiCoreEvent, UiModuleKind};
 use liucast_widget::{
     Anchor, CanvasSpec, EventSource, EventTopic, MockConnector, NormalizedRect, Widget,
@@ -220,6 +220,28 @@ Record-live options (Linux):\n\
   --device PATH                 VA-API DRM render node (default: auto-detect)
   --queue-capacity N            liucast-stream queue capacity (default: 2048)\n\
   --graph PATH                  Load a .lcg graph preset (must keep output nodes 4 and 6)\n\
+  --lut PATH                    Apply a .cube LUT (1D or 3D, validated at parse)\n\
+  --lut-intensity N             LUT strength 0..=100 (%)\n\
+  --lut-space-in log|rec709     LUT input space (default rec709)\n\
+  --lut-space-out log|rec709    LUT output space (default rec709)\n\
+  --lut-order antes|despues     LUT before (default) or after TRAMA/RUIDO\n\
+  --lut-tetra si|no             Tetrahedral (default) or trilinear LUT interp.\n\
+  --chroma-key green|blue|#RRGGBB\n                                 Enable chroma key with the given key color\n\
+  --key-similarity N            Key tolerance 0..=100 (default 40)\n\
+  --key-smoothness N            Edge feather 0..=100 (default 20)\n\
+  --key-spill N                 Spill suppression 0..=100 (default 80)\n\
+  --key-luma-preserve N         Spill luma preservation 0..=100 (default 50)\n\
+  --key-clip-black N            Matte clip low 0..=255 (default 0)\n\
+  --key-clip-white N            Matte clip high 0..=255 (default 255)\n\
+  --key-mask-view si|no         Show the matte instead of the keyed frame\n\
+  --luma-key si|no              Add the luma key stage to the chroma key\n\
+  --luma-threshold N            Luma key threshold 0..=100 (default 30)\n\
+  --transfer sdr|pq|hlg         Output transfer metadata (default sdr)\n\
+  --colorspace bt709|bt2020     Output color matrix (default bt709)\n\
+  --range limitado|completo     Output color range (default limitado)\n\
+  --dither si|no                Bayer dither in the RGB->NV12 conversion\n\
+  --noise si|no                 Subtle noise in the RGB->NV12 conversion\n\
+  --bayer 4x4|8x8               Bayer pattern size (default 4x4)\n\
 \n\
 Preflight options:\n\
   --platform P                  twitch|youtube|tiktok|rtmp|rtmps\n\
@@ -2336,6 +2358,170 @@ fn ui_recordings_dir() -> PathBuf {
     env::temp_dir()
 }
 
+/// Translates the UI graph filters and chrome toggles into `record-live`
+/// arguments. Loose (unwired) filter nodes added from the palette still count
+/// as configured while not bypassed/muted, so the quick recording path applies
+/// what the inspector shows; the recorder ignores filters that do not apply
+/// to its capture format and logs it honestly.
+#[cfg(target_os = "linux")]
+fn recording_filter_arguments(graph: &Graph, chrome: ChromeState) -> Vec<String> {
+    use liucast_graph::{FilterKind, NodeKind};
+    let mut args: Vec<String> = Vec::new();
+    let mut push = |flag: &str, value: &str| {
+        args.push(flag.to_string());
+        args.push(value.to_string());
+    };
+    let mut color_node = false;
+    for node in &graph.nodes {
+        if node.bypass || node.muted {
+            continue;
+        }
+        let NodeKind::Filter(kind) = node.kind else {
+            continue;
+        };
+        match kind {
+            FilterKind::Lut => {
+                if let Some(path) = node
+                    .param("lut_file")
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                {
+                    push("--lut", path);
+                }
+                push(
+                    "--lut-intensity",
+                    node.param("lut_intensity").unwrap_or("100"),
+                );
+                push(
+                    "--lut-space-in",
+                    match node.param("lut_space_in") {
+                        Some("0") => "log",
+                        _ => "rec709",
+                    },
+                );
+                push(
+                    "--lut-space-out",
+                    match node.param("lut_space_out") {
+                        Some("0") => "log",
+                        _ => "rec709",
+                    },
+                );
+                push(
+                    "--lut-order",
+                    match node.param("lut_order") {
+                        Some("1") => "despues",
+                        _ => "antes",
+                    },
+                );
+                push(
+                    "--lut-tetra",
+                    match node.param("lut_tetrahedral") {
+                        Some("false") | Some("0") => "no",
+                        _ => "si",
+                    },
+                );
+            }
+            FilterKind::ChromaKey => {
+                let color = node
+                    .param("key_color")
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("#00B140");
+                push("--chroma-key", color);
+                push(
+                    "--key-similarity",
+                    node.param("key_similarity").unwrap_or("40"),
+                );
+                push(
+                    "--key-smoothness",
+                    node.param("key_smoothness").unwrap_or("20"),
+                );
+                push("--key-spill", node.param("key_spill").unwrap_or("80"));
+                push(
+                    "--key-luma-preserve",
+                    node.param("key_luma_preserve").unwrap_or("50"),
+                );
+                push(
+                    "--key-clip-black",
+                    node.param("key_clip_black").unwrap_or("0"),
+                );
+                push(
+                    "--key-clip-white",
+                    node.param("key_clip_white").unwrap_or("255"),
+                );
+                push(
+                    "--key-mask-view",
+                    match node.param("key_mask_view") {
+                        Some("true") | Some("1") => "si",
+                        _ => "no",
+                    },
+                );
+                push(
+                    "--luma-key",
+                    match node.param("luma_key") {
+                        Some("true") | Some("1") => "si",
+                        _ => "no",
+                    },
+                );
+                push(
+                    "--luma-threshold",
+                    node.param("luma_threshold").unwrap_or("30"),
+                );
+            }
+            FilterKind::ColorDitherNoise => {
+                color_node = true;
+                push(
+                    "--colorspace",
+                    match node.param("colorspace") {
+                        Some("1") => "bt2020",
+                        _ => "bt709",
+                    },
+                );
+                push(
+                    "--range",
+                    match node.param("range") {
+                        Some("1") => "completo",
+                        _ => "limitado",
+                    },
+                );
+                push(
+                    "--transfer",
+                    match node.param("transfer") {
+                        Some("1") => "pq",
+                        Some("2") => "hlg",
+                        _ => "sdr",
+                    },
+                );
+                push(
+                    "--bayer",
+                    match node.param("bayer") {
+                        Some("1") => "8x8",
+                        _ => "4x4",
+                    },
+                );
+                // The node's own noise toggle wins; the chrome toggle only
+                // overrides when the graph has no explicit value.
+                match node.param("noise") {
+                    Some("true") | Some("1") | Some("on") | Some("ON") => push("--noise", "si"),
+                    Some(_) => push("--noise", "no"),
+                    None => push("--noise", if chrome.noise_enabled { "si" } else { "no" }),
+                }
+            }
+            FilterKind::AudioMix => {}
+        }
+    }
+    // Chrome toggles drive the fused dither/noise even without a filter node.
+    if !color_node {
+        push("--dither", if chrome.dither_enabled { "si" } else { "no" });
+    } else if !chrome.dither_enabled {
+        push("--dither", "no");
+    }
+    if !color_node && chrome.noise_enabled {
+        push("--noise", "si");
+    }
+    args
+}
+
 /// Local recording controlled from the native UI. The pipeline runs on its
 /// own thread (`record_live`) and the UI polls it without blocking.
 #[cfg(target_os = "linux")]
@@ -2357,7 +2543,8 @@ impl UiRecording {
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
         let output = ui_recordings_dir().join(format!("liucast-{secs}.mkv"));
-        let arguments = vec![
+        let snapshot = core.snapshot();
+        let mut arguments = vec![
             "--output".to_string(),
             output.display().to_string(),
             "--duration-ms".to_string(),
@@ -2369,6 +2556,8 @@ impl UiRecording {
             "--video-source".to_string(),
             "auto".to_string(),
         ];
+        arguments.extend(recording_filter_arguments(&snapshot.graph, snapshot.chrome));
+        liucast_log::info!("app::ui", "recording arguments: {}", arguments.join(" "));
         match record_live::RecordLiveHandle::start(&arguments) {
             Ok(handle) => {
                 liucast_log::info!(
@@ -4112,5 +4301,131 @@ mod tests {
             "k".into()
         ])
         .is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn flag_value<'a>(arguments: &'a [String], flag: &str) -> Option<&'a str> {
+        arguments
+            .windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| pair[1].as_str())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recording_filter_arguments_translate_graph_nodes_and_chrome_toggles() {
+        use liucast_graph::{FilterKind, NodeKind};
+        let graph = Graph::preset_local_mkv_1min();
+        let chrome = ChromeState {
+            dither_enabled: true,
+            noise_enabled: true,
+            noise_seed: 0,
+        };
+        let args = recording_filter_arguments(&graph, chrome);
+        // The preset COLOR/TRAMA node (id 3) drives matrix, range, transfer and
+        // bayer; its noise param is unset so the chrome toggle decides.
+        assert_eq!(flag_value(&args, "--colorspace"), Some("bt709"));
+        assert_eq!(flag_value(&args, "--range"), Some("limitado"));
+        assert_eq!(flag_value(&args, "--transfer"), Some("sdr"));
+        assert_eq!(flag_value(&args, "--bayer"), Some("4x4"));
+        assert_eq!(flag_value(&args, "--noise"), Some("si"));
+        assert_eq!(flag_value(&args, "--dither"), None);
+        assert_eq!(flag_value(&args, "--chroma-key"), None);
+        assert_eq!(flag_value(&args, "--lut"), None);
+
+        // Turning the chrome toggles off injects `--dither no` / `--noise no`.
+        let off = ChromeState {
+            dither_enabled: false,
+            noise_enabled: false,
+            noise_seed: 0,
+        };
+        let args = recording_filter_arguments(&graph, off);
+        assert_eq!(flag_value(&args, "--dither"), Some("no"));
+        assert_eq!(flag_value(&args, "--noise"), Some("no"));
+
+        // A graph without a COLOR/TRAMA node falls back to the chrome toggles.
+        let mut minimal = graph.clone();
+        minimal.remove_node(3).unwrap();
+        // Removing the color filter leaves the MKV and TikTok video inputs
+        // unwired; the argument translator only reads node params, so this is
+        // still safe and must emit the raw chrome state.
+        let args = recording_filter_arguments(&minimal, chrome);
+        assert_eq!(flag_value(&args, "--dither"), Some("si"));
+        assert_eq!(flag_value(&args, "--noise"), Some("si"));
+        assert_eq!(flag_value(&args, "--colorspace"), None);
+
+        // LUT and chroma key nodes added from the palette are forwarded with
+        // their parameters, even while unwired.
+        let mut graph = Graph::preset_local_mkv_1min();
+        let lut_node = graph
+            .add_node(NodeKind::Filter(FilterKind::Lut), 8, 8, Some(1))
+            .unwrap();
+        graph
+            .set_node_param(lut_node, "lut_file", "/tmp/grado.cube")
+            .unwrap();
+        graph
+            .set_node_param(lut_node, "lut_intensity", "60")
+            .unwrap();
+        graph.set_node_param(lut_node, "lut_order", "1").unwrap();
+        graph
+            .set_node_param(lut_node, "lut_tetrahedral", "false")
+            .unwrap();
+        graph.set_node_param(lut_node, "lut_space_in", "0").unwrap();
+        let key_node = graph
+            .add_node(NodeKind::Filter(FilterKind::ChromaKey), 8, 64, Some(1))
+            .unwrap();
+        graph
+            .set_node_param(key_node, "key_color", "#00FF00")
+            .unwrap();
+        graph
+            .set_node_param(key_node, "key_similarity", "25")
+            .unwrap();
+        graph.set_node_param(key_node, "luma_key", "true").unwrap();
+        graph
+            .set_node_param(key_node, "luma_threshold", "45")
+            .unwrap();
+        graph
+            .set_node_param(key_node, "key_mask_view", "true")
+            .unwrap();
+        let args = recording_filter_arguments(&graph, chrome);
+        assert_eq!(flag_value(&args, "--lut"), Some("/tmp/grado.cube"));
+        assert_eq!(flag_value(&args, "--lut-intensity"), Some("60"));
+        assert_eq!(flag_value(&args, "--lut-order"), Some("despues"));
+        assert_eq!(flag_value(&args, "--lut-tetra"), Some("no"));
+        assert_eq!(flag_value(&args, "--lut-space-in"), Some("log"));
+        assert_eq!(flag_value(&args, "--chroma-key"), Some("#00FF00"));
+        assert_eq!(flag_value(&args, "--key-similarity"), Some("25"));
+        assert_eq!(flag_value(&args, "--key-smoothness"), Some("20"));
+        assert_eq!(flag_value(&args, "--key-spill"), Some("80"));
+        assert_eq!(flag_value(&args, "--key-clip-white"), Some("255"));
+        assert_eq!(flag_value(&args, "--key-mask-view"), Some("si"));
+        assert_eq!(flag_value(&args, "--luma-key"), Some("si"));
+        assert_eq!(flag_value(&args, "--luma-threshold"), Some("45"));
+
+        // A bypassed or muted filter is not emitted.
+        graph.set_node_bypass(key_node, true).unwrap();
+        let bypassed = recording_filter_arguments(&graph, chrome);
+        assert_eq!(flag_value(&bypassed, "--chroma-key"), None);
+        assert_eq!(flag_value(&bypassed, "--lut"), Some("/tmp/grado.cube"));
+        graph.set_node_bypass(key_node, false).unwrap();
+        graph.set_node_muted(lut_node, true).unwrap();
+        let muted = recording_filter_arguments(&graph, chrome);
+        assert_eq!(flag_value(&muted, "--lut"), None);
+        assert_eq!(flag_value(&muted, "--chroma-key"), Some("#00FF00"));
+
+        // COLOR/TRAMA node parameters (bt2020 full PQ, bayer 8x8, noise off)
+        // are forwarded as concrete flags.
+        let mut colored = Graph::preset_local_mkv_1min();
+        colored.set_node_param(3, "colorspace", "1").unwrap();
+        colored.set_node_param(3, "range", "1").unwrap();
+        colored.set_node_param(3, "transfer", "2").unwrap();
+        colored.set_node_param(3, "bayer", "1").unwrap();
+        colored.set_node_param(3, "noise", "false").unwrap();
+        let args = recording_filter_arguments(&colored, chrome);
+        assert_eq!(flag_value(&args, "--colorspace"), Some("bt2020"));
+        assert_eq!(flag_value(&args, "--range"), Some("completo"));
+        assert_eq!(flag_value(&args, "--transfer"), Some("hlg"));
+        assert_eq!(flag_value(&args, "--bayer"), Some("8x8"));
+        assert_eq!(flag_value(&args, "--noise"), Some("no"));
     }
 }

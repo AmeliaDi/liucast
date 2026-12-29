@@ -15,6 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use liucast_codec::{
     BitstreamFormat, Codec, EncodedPacket, FrameRate, VideoCodec, VideoParameters, VideoProfile,
 };
+use liucast_video::{
+    ColorInfo, ColorMatrix, ColorRange, ColorSpace, PixelEffects, TransferFunction,
+};
 
 use crate::{
     Availability, EncoderBackend, EncoderBackendInfo, EncoderBackendKind, EncoderError,
@@ -1534,6 +1537,8 @@ struct VaapiSession {
     level_idc: u8,
     frame_index: u64,
     previous_recon: Option<(u32, u32, u16)>,
+    color: ColorInfo,
+    effects: PixelEffects,
 }
 
 impl VaapiSession {
@@ -1721,11 +1726,13 @@ impl VaapiSession {
             level_idc: video.level as u8,
             frame_index: 0,
             previous_recon: None,
+            color: settings.color.unwrap_or_default(),
+            effects: settings.effects,
         };
         session.create_resources()?;
         liucast_log::info!(
             "encoder::vaapi",
-            "session open: {} {}x{} (coded {}x{}) profile={:?} entrypoint={:?} fps={}/{} bitrate={}bps keyframe_interval={} packed_headers=0x{:x} surface={}",
+            "session open: {} {}x{} (coded {}x{}) profile={:?} entrypoint={:?} fps={}/{} bitrate={}bps keyframe_interval={} packed_headers=0x{:x} color={:?}/{:?} surface={}",
             video_codec_name(session.codec),
             session.width,
             session.height,
@@ -1738,6 +1745,8 @@ impl VaapiSession {
             session.bitrate_bps,
             session.keyframe_interval,
             session.packed_headers,
+            session.color.space,
+            session.color.transfer,
             session.display.path.display()
         );
         Ok(session)
@@ -1931,7 +1940,13 @@ impl VaapiSession {
                 "input frame timebase must be non-zero".into(),
             ));
         }
-        let nv12 = frame_to_nv12(frame, self.width, self.height)?;
+        let nv12 = frame_to_nv12_with_color(
+            frame,
+            self.width,
+            self.height,
+            self.color.space,
+            self.effects,
+        )?;
         if self.frame_index == 0 {
             liucast_log::debug!(
                 "encoder::vaapi",
@@ -2173,35 +2188,15 @@ impl VaapiSession {
     }
 
     fn hevc_parameter_sets(&self) -> Result<HevcParameterSets, EncoderError> {
-        let mut video =
-            VideoParameters::new(VideoCodec::H265, self.width, self.height, self.frame_rate);
-        video.profile = self.profile;
-        video.level = u16::from(self.level_idc);
-        video.bitrate_kbps = self.bitrate_bps / 1_000;
-        let config = liucast_codec::video::h265_config(video)
-            .map_err(|error| EncoderError::Backend(format!("HEVC parameter sets: {error}")))?;
-        let nals = liucast_codec::bitstream::split_annex_b(&config.bitstream_header)
-            .map_err(|error| EncoderError::Backend(format!("HEVC parameter sets: {error}")))?;
-        let mut vps = None;
-        let mut sps = None;
-        let mut pps = None;
-        for nal in nals {
-            if nal.len() < 2 {
-                continue;
-            }
-            match (nal[0] >> 1) & 0x3f {
-                32 if vps.is_none() => vps = Some(nal.to_vec()),
-                33 if sps.is_none() => sps = Some(nal.to_vec()),
-                34 if pps.is_none() => pps = Some(nal.to_vec()),
-                _ => {}
-            }
-        }
-        match (vps, sps, pps) {
-            (Some(vps), Some(sps), Some(pps)) => Ok((vps, sps, pps)),
-            _ => Err(EncoderError::Backend(
-                "H.265 configuration did not yield VPS/SPS/PPS".into(),
-            )),
-        }
+        build_hevc_parameter_sets(
+            self.width,
+            self.height,
+            self.frame_rate,
+            self.profile,
+            self.level_idc,
+            self.bitrate_bps,
+            self.color,
+        )
     }
 
     fn hevc_sequence_parameters(&self) -> VaEncSequenceParameterBufferHevc {
@@ -2316,62 +2311,18 @@ impl VaapiSession {
         };
         let crop_right = (self.coded_width - self.width) / 2;
         let crop_bottom = (self.coded_height - self.height) / 2;
-        let mut bits = BitWriter::default();
-        bits.bits(profile_idc, 8);
-        bits.bits(
-            if self.profile == VideoProfile::H264Baseline {
-                0xc0
-            } else {
-                0
-            },
-            8,
-        );
-        bits.bits(u32::from(self.level_idc), 8);
-        bits.ue(0); // seq_parameter_set_id
-        if self.profile == VideoProfile::H264High {
-            bits.ue(1); // chroma_format_idc = 4:2:0
-            bits.ue(0); // bit_depth_luma_minus8
-            bits.ue(0); // bit_depth_chroma_minus8
-            bits.bit(false); // qpprime_y_zero_transform_bypass_flag
-            bits.bit(false); // seq_scaling_matrix_present_flag
-        }
-        bits.ue(4); // log2_max_frame_num_minus4: 8-bit frame_num
-        bits.ue(0); // pic_order_cnt_type
-        bits.ue(4); // log2_max_pic_order_cnt_lsb_minus4: 8-bit POC
-        bits.ue(1); // max_num_ref_frames
-        bits.bit(false); // gaps_in_frame_num_value_allowed_flag
-        bits.ue(self.coded_width / 16 - 1);
-        bits.ue(self.coded_height / 16 - 1);
-        bits.bit(true); // frame_mbs_only_flag
-        bits.bit(true); // direct_8x8_inference_flag
-        bits.bit(crop_right != 0 || crop_bottom != 0);
-        if crop_right != 0 || crop_bottom != 0 {
-            bits.ue(0);
-            bits.ue(crop_right);
-            bits.ue(0);
-            bits.ue(crop_bottom);
-        }
-        bits.bit(true); // vui_parameters_present_flag
-        bits.bit(false); // aspect_ratio_info_present_flag
-        bits.bit(false); // overscan_info_present_flag
-        bits.bit(true); // video_signal_type_present_flag
-        bits.bits(5, 3); // unspecified video_format
-        bits.bit(false); // video_full_range_flag: studio range
-        bits.bit(true); // colour_description_present_flag
-        bits.bits(1, 8); // BT.709 colour primaries
-        bits.bits(1, 8); // BT.709 transfer characteristics
-        bits.bits(1, 8); // BT.709 matrix coefficients
-        bits.bit(false); // chroma_loc_info_present_flag
-        bits.bit(true); // timing_info_present_flag
-        bits.bits(self.frame_rate.denominator, 32);
-        bits.bits(self.frame_rate.numerator.saturating_mul(2), 32);
-        bits.bit(true); // fixed_frame_rate_flag
-        bits.bit(false); // nal_hrd_parameters_present_flag
-        bits.bit(false); // vcl_hrd_parameters_present_flag
-        bits.bit(false); // pic_struct_present_flag
-        bits.bit(false); // bitstream_restriction_flag
-        bits.rbsp_trailing_bits();
-        bits.into_nal(0x67)
+        build_h264_sps(
+            profile_idc,
+            self.profile == VideoProfile::H264Baseline,
+            self.profile == VideoProfile::H264High,
+            self.level_idc,
+            self.coded_width,
+            self.coded_height,
+            crop_right,
+            crop_bottom,
+            self.frame_rate,
+            color_code_points(self.color),
+        )
     }
 
     fn packed_pps(&self) -> PackedHeader {
@@ -2818,6 +2769,133 @@ fn reference_picture_hevc(surface: u32, poc: u16) -> VaPictureHevc {
 /// `(vps, sps, pps)` NAL units without Annex-B start codes.
 type HevcParameterSets = (Vec<u8>, Vec<u8>, Vec<u8>);
 
+/// Maps a canvas [`ColorInfo`] to the ITU-T H.273 code points carried by the
+/// packed SPS VUI (H.264/H.265) and AV1 `color_config`.
+fn color_code_points(color: ColorInfo) -> liucast_codec::color::VideoColorInfo {
+    let primaries_matrix = match color.space.matrix {
+        ColorMatrix::Bt709 => 1,
+        ColorMatrix::Bt2020 => 9,
+    };
+    let transfer = match color.transfer {
+        TransferFunction::Sdr => 1,
+        TransferFunction::Pq => 16,
+        TransferFunction::Hlg => 18,
+    };
+    liucast_codec::color::VideoColorInfo::new(
+        primaries_matrix,
+        transfer,
+        primaries_matrix,
+        color.space.range == ColorRange::Full,
+    )
+}
+
+/// Builds the packed H.264 SPS NAL (Annex-B) for a VA-API session, carrying
+/// the stream color metadata in its VUI.
+#[allow(clippy::too_many_arguments)]
+fn build_h264_sps(
+    profile_idc: u8,
+    baseline: bool,
+    high_profile: bool,
+    level_idc: u8,
+    coded_width: u32,
+    coded_height: u32,
+    crop_right: u32,
+    crop_bottom: u32,
+    frame_rate: FrameRate,
+    color: liucast_codec::color::VideoColorInfo,
+) -> PackedHeader {
+    let mut bits = BitWriter::default();
+    bits.bits(u32::from(profile_idc), 8);
+    bits.bits(if baseline { 0xc0 } else { 0 }, 8);
+    bits.bits(u32::from(level_idc), 8);
+    bits.ue(0); // seq_parameter_set_id
+    if high_profile {
+        bits.ue(1); // chroma_format_idc = 4:2:0
+        bits.ue(0); // bit_depth_luma_minus8
+        bits.ue(0); // bit_depth_chroma_minus8
+        bits.bit(false); // qpprime_y_zero_transform_bypass_flag
+        bits.bit(false); // seq_scaling_matrix_present_flag
+    }
+    bits.ue(4); // log2_max_frame_num_minus4: 8-bit frame_num
+    bits.ue(0); // pic_order_cnt_type
+    bits.ue(4); // log2_max_pic_order_cnt_lsb_minus4: 8-bit POC
+    bits.ue(1); // max_num_ref_frames
+    bits.bit(false); // gaps_in_frame_num_value_allowed_flag
+    bits.ue(coded_width / 16 - 1);
+    bits.ue(coded_height / 16 - 1);
+    bits.bit(true); // frame_mbs_only_flag
+    bits.bit(true); // direct_8x8_inference_flag
+    bits.bit(crop_right != 0 || crop_bottom != 0);
+    if crop_right != 0 || crop_bottom != 0 {
+        bits.ue(0);
+        bits.ue(crop_right);
+        bits.ue(0);
+        bits.ue(crop_bottom);
+    }
+    bits.bit(true); // vui_parameters_present_flag
+    bits.bit(false); // aspect_ratio_info_present_flag
+    bits.bit(false); // overscan_info_present_flag
+    bits.bit(true); // video_signal_type_present_flag
+    bits.bits(5, 3); // unspecified video_format
+    bits.bit(color.full_range); // video_full_range_flag
+    bits.bit(true); // colour_description_present_flag
+    bits.bits(u32::from(color.primaries), 8);
+    bits.bits(u32::from(color.transfer), 8);
+    bits.bits(u32::from(color.matrix), 8);
+    bits.bit(false); // chroma_loc_info_present_flag
+    bits.bit(true); // timing_info_present_flag
+    bits.bits(frame_rate.denominator, 32);
+    bits.bits(frame_rate.numerator.saturating_mul(2), 32);
+    bits.bit(true); // fixed_frame_rate_flag
+    bits.bit(false); // nal_hrd_parameters_present_flag
+    bits.bit(false); // vcl_hrd_parameters_present_flag
+    bits.bit(false); // pic_struct_present_flag
+    bits.bit(false); // bitstream_restriction_flag
+    bits.rbsp_trailing_bits();
+    bits.into_nal(0x67)
+}
+
+/// Builds the H.265 VPS/SPS/PPS NALs carried as packed headers on keyframes,
+/// forwarding the stream color metadata into the SPS VUI.
+fn build_hevc_parameter_sets(
+    width: u32,
+    height: u32,
+    frame_rate: FrameRate,
+    profile: VideoProfile,
+    level_idc: u8,
+    bitrate_bps: u32,
+    color: ColorInfo,
+) -> Result<HevcParameterSets, EncoderError> {
+    let mut video = VideoParameters::new(VideoCodec::H265, width, height, frame_rate);
+    video.profile = profile;
+    video.level = u16::from(level_idc);
+    video.bitrate_kbps = bitrate_bps / 1_000;
+    let config = liucast_codec::video::h265_config_with_color(video, color_code_points(color))
+        .map_err(|error| EncoderError::Backend(format!("HEVC parameter sets: {error}")))?;
+    let nals = liucast_codec::bitstream::split_annex_b(&config.bitstream_header)
+        .map_err(|error| EncoderError::Backend(format!("HEVC parameter sets: {error}")))?;
+    let mut vps = None;
+    let mut sps = None;
+    let mut pps = None;
+    for nal in nals {
+        if nal.len() < 2 {
+            continue;
+        }
+        match (nal[0] >> 1) & 0x3f {
+            32 if vps.is_none() => vps = Some(nal.to_vec()),
+            33 if sps.is_none() => sps = Some(nal.to_vec()),
+            34 if pps.is_none() => pps = Some(nal.to_vec()),
+            _ => {}
+        }
+    }
+    match (vps, sps, pps) {
+        (Some(vps), Some(sps), Some(pps)) => Ok((vps, sps, pps)),
+        _ => Err(EncoderError::Backend(
+            "H.265 configuration did not yield VPS/SPS/PPS".into(),
+        )),
+    }
+}
+
 fn hevc_packed_header(nal: &[u8]) -> Result<PackedHeader, EncoderError> {
     if nal.is_empty() {
         return Err(EncoderError::Backend("empty HEVC parameter set NAL".into()));
@@ -3058,10 +3136,37 @@ unsafe fn copy_coded_segments(mapped: *mut c_void) -> Result<Vec<u8>, EncoderErr
     ))
 }
 
+/// Converts an input frame to packed NV12 for the VA-API upload path using the
+/// historical BT.709 studio-range kernels. Kept as a wrapper for tests and
+/// callers that always run BT.709 limited.
+#[cfg(test)]
 fn frame_to_nv12(
     frame: &VideoFrame,
     expected_width: u32,
     expected_height: u32,
+) -> Result<Vec<u8>, EncoderError> {
+    frame_to_nv12_with_color(
+        frame,
+        expected_width,
+        expected_height,
+        ColorSpace::BT709_LIMITED,
+        PixelEffects::NONE,
+    )
+}
+
+/// Converts an input frame to packed NV12 using the matrix/range of `color`
+/// and optionally the fused dither/noise plane `effects`.
+///
+/// `effects == PixelEffects::NONE` with BT.709 limited keeps the dedicated
+/// AVX2/NEON kernels used by the historical smoke path; every other
+/// combination goes through the bit-exact `liucast-video` conversion
+/// (AVX2/SSE4.1/NEON with portable fallback).
+fn frame_to_nv12_with_color(
+    frame: &VideoFrame,
+    expected_width: u32,
+    expected_height: u32,
+    color: ColorSpace,
+    effects: PixelEffects,
 ) -> Result<Vec<u8>, EncoderError> {
     if frame.width != expected_width || frame.height != expected_height {
         return Err(EncoderError::InvalidConfig(format!(
@@ -3088,13 +3193,13 @@ fn frame_to_nv12(
         .ok_or_else(|| EncoderError::InvalidConfig("NV12 chroma size overflow".into()))?;
     let mut output = vec![0_u8; y_size + uv_size];
     match frame.format {
-        PixelFormat::Rgba8 | PixelFormat::Bgra8 => {
+        PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Bgrx8 | PixelFormat::Rgbx8 => {
             let row_bytes = width
                 .checked_mul(4)
                 .ok_or_else(|| EncoderError::InvalidConfig("RGBA stride overflow".into()))?;
             if frame.stride < row_bytes {
                 return Err(EncoderError::InvalidConfig(format!(
-                    "RGBA/BGRA stride {} is smaller than {row_bytes}",
+                    "RGBA/BGRA/BGRX/RGBX stride {} is smaller than {row_bytes}",
                     frame.stride
                 )));
             }
@@ -3104,11 +3209,23 @@ fn frame_to_nv12(
                 .ok_or_else(|| EncoderError::InvalidConfig("RGBA buffer size overflow".into()))?;
             if frame.data.len() < needed {
                 return Err(EncoderError::InvalidConfig(format!(
-                    "RGBA/BGRA buffer has {} bytes, needs at least {needed}",
+                    "RGBA/BGRA/BGRX/RGBX buffer has {} bytes, needs at least {needed}",
                     frame.data.len()
                 )));
             }
-            rgba_to_nv12(frame, &mut output);
+            if color == ColorSpace::BT709_LIMITED && effects == PixelEffects::NONE {
+                rgba_to_nv12(frame, &mut output);
+            } else {
+                liucast_video::nv12::rgba_to_nv12(
+                    frame,
+                    &color.coefficients(),
+                    effects,
+                    &mut output,
+                )
+                .map_err(|error| {
+                    EncoderError::InvalidConfig(format!("NV12 conversion failed: {error}"))
+                })?;
+            }
         }
         PixelFormat::Nv12 => {
             if frame.stride < width {
@@ -3145,6 +3262,14 @@ fn frame_to_nv12(
         }
         PixelFormat::Yuv420p => {
             copy_yuv420p_to_nv12(frame, &mut output)?;
+        }
+        PixelFormat::P010 => {
+            // 10-bit P010 input is a declared container/canvas format, but the
+            // VA-API upload path on this host is NV12 8-bit only. Reject it
+            // honestly instead of silently truncating 2 bits.
+            return Err(EncoderError::InvalidConfig(
+                "P010 10-bit input is not supported by the 8-bit NV12 VA-API path; convert with liucast-video::pixel::p010_to_nv12 first".into(),
+            ));
         }
     }
     Ok(output)
@@ -3213,7 +3338,7 @@ fn rgba_to_nv12(frame: &VideoFrame, output: &mut [u8]) {
 fn rgba_to_nv12_portable(frame: &VideoFrame, output: &mut [u8]) {
     let width = frame.width as usize;
     let height = frame.height as usize;
-    let bgra = frame.format == PixelFormat::Bgra8;
+    let bgra = frame.format.is_blue_first();
     for y in 0..height {
         for x in 0..width {
             let offset = y * frame.stride + x * 4;
@@ -3411,7 +3536,7 @@ unsafe fn rgba_to_nv12_avx2(frame: &VideoFrame, output: &mut [u8]) {
     use std::arch::x86_64::*;
     let width = frame.width as usize;
     let height = frame.height as usize;
-    let bgra = frame.format == PixelFormat::Bgra8;
+    let bgra = frame.format.is_blue_first();
     unsafe {
         for y in 0..height {
             let mut x = 0;
@@ -3485,7 +3610,7 @@ unsafe fn rgba_to_nv12_neon(frame: &VideoFrame, output: &mut [u8]) {
     use std::arch::aarch64::*;
     let width = frame.width as usize;
     let height = frame.height as usize;
-    let bgra = frame.format == PixelFormat::Bgra8;
+    let bgra = frame.format.is_blue_first();
     unsafe {
         for y in 0..height {
             let mut x = 0;
@@ -4628,6 +4753,219 @@ mod tests {
             "nv12: 30 frames 2560x1440 in {:?} ({:.2} Mpixel/s) checksum={checksum}",
             elapsed,
             30.0 * width as f64 * height as f64 / elapsed.as_secs_f64() / 1_000_000.0
+        );
+    }
+
+    /// Parses an H.264 SPS NAL payload (header stripped, RBSP reconstructed) up
+    /// to the VUI and returns `(full_range, primaries, transfer, matrix)`.
+    fn parse_h264_sps_color(nal: &[u8]) -> Option<(bool, u8, u8, u8)> {
+        let rbsp = rbsp(&nal[1..]);
+        let mut bits = BitReader {
+            data: rbsp,
+            position: 0,
+        };
+        let profile_idc = bits.read(8).unwrap() as u8;
+        let _compat = bits.read(8).unwrap();
+        let _level = bits.read(8).unwrap();
+        let _sps_id = bits.ue().unwrap();
+        if matches!(profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118) {
+            let _chroma = bits.ue().unwrap();
+            let _luma = bits.ue().unwrap();
+            let _chroma_depth = bits.ue().unwrap();
+            let _bypass = bits.bit().unwrap();
+            let _scaling = bits.bit().unwrap();
+        }
+        let _log2_frame_num = bits.ue().unwrap();
+        assert_eq!(bits.ue().unwrap(), 0); // pic_order_cnt_type
+        let _log2_poc = bits.ue().unwrap();
+        let _max_refs = bits.ue().unwrap();
+        let _gaps = bits.bit().unwrap();
+        let _width_mbs = bits.ue().unwrap();
+        let _height_mbs = bits.ue().unwrap();
+        let _frame_mbs_only = bits.bit().unwrap();
+        let _direct_8x8 = bits.bit().unwrap();
+        if bits.bit().unwrap() != 0 {
+            for _ in 0..4 {
+                let _ = bits.ue().unwrap();
+            }
+        }
+        if bits.bit().unwrap() == 0 {
+            return None;
+        }
+        let _aspect = bits.bit().unwrap();
+        let _overscan = bits.bit().unwrap();
+        if bits.bit().unwrap() == 0 {
+            return Some((false, 0, 0, 0));
+        }
+        let _video_format = bits.read(3).unwrap();
+        let full_range = bits.bit().unwrap() != 0;
+        if bits.bit().unwrap() == 0 {
+            return Some((full_range, 0, 0, 0));
+        }
+        let p = bits.read(8).unwrap() as u8;
+        let t = bits.read(8).unwrap() as u8;
+        let m = bits.read(8).unwrap() as u8;
+        Some((full_range, p, t, m))
+    }
+
+    #[test]
+    fn h264_vaapi_sps_carries_color_vui() {
+        let rate = FrameRate::fps(60);
+        let pq = color_code_points(
+            ColorInfo::new(ColorSpace::BT2020_LIMITED).with_transfer(TransferFunction::Pq),
+        );
+        let header = build_h264_sps(100, false, true, 41, 1920, 1088, 0, 4, rate, pq);
+        let nal = &liucast_codec::bitstream::split_annex_b(&header.data).unwrap()[0];
+        assert_eq!(parse_h264_sps_color(nal), Some((false, 9, 16, 9)));
+
+        let full = color_code_points(ColorInfo::new(ColorSpace::BT709_FULL));
+        let header = build_h264_sps(100, false, true, 41, 1920, 1080, 0, 0, rate, full);
+        let nal = &liucast_codec::bitstream::split_annex_b(&header.data).unwrap()[0];
+        assert_eq!(parse_h264_sps_color(nal), Some((true, 1, 1, 1)));
+
+        let baseline = color_code_points(ColorInfo::default());
+        let header = build_h264_sps(66, true, false, 41, 640, 360, 0, 4, rate, baseline);
+        let nal = &liucast_codec::bitstream::split_annex_b(&header.data).unwrap()[0];
+        assert_eq!(parse_h264_sps_color(nal), Some((false, 1, 1, 1)));
+    }
+
+    #[test]
+    fn hevc_parameter_sets_carry_color_vui() {
+        let rate = FrameRate::fps(60);
+        let default = build_hevc_parameter_sets(
+            1920,
+            1080,
+            rate,
+            VideoProfile::H265Main,
+            120,
+            6_000_000,
+            ColorInfo::default(),
+        )
+        .unwrap();
+        let hlg = build_hevc_parameter_sets(
+            1920,
+            1080,
+            rate,
+            VideoProfile::H265Main,
+            120,
+            6_000_000,
+            ColorInfo::new(ColorSpace::BT2020_LIMITED).with_transfer(TransferFunction::Hlg),
+        )
+        .unwrap();
+        assert_ne!(default.1, hlg.1, "HEVC SPS must carry the HLG VUI");
+        assert_eq!(default.0, hlg.0, "VPS does not depend on color");
+        assert_eq!(default.2, hlg.2, "PPS does not depend on color");
+
+        // HLG SPS parses as BT.2020 primaries, HLG transfer, BT.2020 matrix.
+        let sps_h265 = liucast_codec::video::h265_config_with_color(
+            VideoParameters::new(VideoCodec::H265, 1920, 1080, rate),
+            color_code_points(
+                ColorInfo::new(ColorSpace::BT2020_LIMITED).with_transfer(TransferFunction::Hlg),
+            ),
+        )
+        .unwrap();
+        assert!(!sps_h265.bitstream_header.is_empty());
+        // Defaults stay BT.709 limited (same bytes as `h265_config`).
+        let plain = liucast_codec::video::h265_config(VideoParameters::new(
+            VideoCodec::H265,
+            1920,
+            1080,
+            rate,
+        ))
+        .unwrap();
+        assert_eq!(
+            default.1,
+            liucast_codec::bitstream::split_annex_b(&plain.bitstream_header).unwrap()[1]
+        );
+    }
+
+    #[test]
+    fn nv12_conversion_honors_color_space() {
+        let pixels = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 128],
+            [0, 0, 255, 0],
+            [255, 255, 255, 255],
+        ];
+        let frame = test_frame(PixelFormat::Rgba8, 2, 2, 8, pixels.concat());
+        let bt709 =
+            frame_to_nv12_with_color(&frame, 2, 2, ColorSpace::BT709_LIMITED, PixelEffects::NONE)
+                .unwrap();
+        let full =
+            frame_to_nv12_with_color(&frame, 2, 2, ColorSpace::BT709_FULL, PixelEffects::NONE)
+                .unwrap();
+        let bt2020 =
+            frame_to_nv12_with_color(&frame, 2, 2, ColorSpace::BT2020_LIMITED, PixelEffects::NONE)
+                .unwrap();
+        assert_eq!(bt709, vec![63, 172, 32, 235, 128, 128]);
+        assert_ne!(bt709, full, "full range must differ from studio range");
+        assert_ne!(bt709, bt2020, "BT.2020 matrix must differ from BT.709");
+        // BT.709 limited dispatch still matches the historical 2-arg wrapper.
+        assert_eq!(bt709, frame_to_nv12(&frame, 2, 2).unwrap());
+        // BT.2020 full-range conversion agrees with the portable reference.
+        let mut expected = vec![0_u8; 6];
+        let layout = liucast_video::nv12::rgba_to_nv12_portable(
+            &frame,
+            &ColorSpace::BT2020_FULL.coefficients(),
+            PixelEffects::NONE,
+            &mut expected,
+        )
+        .unwrap();
+        assert_eq!(layout.total, 6);
+        assert_eq!(
+            frame_to_nv12_with_color(&frame, 2, 2, ColorSpace::BT2020_FULL, PixelEffects::NONE)
+                .unwrap(),
+            expected
+        );
+        // Fused dither/noise effects change the converted plane while the
+        // NONE path stays bit-identical to the historical kernels.
+        let dithered = frame_to_nv12_with_color(
+            &frame,
+            2,
+            2,
+            ColorSpace::BT709_LIMITED,
+            PixelEffects::NONE.with_dither(liucast_video::BayerSize::S4),
+        )
+        .unwrap();
+        assert_eq!(dithered.len(), bt709.len());
+        assert_ne!(
+            dithered, bt709,
+            "Bayer dithering must perturb the NV12 output"
+        );
+        // The fused path agrees with the portable reference for the same
+        // color space and effects.
+        let mut reference = vec![0_u8; 6];
+        liucast_video::nv12::rgba_to_nv12_portable(
+            &frame,
+            &ColorSpace::BT709_LIMITED.coefficients(),
+            PixelEffects::NONE.with_dither(liucast_video::BayerSize::S4),
+            &mut reference,
+        )
+        .unwrap();
+        assert_eq!(dithered, reference);
+    }
+
+    #[test]
+    fn color_code_points_map_every_space_and_transfer() {
+        assert_eq!(
+            color_code_points(ColorInfo::default()),
+            liucast_codec::color::VideoColorInfo::BT709_LIMITED
+        );
+        assert_eq!(
+            color_code_points(ColorInfo::new(ColorSpace::BT709_FULL)),
+            liucast_codec::color::VideoColorInfo::BT709_FULL
+        );
+        assert_eq!(
+            color_code_points(
+                ColorInfo::new(ColorSpace::BT2020_LIMITED).with_transfer(TransferFunction::Pq)
+            ),
+            liucast_codec::color::VideoColorInfo::BT2020_PQ_LIMITED
+        );
+        assert_eq!(
+            color_code_points(
+                ColorInfo::new(ColorSpace::BT2020_LIMITED).with_transfer(TransferFunction::Hlg)
+            ),
+            liucast_codec::color::VideoColorInfo::BT2020_HLG_LIMITED
         );
     }
 

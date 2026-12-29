@@ -232,9 +232,10 @@ impl AxisTable {
 }
 
 pub(crate) fn ensure_rgba(frame: &RawVideoFrame) -> Result<(), VideoError> {
-    match frame.format {
-        PixelFormat::Rgba8 | PixelFormat::Bgra8 => Ok(()),
-        other => Err(VideoError::UnsupportedFormat(other)),
+    if frame.format.is_4byte() {
+        Ok(())
+    } else {
+        Err(VideoError::UnsupportedFormat(frame.format))
     }
 }
 

@@ -4,11 +4,11 @@ use liucast_graph::{
     OutputNodeKind, PortKind, WidgetNodeKind, NODE_HEIGHT, NODE_WIDTH,
 };
 use liucast_ui_core::{
-    bayer_label, codec_label, color_label, colorspace_label, format_label, range_label,
-    scale_label, AudioChannel, ChromeState, ConfigState, ConfigTarget, InspectorControl,
-    InspectorControlKind, LeftTab, NodeInspector, NodeParams, PaletteCategory, PreviewSlot,
-    PreviewSource, RecentTopic, UiModuleKind, UiModuleState, ViewMode, CANVAS_LANDSCAPE,
-    CANVAS_PORTRAIT,
+    bayer_label, codec_label, color_label, colorspace_label, format_label, lut_order_label,
+    lut_space_label, range_label, scale_label, transfer_label, AudioChannel, ChromeState,
+    ConfigState, ConfigTarget, InspectorControl, InspectorControlKind, LeftTab, NodeInspector,
+    NodeParams, PaletteCategory, PreviewSlot, PreviewSource, RecentTopic, UiModuleKind,
+    UiModuleState, ViewMode, CANVAS_LANDSCAPE, CANVAS_PORTRAIT,
 };
 use liucast_widget::{CanvasSpec, Widget, WidgetKind};
 
@@ -153,6 +153,8 @@ const DARK: u32 = 0x0000_0000;
 const NAVY: u32 = 0x0000_0080;
 const RED: u32 = 0x00a0_0000;
 const GREEN: u32 = 0x0000_6000;
+const CYAN: u32 = 0x0000_9090;
+const YELLOW: u32 = 0x00d0_c020;
 const CANVAS_BG: u32 = 0x0018_2028;
 const MOCK_TEXT: u32 = 0x00e6_f0c8;
 
@@ -254,7 +256,7 @@ const PALETTE_H_COMPACT: i32 = 26;
 const PALETTE_STEP_COMPACT: i32 = 30;
 
 /// Short labels of the `NODOS:` grid (capture, filter and output kinds).
-const NODE_PALETTE: [(NodeKind, &str); 16] = [
+const NODE_PALETTE: [(NodeKind, &str); 18] = [
     (NodeKind::Capture(CaptureNodeKind::WaylandPortal), "WAYLAND"),
     (NodeKind::Capture(CaptureNodeKind::PipeWire), "PIPEWIRE"),
     (NodeKind::Capture(CaptureNodeKind::DrmKms), "DRM"),
@@ -265,6 +267,8 @@ const NODE_PALETTE: [(NodeKind, &str); 16] = [
     (NodeKind::Capture(CaptureNodeKind::AlsaAudio), "ALSA"),
     (NodeKind::Filter(FilterKind::ColorDitherNoise), "COLOR"),
     (NodeKind::Filter(FilterKind::AudioMix), "MEZCLA"),
+    (NodeKind::Filter(FilterKind::Lut), "LUT"),
+    (NodeKind::Filter(FilterKind::ChromaKey), "KEY"),
     (NodeKind::Output(OutputNodeKind::Mkv), "MKV"),
     (NodeKind::Output(OutputNodeKind::Fmp4), "FMP4"),
     (NodeKind::Output(OutputNodeKind::Twitch), "TWITCH"),
@@ -2514,6 +2518,24 @@ fn inspector_row_value(params: &NodeParams, control: InspectorControl) -> String
         C::Bayer => bayer_label(params.bayer).into(),
         C::Noise => onoff(params.noise),
         C::NoiseIntensity => format!("{}%", params.noise_intensity),
+        C::Transfer => transfer_label(params.transfer).into(),
+        C::LutFile => params.lut_file.clone(),
+        C::LutIntensity => format!("{}%", params.lut_intensity),
+        C::LutSpaceIn => lut_space_label(params.lut_space_in).into(),
+        C::LutSpaceOut => lut_space_label(params.lut_space_out).into(),
+        C::LutOrder => lut_order_label(params.lut_order).into(),
+        C::LutTetra => onoff(params.lut_tetrahedral),
+        C::LutCompare => onoff(params.lut_compare),
+        C::KeyColor => params.key_color.clone(),
+        C::KeySimilarity => format!("{}%", params.key_similarity),
+        C::KeySmoothness => format!("{}%", params.key_smoothness),
+        C::KeySpill => format!("{}%", params.key_spill),
+        C::KeyLumaPreserve => format!("{}%", params.key_luma_preserve),
+        C::KeyClipBlack => format!("{}", params.key_clip_black),
+        C::KeyClipWhite => format!("{}", params.key_clip_white),
+        C::KeyMaskView => onoff(params.key_mask_view),
+        C::LumaKey => onoff(params.luma_key),
+        C::LumaThreshold => format!("{}%", params.luma_threshold),
         C::PosX => format!("{}%", params.pos_x),
         C::PosY => format!("{}%", params.pos_y),
         C::SizeW => format!("{}%", params.size_w),
@@ -3952,6 +3974,26 @@ fn draw_node_thumbnail(
                     }
                 }
             }
+        }
+        NodeKind::Filter(FilterKind::Lut) => {
+            // Ramp of dithered colour cells: dark blue -> cyan -> yellow.
+            const RAMP: [u32; 3] = [NAVY, CYAN, YELLOW];
+            rectangle(pixels, width, height, x, y, 12, 10, DARK);
+            for cell_x in 0..6i32 {
+                let color = RAMP[(cell_x / 2) as usize];
+                rectangle(pixels, width, height, x + cell_x * 2, y + 1, 2, 8, color);
+                if cell_x & 1 == 0 {
+                    rectangle(pixels, width, height, x + cell_x * 2, y + 1, 1, 8, DARK);
+                }
+            }
+            outline(pixels, width, height, x, y, 12, 10, LIGHT);
+        }
+        NodeKind::Filter(FilterKind::ChromaKey) => {
+            // Green plate with a keyed-out silhouette (dithered cutout).
+            rectangle(pixels, width, height, x, y, 12, 10, GREEN);
+            outline(pixels, width, height, x, y, 12, 10, LIGHT);
+            rectangle(pixels, width, height, x + 4, y + 3, 4, 5, DARK);
+            rectangle(pixels, width, height, x + 5, y + 5, 2, 3, LIGHT);
         }
         NodeKind::Widget(WidgetNodeKind::Camera) => {
             rectangle(pixels, width, height, x, y, 12, 10, CANVAS_BG);

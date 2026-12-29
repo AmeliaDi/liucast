@@ -105,8 +105,13 @@ impl PortCodec {
 pub enum VideoLayout {
     Rgba8,
     Bgra8,
+    /// Packed 8-bit opaque layout with a padding byte (alpha ignored).
+    Bgrx8,
+    Rgbx8,
     Nv12,
     Yuv420p,
+    /// 10-bit semi-planar (4:2:0, P010), carried as little-endian `u16`.
+    P010,
 }
 
 impl VideoLayout {
@@ -114,9 +119,27 @@ impl VideoLayout {
         match self {
             Self::Rgba8 => "RGBA8",
             Self::Bgra8 => "BGRA8",
+            Self::Bgrx8 => "BGRX8",
+            Self::Rgbx8 => "RGBX8",
             Self::Nv12 => "NV12",
             Self::Yuv420p => "YUV420P",
+            Self::P010 => "P010",
         }
+    }
+
+    /// True for the packed 4-byte layouts (alpha or padding byte).
+    pub const fn is_4byte(self) -> bool {
+        matches!(self, Self::Rgba8 | Self::Bgra8 | Self::Bgrx8 | Self::Rgbx8)
+    }
+
+    /// True for layouts whose 4th byte is padding instead of alpha.
+    pub const fn has_padding_byte(self) -> bool {
+        matches!(self, Self::Bgrx8 | Self::Rgbx8)
+    }
+
+    /// True for 10-bit layouts.
+    pub const fn is_10bit(self) -> bool {
+        matches!(self, Self::P010)
     }
 }
 
@@ -177,8 +200,15 @@ pub enum Conversion {
     Identity,
     RgbaToBgra,
     BgraToRgba,
+    BgrxToBgra,
+    RgbxToRgba,
     RgbaToNv12,
     BgraToNv12,
+    RgbaToP010,
+    BgraToP010,
+    BgrxToP010,
+    RgbxToP010,
+    P010ToNv12,
     Pcm16ToMixBus,
     PcmF32ToMixBus,
     MixBusToPcm16,
@@ -190,8 +220,15 @@ impl Conversion {
             Self::Identity => "IDENTIDAD",
             Self::RgbaToBgra => "RGBA->BGRA",
             Self::BgraToRgba => "BGRA->RGBA",
+            Self::BgrxToBgra => "BGRX->BGRA",
+            Self::RgbxToRgba => "RGBX->RGBA",
             Self::RgbaToNv12 => "RGBA->NV12",
             Self::BgraToNv12 => "BGRA->NV12",
+            Self::RgbaToP010 => "RGBA->P010",
+            Self::BgraToP010 => "BGRA->P010",
+            Self::BgrxToP010 => "BGRX->P010",
+            Self::RgbxToP010 => "RGBX->P010",
+            Self::P010ToNv12 => "P010->NV12",
             Self::Pcm16ToMixBus => "PCM16->MEZCLA",
             Self::PcmF32ToMixBus => "PCM32->MEZCLA",
             Self::MixBusToPcm16 => "MEZCLA->PCM16",
@@ -204,8 +241,14 @@ impl Conversion {
     pub const fn media_path_es(self) -> &'static str {
         match self {
             Self::Identity => "copia directa (mismo layout)",
-            Self::RgbaToBgra | Self::BgraToRgba => "liucast-video (permuta de canales)",
+            Self::RgbaToBgra | Self::BgraToRgba | Self::BgrxToBgra | Self::RgbxToRgba => {
+                "liucast-video (permuta de canales)"
+            }
             Self::RgbaToNv12 | Self::BgraToNv12 => "liucast-video::rgba_to_nv12",
+            Self::RgbaToP010 | Self::BgraToP010 | Self::BgrxToP010 | Self::RgbxToP010 => {
+                "liucast-video::pixel::rgba_to_p010"
+            }
+            Self::P010ToNv12 => "liucast-video::pixel::p010_to_nv12",
             Self::Pcm16ToMixBus | Self::PcmF32ToMixBus | Self::MixBusToPcm16 => {
                 "liucast-audio::AudioMixer"
             }
@@ -216,9 +259,14 @@ impl Conversion {
     pub const fn cost_class(self) -> u8 {
         match self {
             Self::Identity => 0,
-            Self::RgbaToBgra | Self::BgraToRgba => 1,
+            Self::RgbaToBgra | Self::BgraToRgba | Self::BgrxToBgra | Self::RgbxToRgba => 1,
             Self::RgbaToNv12
             | Self::BgraToNv12
+            | Self::RgbaToP010
+            | Self::BgraToP010
+            | Self::BgrxToP010
+            | Self::RgbxToP010
+            | Self::P010ToNv12
             | Self::Pcm16ToMixBus
             | Self::PcmF32ToMixBus
             | Self::MixBusToPcm16 => 2,
@@ -250,6 +298,41 @@ pub const DECLARED_CONVERSIONS: &[(PortPayload, PortPayload, Conversion)] = &[
         PortPayload::VideoFrame(VideoLayout::Bgra8),
         PortPayload::VideoFrame(VideoLayout::Nv12),
         Conversion::BgraToNv12,
+    ),
+    (
+        PortPayload::VideoFrame(VideoLayout::Bgrx8),
+        PortPayload::VideoFrame(VideoLayout::Bgra8),
+        Conversion::BgrxToBgra,
+    ),
+    (
+        PortPayload::VideoFrame(VideoLayout::Rgbx8),
+        PortPayload::VideoFrame(VideoLayout::Rgba8),
+        Conversion::RgbxToRgba,
+    ),
+    (
+        PortPayload::VideoFrame(VideoLayout::Rgba8),
+        PortPayload::VideoFrame(VideoLayout::P010),
+        Conversion::RgbaToP010,
+    ),
+    (
+        PortPayload::VideoFrame(VideoLayout::Bgra8),
+        PortPayload::VideoFrame(VideoLayout::P010),
+        Conversion::BgraToP010,
+    ),
+    (
+        PortPayload::VideoFrame(VideoLayout::Bgrx8),
+        PortPayload::VideoFrame(VideoLayout::P010),
+        Conversion::BgrxToP010,
+    ),
+    (
+        PortPayload::VideoFrame(VideoLayout::Rgbx8),
+        PortPayload::VideoFrame(VideoLayout::P010),
+        Conversion::RgbxToP010,
+    ),
+    (
+        PortPayload::VideoFrame(VideoLayout::P010),
+        PortPayload::VideoFrame(VideoLayout::Nv12),
+        Conversion::P010ToNv12,
     ),
     (
         PortPayload::AudioPcm(PcmLayout::S16Le),
@@ -538,13 +621,24 @@ impl CaptureNodeKind {
 pub enum FilterKind {
     ColorDitherNoise,
     AudioMix,
+    Lut,
+    ChromaKey,
 }
 
 impl FilterKind {
+    pub const ALL: [Self; 4] = [
+        Self::ColorDitherNoise,
+        Self::AudioMix,
+        Self::Lut,
+        Self::ChromaKey,
+    ];
+
     pub const fn label_es(self) -> &'static str {
         match self {
             Self::ColorDitherNoise => "COLOR/TRAMA",
             Self::AudioMix => "MEZCLA AUDIO",
+            Self::Lut => "LUT",
+            Self::ChromaKey => "CHROMA KEY",
         }
     }
 
@@ -552,6 +646,8 @@ impl FilterKind {
         match self {
             Self::ColorDitherNoise => "color-dither-noise",
             Self::AudioMix => "audio-mix",
+            Self::Lut => "lut",
+            Self::ChromaKey => "chroma-key",
         }
     }
 }
@@ -700,7 +796,9 @@ impl NodeKind {
             Self::Capture(CaptureNodeKind::AlsaAudio) => (NO_PORTS, AUDIO_PCM_OUT),
             Self::Capture(CaptureNodeKind::SyntheticVideo) => (NO_PORTS, VIDEO_RGBA_OUT),
             Self::Capture(_) => (NO_PORTS, VIDEO_BGRA_OUT),
-            Self::Filter(FilterKind::ColorDitherNoise) => (VIDEO_IN, VIDEO_BGRA_OUT),
+            Self::Filter(FilterKind::ColorDitherNoise)
+            | Self::Filter(FilterKind::Lut)
+            | Self::Filter(FilterKind::ChromaKey) => (VIDEO_IN, VIDEO_BGRA_OUT),
             Self::Filter(FilterKind::AudioMix) => (AUDIO_MIX_IN, AUDIO_MIX_OUT),
             Self::Widget(_) => (WIDGET_IN, WIDGET_OUT),
             Self::Output(_) => (OUTPUT_IN, NO_PORTS),
@@ -878,6 +976,8 @@ fn parse_node_kind(type_name: &str, kind: &str) -> Option<NodeKind> {
         ("capture", "alsa-audio") => Some(NodeKind::Capture(CaptureNodeKind::AlsaAudio)),
         ("filter", "color-dither-noise") => Some(NodeKind::Filter(FilterKind::ColorDitherNoise)),
         ("filter", "audio-mix") => Some(NodeKind::Filter(FilterKind::AudioMix)),
+        ("filter", "lut") => Some(NodeKind::Filter(FilterKind::Lut)),
+        ("filter", "chroma-key") => Some(NodeKind::Filter(FilterKind::ChromaKey)),
         ("widget", "camera") => Some(NodeKind::Widget(WidgetNodeKind::Camera)),
         ("widget", "text") => Some(NodeKind::Widget(WidgetNodeKind::Text)),
         ("widget", "image") => Some(NodeKind::Widget(WidgetNodeKind::Image)),
@@ -3440,8 +3540,11 @@ fn payload_key(payload: PortPayload) -> &'static str {
     match payload {
         PortPayload::VideoFrame(VideoLayout::Rgba8) => "video:rgba8",
         PortPayload::VideoFrame(VideoLayout::Bgra8) => "video:bgra8",
+        PortPayload::VideoFrame(VideoLayout::Bgrx8) => "video:bgrx8",
+        PortPayload::VideoFrame(VideoLayout::Rgbx8) => "video:rgbx8",
         PortPayload::VideoFrame(VideoLayout::Nv12) => "video:nv12",
         PortPayload::VideoFrame(VideoLayout::Yuv420p) => "video:yuv420p",
+        PortPayload::VideoFrame(VideoLayout::P010) => "video:p010",
         PortPayload::AudioPcm(PcmLayout::S16Le) => "audio:s16le",
         PortPayload::AudioPcm(PcmLayout::F32Le) => "audio:f32le",
         PortPayload::AudioPcm(PcmLayout::MixBus) => "audio:mixbus",
@@ -3454,8 +3557,11 @@ fn parse_payload_key(key: &str) -> Option<PortPayload> {
     Some(match key {
         "video:rgba8" => PortPayload::VideoFrame(VideoLayout::Rgba8),
         "video:bgra8" => PortPayload::VideoFrame(VideoLayout::Bgra8),
+        "video:bgrx8" => PortPayload::VideoFrame(VideoLayout::Bgrx8),
+        "video:rgbx8" => PortPayload::VideoFrame(VideoLayout::Rgbx8),
         "video:nv12" => PortPayload::VideoFrame(VideoLayout::Nv12),
         "video:yuv420p" => PortPayload::VideoFrame(VideoLayout::Yuv420p),
+        "video:p010" => PortPayload::VideoFrame(VideoLayout::P010),
         "audio:s16le" => PortPayload::AudioPcm(PcmLayout::S16Le),
         "audio:f32le" => PortPayload::AudioPcm(PcmLayout::F32Le),
         "audio:mixbus" => PortPayload::AudioPcm(PcmLayout::MixBus),
@@ -3921,6 +4027,48 @@ mod tests {
             .media_path_es()
             .contains("liucast-video"));
         assert_eq!(Conversion::Identity.cost_class(), 0);
+
+        // New packed/opaque and 10-bit layouts follow the same gate.
+        let bgrx = PortPayload::VideoFrame(VideoLayout::Bgrx8);
+        let rgbx = PortPayload::VideoFrame(VideoLayout::Rgbx8);
+        let p010 = PortPayload::VideoFrame(VideoLayout::P010);
+        assert_eq!(
+            declared_conversion(bgrx, bgra),
+            Some(Conversion::BgrxToBgra)
+        );
+        assert_eq!(
+            declared_conversion(rgbx, rgba),
+            Some(Conversion::RgbxToRgba)
+        );
+        assert_eq!(
+            declared_conversion(rgba, p010),
+            Some(Conversion::RgbaToP010)
+        );
+        assert_eq!(
+            declared_conversion(bgra, p010),
+            Some(Conversion::BgraToP010)
+        );
+        assert_eq!(
+            declared_conversion(bgrx, p010),
+            Some(Conversion::BgrxToP010)
+        );
+        assert_eq!(
+            declared_conversion(rgbx, p010),
+            Some(Conversion::RgbxToP010)
+        );
+        assert_eq!(
+            declared_conversion(p010, nv12),
+            Some(Conversion::P010ToNv12)
+        );
+        // P010 -> NV12 is declared one way only; NV12 -> P010 is not.
+        assert_eq!(declared_conversion(nv12, p010), None);
+        assert!(VideoLayout::P010.is_10bit());
+        assert!(VideoLayout::Bgrx8.has_padding_byte());
+        assert!(VideoLayout::Rgba8.is_4byte());
+        assert!(!VideoLayout::Nv12.is_4byte());
+        assert_eq!(VideoLayout::Bgrx8.label_es(), "BGRX8");
+        assert_eq!(VideoLayout::Rgbx8.label_es(), "RGBX8");
+        assert_eq!(VideoLayout::P010.label_es(), "P010");
 
         // Undeclared layout conversion is rejected deterministically by the
         // single compatibility gate used by connect and validate.
@@ -4969,5 +5117,92 @@ mod tests {
             assert!(node.params.is_empty());
         }
         assert_eq!(decoded.to_json().unwrap(), text);
+    }
+
+    #[test]
+    fn lut_and_chroma_key_filters_round_trip_json_and_lcg() {
+        // Filter kinds are exhaustive and stable in the wire format.
+        assert_eq!(FilterKind::ALL.len(), 4);
+        assert_eq!(FilterKind::Lut.name(), "lut");
+        assert_eq!(FilterKind::ChromaKey.name(), "chroma-key");
+        assert_eq!(FilterKind::Lut.label_es(), "LUT");
+        assert_eq!(FilterKind::ChromaKey.label_es(), "CHROMA KEY");
+        assert_eq!(
+            parse_node_kind("filter", "lut"),
+            Some(NodeKind::Filter(FilterKind::Lut))
+        );
+        assert_eq!(
+            parse_node_kind("filter", "chroma-key"),
+            Some(NodeKind::Filter(FilterKind::ChromaKey))
+        );
+        assert_eq!(
+            node_availability(NodeKind::Filter(FilterKind::Lut)),
+            NodeAvailability::Live
+        );
+        assert_eq!(
+            nominal_availability(NodeKind::Filter(FilterKind::ChromaKey)),
+            NodeAvailability::Live
+        );
+
+        let mut graph = Graph::new();
+        let synthetic = graph
+            .add_node(
+                NodeKind::Capture(CaptureNodeKind::SyntheticVideo),
+                0,
+                0,
+                None,
+            )
+            .unwrap();
+        let lut = graph
+            .add_node(NodeKind::Filter(FilterKind::Lut), 120, 0, None)
+            .unwrap();
+        let key = graph
+            .add_node(NodeKind::Filter(FilterKind::ChromaKey), 240, 0, None)
+            .unwrap();
+        graph.connect(synthetic, 0, lut, 0).unwrap();
+        graph.connect(lut, 0, key, 0).unwrap();
+        graph.validate().unwrap();
+        // Both filters keep the BGRA<->RGBA swizzle contract declared by the
+        // graph: they expose the same typed ports as COLOR/TRAMA.
+        assert_eq!(
+            NodeKind::Filter(FilterKind::Lut).ports(),
+            NodeKind::Filter(FilterKind::ColorDitherNoise).ports()
+        );
+        assert_eq!(
+            NodeKind::Filter(FilterKind::ChromaKey).ports(),
+            NodeKind::Filter(FilterKind::ColorDitherNoise).ports()
+        );
+
+        // Params survive JSON and `.lcg` without changing legacy shape.
+        graph
+            .set_node_param(lut, "lut_file", "studio.cube")
+            .unwrap();
+        graph.set_node_param(lut, "lut_intensity", "80").unwrap();
+        graph.set_node_param(key, "key_color", "#00B140").unwrap();
+        graph.set_node_param(key, "key_mask_view", "true").unwrap();
+        let json = graph.to_json().unwrap();
+        let from_json = Graph::from_json(&json).unwrap();
+        assert_eq!(from_json.node_param(lut, "lut_file"), Some("studio.cube"));
+        assert_eq!(from_json.node_param(lut, "lut_intensity"), Some("80"));
+        assert_eq!(from_json.node_param(key, "key_color"), Some("#00B140"));
+        assert_eq!(from_json.node_param(key, "key_mask_view"), Some("true"));
+        assert_eq!(from_json.to_json().unwrap(), json);
+        let lcg = graph.to_lcg().unwrap();
+        let from_lcg = Graph::from_lcg(&lcg).unwrap();
+        assert_eq!(from_lcg.node_param(key, "key_color"), Some("#00B140"));
+        assert_eq!(
+            from_lcg.node(key).map(|node| node.kind),
+            Some(NodeKind::Filter(FilterKind::ChromaKey))
+        );
+
+        // Payload keys are stable for the new video layouts.
+        for (payload, key) in [
+            (PortPayload::VideoFrame(VideoLayout::Bgrx8), "video:bgrx8"),
+            (PortPayload::VideoFrame(VideoLayout::Rgbx8), "video:rgbx8"),
+            (PortPayload::VideoFrame(VideoLayout::P010), "video:p010"),
+        ] {
+            assert_eq!(payload_key(payload), key);
+            assert_eq!(parse_payload_key(key), Some(payload));
+        }
     }
 }

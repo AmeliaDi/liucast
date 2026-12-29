@@ -264,7 +264,7 @@ impl Compositor {
     ) -> Result<(), VideoError> {
         // Validate overlays before touching pixels so an error leaves the
         // previous composed frame intact.
-        if !matches!(source.format, PixelFormat::Rgba8 | PixelFormat::Bgra8) {
+        if !source.format.is_4byte() {
             return Err(VideoError::UnsupportedFormat(source.format));
         }
         for overlay in overlays {
@@ -334,7 +334,7 @@ pub fn compose_rgba(
     overlays: &[Overlay],
 ) -> Result<RawVideoFrame, VideoError> {
     validate_config(&config)?;
-    if !matches!(source.format, PixelFormat::Rgba8 | PixelFormat::Bgra8) {
+    if !source.format.is_4byte() {
         return Err(VideoError::UnsupportedFormat(source.format));
     }
     validate_frame(source)?;

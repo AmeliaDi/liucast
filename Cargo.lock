@@ -102,6 +102,7 @@ version = "0.2.0"
 dependencies = [
  "liucast-codec",
  "liucast-log",
+ "liucast-video",
 ]
 
 [[package]]

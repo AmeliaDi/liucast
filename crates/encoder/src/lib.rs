@@ -98,6 +98,15 @@ pub struct EncoderSettings {
     pub keyframe_interval: u32,
     pub max_b_frames: u8,
     pub low_latency: bool,
+    /// Color space and transfer metadata forwarded to the encoder's parameter
+    /// sets (VUI/AV1 `color_config`) and to the RGB->NV12 conversion. `None`
+    /// means the historical BT.709 studio-range default.
+    pub color: Option<liucast_video::ColorInfo>,
+    /// Ordered Bayer dither and switchable subtle noise applied during the
+    /// RGB->NV12 conversion (bit-identical to `liucast-video`'s plane pass,
+    /// fused into the SIMD converter instead of a second full-frame pass).
+    /// `PixelEffects::NONE` disables both.
+    pub effects: liucast_video::PixelEffects,
 }
 
 impl EncoderSettings {
@@ -113,6 +122,8 @@ impl EncoderSettings {
             keyframe_interval: 60,
             max_b_frames: 0,
             low_latency: true,
+            color: None,
+            effects: liucast_video::PixelEffects::NONE,
         }
     }
 

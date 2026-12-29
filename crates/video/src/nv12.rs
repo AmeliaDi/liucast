@@ -24,7 +24,7 @@
 //! arithmetic and therefore identical between the portable path and the SIMD
 //! kernels.
 
-use liucast_codec::{PixelFormat, RawVideoFrame};
+use liucast_codec::RawVideoFrame;
 
 use crate::color::YuvCoefficients;
 use crate::dither::{bayer_offset_q16, noise_delta};
@@ -42,9 +42,8 @@ pub struct Nv12Layout {
 
 /// Validates that `frame` can be packed to NV12 and returns the geometry.
 pub fn nv12_layout(frame: &RawVideoFrame) -> Result<Nv12Layout, VideoError> {
-    match frame.format {
-        PixelFormat::Rgba8 | PixelFormat::Bgra8 => {}
-        other => return Err(VideoError::UnsupportedFormat(other)),
+    if !frame.format.is_4byte() {
+        return Err(VideoError::UnsupportedFormat(frame.format));
     }
     validate_frame(frame)?;
     let width = frame.width as usize;
@@ -77,7 +76,7 @@ pub fn nv12_layout(frame: &RawVideoFrame) -> Result<Nv12Layout, VideoError> {
 pub(crate) fn pixel_rgb(frame: &RawVideoFrame, x: usize, y: usize) -> (u8, u8, u8) {
     let offset = y * frame.stride + x * 4;
     let pixel = &frame.data[offset..offset + 4];
-    if frame.format == PixelFormat::Bgra8 {
+    if frame.format.is_blue_first() {
         (pixel[2], pixel[1], pixel[0])
     } else {
         (pixel[0], pixel[1], pixel[2])
@@ -234,6 +233,7 @@ mod tests {
     use super::*;
     use crate::color::ColorSpace;
     use crate::dither::{BayerSize, NoiseConfig, PixelEffects};
+    use liucast_codec::PixelFormat;
 
     fn frame(width: u32, height: u32, format: PixelFormat, extra: usize) -> RawVideoFrame {
         let stride = width as usize * 4 + extra;

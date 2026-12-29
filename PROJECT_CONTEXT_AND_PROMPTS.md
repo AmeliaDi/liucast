@@ -5,15 +5,19 @@
 > contrasta con los manifiestos, el código fuente y las salidas de verificación,
 > y añade la bitácora y las plantillas de continuidad.
 >
-> **Nota de actualización (v0.2.0, 2026-12-28):** las cifras de esta auditoría
+> **Nota de actualización (fase 45, 2026-12-29):** las cifras de esta auditoría
 > (25 crates, 47 `.rs`, versión `0.1.0`, ausencia de `.git`/CHANGELOG) describen
 > el estado en la fecha de auditoría. Estado vigente: workspace `0.2.0` con
-> **30 crates**, 118 `.rs`, 527 atributos `#[test]`, 73 marcadores
-> `TODO(opt-hw)` en `crates/*.rs`, paquetes Blood `core`/`probe`/`probe-win`,
-> release `v0.2.0` publicado, web en `web/` (dominio `liucast.lol`) y
-> documentación (`HANDOFF_OPT.md`, `BITACORA_PROMPTS_Y_CAMBIOS.md`,
-> `CHANGELOG.md`, este archivo) en la raíz de `liucast/`. Para el estado actual
-> prevalecen `HANDOFF_OPT.md` y `BITACORA_PROMPTS_Y_CAMBIOS.md`.
+> **30 crates**, 122 `.rs`, 619 atributos `#[test]` (603 passed + 12 ignored en
+> CI simulada de la fase 45), 85 marcadores `TODO(opt-hw)` en `crates/*.rs`,
+> paquetes Blood `core`/`probe`/`probe-win`, release `v0.2.0` publicado, web en
+> `web/` (dominio `liucast.lol`) y documentación (`HANDOFF_OPT.md`,
+> `BITACORA_PROMPTS_Y_CAMBIOS.md`, `CHANGELOG.md`, este archivo) en la raíz de
+> `liucast/`. La fase 45 añade LUT 1D/3D `.cube`, chroma/luma key, espacios de
+> color BT.709/BT.2020 con transferencia SDR/PQ/HLG etiquetada, `PixelFormat::P010`
+> (contrato) y la `FilterChain` de `record-live` (flags CLI + nodos del grafo).
+> Para el estado actual prevalecen `HANDOFF_OPT.md` y
+> `BITACORA_PROMPTS_Y_CAMBIOS.md`.
 
 ## 0. Método, alcance y convenciones
 

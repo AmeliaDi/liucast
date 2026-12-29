@@ -2,18 +2,30 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::bitstream::{annexb_from_nal, escape_rbsp, obu, split_annex_b, BitWriter};
+use crate::color::VideoColorInfo;
 use crate::{
     ChromaSubsampling, Codec, CodecConfig, CodecError, VideoCodec, VideoParameters, VideoProfile,
 };
 
 pub fn video_config(parameters: VideoParameters) -> Result<CodecConfig, CodecError> {
+    video_config_with_color(parameters, VideoColorInfo::default())
+}
+
+/// Builds the complete `CodecConfig` (codec private + bitstream header) for
+/// `parameters`, tagging the parameter sets with `color` (VUI / AV1
+/// `color_config`). The default [`VideoColorInfo::BT709_LIMITED`] reproduces the
+/// historical bytes exactly.
+pub fn video_config_with_color(
+    parameters: VideoParameters,
+    color: VideoColorInfo,
+) -> Result<CodecConfig, CodecError> {
     // TODO(opt-hw): parameter-set generation is bit-oriented and mostly cold.
     // Keep it scalar unless profiling shows header churn; prefer byte-aligned
     // SIMD Exp-Golomb writers only if the target supports them with a fallback.
     match parameters.codec {
-        VideoCodec::H264 => h264_config(parameters),
-        VideoCodec::H265 => h265_config(parameters),
-        VideoCodec::Av1 => av1_config(parameters),
+        VideoCodec::H264 => h264_config_with_color(parameters, color),
+        VideoCodec::H265 => h265_config_with_color(parameters, color),
+        VideoCodec::Av1 => av1_config_with_color(parameters, color),
         VideoCodec::Vp9 => vp9_config(parameters),
         VideoCodec::RawRgba => Ok(CodecConfig {
             codec: Codec::Video(VideoCodec::RawRgba),
@@ -42,6 +54,13 @@ fn validate_video(parameters: &VideoParameters) -> Result<(), CodecError> {
 }
 
 pub fn h264_config(parameters: VideoParameters) -> Result<CodecConfig, CodecError> {
+    h264_config_with_color(parameters, VideoColorInfo::default())
+}
+
+pub fn h264_config_with_color(
+    parameters: VideoParameters,
+    color: VideoColorInfo,
+) -> Result<CodecConfig, CodecError> {
     validate_video(&parameters)?;
     if parameters.chroma == ChromaSubsampling::Yuv420
         && (!parameters.width.is_multiple_of(2) || !parameters.height.is_multiple_of(2))
@@ -57,7 +76,7 @@ pub fn h264_config(parameters: VideoParameters) -> Result<CodecConfig, CodecErro
     if parameters.level > 255 {
         return Err(CodecError::Invalid("H.264 level does not fit in a byte"));
     }
-    let sps_rbsp = h264_sps(&parameters, profile_idc, compatibility)?;
+    let sps_rbsp = h264_sps(&parameters, profile_idc, compatibility, color)?;
     let pps_rbsp = h264_pps(parameters.profile);
     let sps_nal = h264_nal(0x67, &sps_rbsp);
     let pps_nal = h264_nal(0x68, &pps_rbsp);
@@ -255,6 +274,7 @@ fn h264_sps(
     parameters: &VideoParameters,
     profile_idc: u8,
     compatibility: u8,
+    color: VideoColorInfo,
 ) -> Result<Vec<u8>, CodecError> {
     let mut writer = BitWriter::new();
     writer.write_bits(profile_idc as u64, 8);
@@ -330,7 +350,35 @@ fn h264_sps(
         writer.write_ue(0);
         writer.write_ue(crop_bottom);
     }
-    writer.write_bit(false); // vui_parameters_present_flag
+    // Default BT.709 studio-range config keeps `vui_parameters_present_flag`
+    // false so historical bytes are unchanged; anything else emits a VUI
+    // carrying `video_signal_type` + `colour_description` + timing.
+    if color.is_bt709_limited() {
+        writer.write_bit(false); // vui_parameters_present_flag
+    } else {
+        writer.write_bit(true); // vui_parameters_present_flag
+        writer.write_bit(false); // aspect_ratio_info_present_flag
+        writer.write_bit(false); // overscan_info_present_flag
+        writer.write_bit(true); // video_signal_type_present_flag
+        writer.write_bits(5, 3); // video_format: unspecified
+        writer.write_bit(color.full_range); // video_full_range_flag
+        writer.write_bit(true); // colour_description_present_flag
+        writer.write_bits(u64::from(color.primaries), 8);
+        writer.write_bits(u64::from(color.transfer), 8);
+        writer.write_bits(u64::from(color.matrix), 8);
+        writer.write_bit(false); // chroma_loc_info_present_flag
+        writer.write_bit(true); // timing_info_present_flag
+        writer.write_bits(u64::from(parameters.frame_rate.denominator), 32);
+        writer.write_bits(
+            u64::from(parameters.frame_rate.numerator).saturating_mul(2),
+            32,
+        );
+        writer.write_bit(true); // fixed_frame_rate_flag
+        writer.write_bit(false); // nal_hrd_parameters_present_flag
+        writer.write_bit(false); // vcl_hrd_parameters_present_flag
+        writer.write_bit(false); // pic_struct_present_flag
+        writer.write_bit(false); // bitstream_restriction_flag
+    }
     Ok(writer.finish_rbsp())
 }
 
@@ -355,6 +403,13 @@ fn h264_pps(profile: VideoProfile) -> Vec<u8> {
 }
 
 pub fn h265_config(parameters: VideoParameters) -> Result<CodecConfig, CodecError> {
+    h265_config_with_color(parameters, VideoColorInfo::default())
+}
+
+pub fn h265_config_with_color(
+    parameters: VideoParameters,
+    color: VideoColorInfo,
+) -> Result<CodecConfig, CodecError> {
     validate_video(&parameters)?;
     if parameters.chroma == ChromaSubsampling::Yuv420
         && (!parameters.width.is_multiple_of(2) || !parameters.height.is_multiple_of(2))
@@ -373,7 +428,7 @@ pub fn h265_config(parameters: VideoParameters) -> Result<CodecConfig, CodecErro
     parameters.bit_depth = bit_depth;
 
     let vps_rbsp = h265_vps(&parameters, profile_idc);
-    let sps_rbsp = h265_sps(&parameters, profile_idc)?;
+    let sps_rbsp = h265_sps(&parameters, profile_idc, color)?;
     let pps_rbsp = h265_pps();
     let vps_nal = hevc_nal(32, &vps_rbsp);
     let sps_nal = hevc_nal(33, &sps_rbsp);
@@ -476,7 +531,11 @@ fn h265_vps(parameters: &VideoParameters, profile_idc: u8) -> Vec<u8> {
     writer.finish_rbsp()
 }
 
-fn h265_sps(parameters: &VideoParameters, profile_idc: u8) -> Result<Vec<u8>, CodecError> {
+fn h265_sps(
+    parameters: &VideoParameters,
+    profile_idc: u8,
+    color: VideoColorInfo,
+) -> Result<Vec<u8>, CodecError> {
     let mut writer = BitWriter::new();
     writer.write_bits(0, 4);
     writer.write_bits(0, 3);
@@ -535,11 +594,22 @@ fn h265_sps(parameters: &VideoParameters, profile_idc: u8) -> Result<Vec<u8>, Co
     writer.write_bit(false); // long_term_ref_pics_present_flag
     writer.write_bit(false); // sps_temporal_mvp_enabled_flag
     writer.write_bit(true); // strong_intra_smoothing_enabled_flag
-                            // VUI: timing info only, matching VAEncSequenceParameterBufferHEVC.
+                            // VUI: timing info, matching VAEncSequenceParameterBufferHEVC, plus colour
+                            // description when it diverges from the BT.709 studio-range default.
     writer.write_bit(true); // vui_parameters_present_flag
     writer.write_bit(false); // aspect_ratio_info_present_flag
     writer.write_bit(false); // overscan_info_present_flag
-    writer.write_bit(false); // video_signal_type_present_flag
+    if color.is_bt709_limited() {
+        writer.write_bit(false); // video_signal_type_present_flag
+    } else {
+        writer.write_bit(true); // video_signal_type_present_flag
+        writer.write_bits(5, 3); // video_format: unspecified
+        writer.write_bit(color.full_range); // video_full_range_flag
+        writer.write_bit(true); // colour_description_present_flag
+        writer.write_bits(u64::from(color.primaries), 8);
+        writer.write_bits(u64::from(color.transfer), 8);
+        writer.write_bits(u64::from(color.matrix), 8);
+    }
     writer.write_bit(false); // chroma_loc_info_present_flag
     writer.write_bit(false); // neutral_chroma_indication_flag
     writer.write_bit(false); // field_seq_flag
@@ -588,6 +658,13 @@ fn h265_pps() -> Vec<u8> {
 }
 
 pub fn av1_config(parameters: VideoParameters) -> Result<CodecConfig, CodecError> {
+    av1_config_with_color(parameters, VideoColorInfo::default())
+}
+
+pub fn av1_config_with_color(
+    parameters: VideoParameters,
+    color: VideoColorInfo,
+) -> Result<CodecConfig, CodecError> {
     validate_video(&parameters)?;
     if parameters.level > 31 {
         return Err(CodecError::Invalid("AV1 seq_level_idx must be <= 31"));
@@ -598,7 +675,7 @@ pub fn av1_config(parameters: VideoParameters) -> Result<CodecConfig, CodecError
         VideoProfile::Av1Professional => 2,
         _ => return Err(CodecError::Invalid("profile is not AV1")),
     };
-    let sequence_header = av1_sequence_header(&parameters, profile);
+    let sequence_header = av1_sequence_header(&parameters, profile, color);
     let obu_header = obu(1, &sequence_header)?;
 
     let high_bitdepth = u8::from(parameters.bit_depth > 8);
@@ -631,7 +708,11 @@ pub fn av1_config(parameters: VideoParameters) -> Result<CodecConfig, CodecError
     })
 }
 
-fn av1_sequence_header(parameters: &VideoParameters, profile: u8) -> Vec<u8> {
+fn av1_sequence_header(
+    parameters: &VideoParameters,
+    profile: u8,
+    color: VideoColorInfo,
+) -> Vec<u8> {
     let mut writer = BitWriter::new();
     writer.write_bits(profile as u64, 3);
     writer.write_bit(false); // still_picture
@@ -641,7 +722,9 @@ fn av1_sequence_header(parameters: &VideoParameters, profile: u8) -> Vec<u8> {
     writer.write_bits(0, 5); // operating_points_cnt_minus_1
     writer.write_bits(0, 12); // operating_point_idc[0]
     writer.write_bits(parameters.level as u64, 5);
-    if parameters.level > 2 {
+    // AV1 spec 5.5.1: seq_tier is present for operating points with
+    // seq_level_idx > 7 (level 4.0 and above).
+    if parameters.level > 7 {
         writer.write_bit(false); // seq_tier[0]
     }
     writer.write_bits(15, 4); // frame_width_bits_minus_1
@@ -662,8 +745,13 @@ fn av1_sequence_header(parameters: &VideoParameters, profile: u8) -> Vec<u8> {
     writer.write_bit(true); // seq_choose_screen_content_tools
     writer.write_bit(true); // seq_choose_integer_mv
     writer.write_bits(7, 3); // order_hint_bits_minus_1
+                             // Frame-level tools declared by the sequence header (spec 5.5.1 order).
+    writer.write_bit(false); // enable_superres
+    writer.write_bit(false); // enable_cdef
+    writer.write_bit(false); // enable_restoration
 
-    // color_config() for 8/10-bit, BT.709, limited range.
+    // color_config() for 8/10-bit; colour description follows the requested
+    // metadata (BT.709 limited by default).
     writer.write_bit(parameters.bit_depth > 8);
     if profile == 2 && parameters.bit_depth > 8 {
         writer.write_bit(parameters.bit_depth == 12);
@@ -673,10 +761,21 @@ fn av1_sequence_header(parameters: &VideoParameters, profile: u8) -> Vec<u8> {
         writer.write_bit(monochrome);
     }
     writer.write_bit(true); // color_description_present_flag
-    writer.write_bits(1, 8); // BT.709 primaries
-    writer.write_bits(1, 8); // BT.709 transfer
-    writer.write_bits(1, 8); // BT.709 matrix
-    writer.write_bit(false); // color_range: limited
+    writer.write_bits(u64::from(color.primaries), 8);
+    writer.write_bits(u64::from(color.transfer), 8);
+    writer.write_bits(u64::from(color.matrix), 8);
+    writer.write_bit(color.full_range); // color_range
+                                        // chroma_sample_position is present only for non-monochrome 4:2:0 streams
+                                        // (profile 0, or profile 2 at 12-bit with 4:2:0 subsampling).
+    let subsampling_420 = !monochrome
+        && match profile {
+            0 => true,
+            1 => false,
+            _ => parameters.bit_depth == 12 && parameters.chroma == ChromaSubsampling::Yuv420,
+        };
+    if subsampling_420 {
+        writer.write_bits(0, 2); // chroma_sample_position: unknown
+    }
     if monochrome {
         // AV1 infers 4:2:0 subsampling for monochrome and omits
         // separate_uv_delta_q.
@@ -810,7 +909,7 @@ pub fn vp9_uncompressed_keyframe_header(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bitstream::{annexb_nal, annexb_to_length_prefixed, split_annex_b};
+    use crate::bitstream::{annexb_nal, annexb_to_length_prefixed, split_annex_b, BitReader};
     use crate::FrameRate;
 
     #[test]
@@ -1021,5 +1120,276 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Walks an H.264 SPS RBSP (NAL header stripped, emulation prevention
+    /// removed) up to the VUI and returns `(vui_present, video_signal_type,
+    /// full_range, colour_description, primaries, transfer, matrix,
+    /// timing_flag, timing_num_units, timing_time_scale)`.
+    fn parse_h264_sps_vui(sps_nal: &[u8]) -> (bool, bool, bool, bool, u8, u8, u8, bool, u32, u32) {
+        let rbsp = crate::bitstream::unescape_rbsp(&sps_nal[1..]).unwrap();
+        let mut r = BitReader::new(&rbsp);
+        assert_eq!(r.read_bits(8).unwrap(), sps_nal[1] as u64); // profile_idc
+        let _compat = r.read_bits(8).unwrap();
+        let _level = r.read_bits(8).unwrap();
+        let _sps_id = r.read_ue().unwrap();
+        // VideoParameters::new always selects High profile (100) for H.264, so
+        // the chroma/bit-depth extension block is present.
+        assert_eq!(sps_nal[1], 100);
+        let _chroma = r.read_ue().unwrap();
+        let _luma_depth = r.read_ue().unwrap();
+        let _chroma_depth = r.read_ue().unwrap();
+        let _transform_bypass = r.read_bit().unwrap();
+        let _scaling = r.read_bit().unwrap();
+        let _log2_max_frame_num = r.read_ue().unwrap();
+        let _poc_type = r.read_ue().unwrap();
+        assert_eq!(r.read_ue().unwrap(), 0); // log2_max_pic_order_cnt_lsb_minus4 (pic_order_cnt_type == 0)
+        let _max_refs = r.read_ue().unwrap();
+        let _gaps = r.read_bit().unwrap();
+        let _width_mbs = r.read_ue().unwrap();
+        let _height_map_units = r.read_ue().unwrap();
+        let frame_mbs_only = r.read_bit().unwrap();
+        assert!(frame_mbs_only);
+        let _direct_8x8 = r.read_bit().unwrap();
+        if r.read_bit().unwrap() {
+            for _ in 0..4 {
+                let _ = r.read_ue().unwrap();
+            }
+        }
+        let vui_present = r.read_bit().unwrap();
+        if !vui_present {
+            return (false, false, false, false, 0, 0, 0, false, 0, 0);
+        }
+        let _aspect = r.read_bit().unwrap();
+        let _overscan = r.read_bit().unwrap();
+        let signal_type = r.read_bit().unwrap();
+        let mut full_range = false;
+        let mut description = false;
+        let (mut p, mut t, mut m) = (0, 0, 0);
+        if signal_type {
+            assert_eq!(r.read_bits(3).unwrap(), 5); // video_format
+            full_range = r.read_bit().unwrap();
+            description = r.read_bit().unwrap();
+            if description {
+                p = r.read_bits(8).unwrap() as u8;
+                t = r.read_bits(8).unwrap() as u8;
+                m = r.read_bits(8).unwrap() as u8;
+            }
+        }
+        if r.read_bit().unwrap() {
+            let _ = r.read_bits(16).unwrap();
+            let _ = r.read_bits(16).unwrap();
+        }
+        let mut timing = false;
+        let mut time_scale = 0_u32;
+        let mut num_units = 0_u32;
+        if r.read_bit().unwrap() {
+            timing = true;
+            num_units = r.read_bits(32).unwrap() as u32;
+            time_scale = r.read_bits(32).unwrap() as u32;
+            let _fixed = r.read_bit().unwrap();
+        }
+        (
+            true,
+            signal_type,
+            full_range,
+            description,
+            p,
+            t,
+            m,
+            timing,
+            num_units,
+            time_scale,
+        )
+    }
+
+    #[test]
+    fn h264_default_keeps_vui_off_and_color_emits_vui() {
+        let parameters = VideoParameters::new(VideoCodec::H264, 1920, 1080, FrameRate::fps(60));
+        let default = h264_config(parameters.clone()).unwrap();
+        let default_sps = &split_annex_b(&default.bitstream_header).unwrap()[0];
+        let (vui, ..) = parse_h264_sps_vui(default_sps);
+        assert!(
+            !vui,
+            "BT.709 limited must keep historical bytes without VUI"
+        );
+
+        let pq =
+            h264_config_with_color(parameters.clone(), VideoColorInfo::BT2020_PQ_LIMITED).unwrap();
+        let pq_sps = &split_annex_b(&pq.bitstream_header).unwrap()[0];
+        let (vui, signal, range, desc, p, t, m, timing, num, scale) = parse_h264_sps_vui(pq_sps);
+        assert!(vui && signal && desc && timing);
+        assert!(!range); // studio range
+        assert_eq!((p, t, m), (9, 16, 9));
+        assert_eq!(num, 1);
+        assert_eq!(scale, 120); // frame_rate 60/1 -> time_scale = 2 * fps
+
+        let full = h264_config_with_color(parameters, VideoColorInfo::BT709_FULL).unwrap();
+        let full_sps = &split_annex_b(&full.bitstream_header).unwrap()[0];
+        let (vui, _signal, range, desc, p, t, m, ..) = parse_h264_sps_vui(full_sps);
+        assert!(vui && desc);
+        assert!(range);
+        assert_eq!((p, t, m), (1, 1, 1));
+        assert_ne!(full.bitstream_header, default.bitstream_header);
+    }
+
+    /// Walks an H.265 SPS RBSP up to the VUI and returns `(video_signal_type,
+    /// full_range, colour_description, primaries, transfer, matrix)`.
+    fn parse_h265_sps_vui(sps_nal: &[u8]) -> (bool, bool, bool, u8, u8, u8) {
+        let rbsp = crate::bitstream::unescape_rbsp(&sps_nal[2..]).unwrap();
+        let mut r = BitReader::new(&rbsp);
+        let _vps_id = r.read_bits(4).unwrap();
+        let _max_sub_layers = r.read_bits(3).unwrap();
+        let _temporal_id = r.read_bit().unwrap();
+        // profile_tier_level: general profile/tier/level block.
+        let _general_profile_space = r.read_bits(2).unwrap();
+        let _tier = r.read_bit().unwrap();
+        let _profile_idc = r.read_bits(5).unwrap();
+        let _compat = r.read_bits(32).unwrap();
+        let _constraints = r.read_bits(48).unwrap();
+        let _level_idc = r.read_bits(8).unwrap();
+        // No sub-layers are ever signaled in sps_max_sub_layers_minus1 > 0
+        // since h265_sps writes 0 for it, so the sub-layer loop is skipped.
+        let _sps_id = r.read_ue().unwrap();
+        let _chroma_format = r.read_ue().unwrap();
+        let _width = r.read_ue().unwrap();
+        let _height = r.read_ue().unwrap();
+        if r.read_bit().unwrap() {
+            for _ in 0..4 {
+                let _ = r.read_ue().unwrap();
+            }
+        }
+        let _bit_depth_luma = r.read_ue().unwrap();
+        let _bit_depth_chroma = r.read_ue().unwrap();
+        let _log2_max_poc = r.read_ue().unwrap();
+        let _sub_layer_ordering = r.read_bit().unwrap();
+        // h265_sps always writes one sub-layer ordering entry.
+        let _max_dec_pic_buffering = r.read_ue().unwrap();
+        let _max_reorder = r.read_ue().unwrap();
+        let _max_latency = r.read_ue().unwrap();
+        let _log2_min_cb = r.read_ue().unwrap();
+        let _log2_diff_cb = r.read_ue().unwrap();
+        let _log2_min_tb = r.read_ue().unwrap();
+        let _log2_diff_tb = r.read_ue().unwrap();
+        let _max_transform_depth_inter = r.read_ue().unwrap();
+        let _max_transform_depth_intra = r.read_ue().unwrap();
+        assert!(!r.read_bit().unwrap()); // scaling_list_enabled_flag
+        let _amp = r.read_bit().unwrap();
+        let _sao = r.read_bit().unwrap();
+        assert!(!r.read_bit().unwrap()); // pcm_enabled_flag
+        let _num_short_term_ref_pic_sets = r.read_ue().unwrap();
+        assert!(!r.read_bit().unwrap()); // long_term_ref_pics_present_flag
+        assert!(!r.read_bit().unwrap()); // sps_temporal_mvp_enabled_flag
+        assert!(r.read_bit().unwrap()); // strong_intra_smoothing_enabled_flag
+        let vui_present = r.read_bit().unwrap();
+        assert!(vui_present, "H.265 SPS always carries a VUI (timing info)");
+        assert!(!r.read_bit().unwrap()); // aspect_ratio_info_present_flag
+        assert!(!r.read_bit().unwrap()); // overscan_info_present_flag
+        let signal_type = r.read_bit().unwrap();
+        let mut full_range = false;
+        let mut description = false;
+        let (mut p, mut t, mut m) = (0, 0, 0);
+        if signal_type {
+            assert_eq!(r.read_bits(3).unwrap(), 5); // video_format
+            full_range = r.read_bit().unwrap();
+            description = r.read_bit().unwrap();
+            if description {
+                p = r.read_bits(8).unwrap() as u8;
+                t = r.read_bits(8).unwrap() as u8;
+                m = r.read_bits(8).unwrap() as u8;
+            }
+        }
+        (signal_type, full_range, description, p, t, m)
+    }
+
+    #[test]
+    fn h265_default_keeps_color_off_and_color_emits_vui() {
+        let parameters = VideoParameters::new(VideoCodec::H265, 1920, 1080, FrameRate::fps(60));
+        let default = h265_config(parameters.clone()).unwrap();
+        let sps = &split_annex_b(&default.bitstream_header).unwrap()[1];
+        assert_eq!(parse_h265_sps_vui(sps), (false, false, false, 0, 0, 0));
+
+        let hlg =
+            h265_config_with_color(parameters.clone(), VideoColorInfo::BT2020_HLG_LIMITED).unwrap();
+        let hlg_sps = &split_annex_b(&hlg.bitstream_header).unwrap()[1];
+        assert_eq!(parse_h265_sps_vui(hlg_sps), (true, false, true, 9, 18, 9));
+
+        let full = h265_config_with_color(parameters, VideoColorInfo::BT709_FULL).unwrap();
+        let full_sps = &split_annex_b(&full.bitstream_header).unwrap()[1];
+        assert_eq!(parse_h265_sps_vui(full_sps), (true, true, true, 1, 1, 1));
+        assert_ne!(full.bitstream_header, default.bitstream_header);
+    }
+
+    /// Parses only the AV1 `color_config()` fields from a sequence header OBU
+    /// payload, walking the exact writer field order.
+    fn parse_av1_color_config(payload: &[u8]) -> (u8, u8, u8, bool) {
+        let mut r = BitReader::new(payload);
+        let _profile = r.read_bits(3).unwrap();
+        assert!(!r.read_bit().unwrap()); // still_picture
+        assert!(!r.read_bit().unwrap()); // reduced_still_picture_header
+        assert!(!r.read_bit().unwrap()); // timing_info_present_flag
+        assert!(!r.read_bit().unwrap()); // initial_display_delay_present_flag
+        assert_eq!(r.read_bits(5).unwrap(), 0); // operating_points_cnt_minus_1
+        assert_eq!(r.read_bits(12).unwrap(), 0); // operating_point_idc[0]
+        let _level = r.read_bits(5).unwrap();
+        // level 8 > 7 -> seq_tier present (one bit)
+        let _tier = r.read_bit().unwrap();
+        assert_eq!(r.read_bits(4).unwrap(), 15); // frame_width_bits_minus_1
+        assert_eq!(r.read_bits(4).unwrap(), 15); // frame_height_bits_minus_1
+        let _width = r.read_bits(16).unwrap();
+        let _height = r.read_bits(16).unwrap();
+        assert!(!r.read_bit().unwrap()); // frame_id_numbers_present_flag
+                                         // Sequence tool flags: 128x128 superblock, filter intra, intra edge
+                                         // filter, interintra, masked compound, warped motion, dual filter,
+                                         // order hint, jnt comp, ref frame mvs, screen content tools, integer mv
+        for _ in 0..12 {
+            let _ = r.read_bit().unwrap();
+        }
+        assert_eq!(r.read_bits(3).unwrap(), 7); // order_hint_bits_minus_1
+        assert!(!r.read_bit().unwrap()); // enable_superres
+        assert!(!r.read_bit().unwrap()); // enable_cdef
+        assert!(!r.read_bit().unwrap()); // enable_restoration
+        let high_bitdepth = r.read_bit().unwrap();
+        assert!(!high_bitdepth); // 8-bit
+                                 // profile 0, 8-bit -> monochrome bit is present and false
+        assert!(!r.read_bit().unwrap()); // monochrome
+        assert!(r.read_bit().unwrap()); // color_description_present_flag
+        let p = r.read_bits(8).unwrap() as u8;
+        let t = r.read_bits(8).unwrap() as u8;
+        let m = r.read_bits(8).unwrap() as u8;
+        let range = r.read_bit().unwrap();
+        // 4:2:0 non-monochrome -> chroma_sample_position (2 bits, unknown)
+        assert_eq!(r.read_bits(2).unwrap(), 0);
+        assert!(!r.read_bit().unwrap()); // separate_uv_delta_q
+        assert!(!r.read_bit().unwrap()); // film_grain_params_present
+        (p, t, m, range)
+    }
+
+    #[test]
+    fn av1_sequence_header_color_config_is_conformant() {
+        let parameters = VideoParameters::new(VideoCodec::Av1, 1920, 1080, FrameRate::fps(60));
+        let default = av1_config(parameters.clone()).unwrap();
+        // OBU header is 2 bytes (type 1, has_size_field): byte 0 flags + byte 1
+        // LEB128 size. The sequence header payload is 121 bits -> 16 bytes.
+        let obu_header_len = 2;
+        assert_eq!(default.bitstream_header.len(), obu_header_len + 16);
+        assert_eq!(
+            parse_av1_color_config(&default.bitstream_header[obu_header_len..]),
+            (1, 1, 1, false)
+        );
+
+        let pq =
+            av1_config_with_color(parameters.clone(), VideoColorInfo::BT2020_PQ_LIMITED).unwrap();
+        assert_eq!(
+            parse_av1_color_config(&pq.bitstream_header[obu_header_len..]),
+            (9, 16, 9, false)
+        );
+
+        let full = av1_config_with_color(parameters, VideoColorInfo::BT709_FULL).unwrap();
+        assert_eq!(
+            parse_av1_color_config(&full.bitstream_header[obu_header_len..]),
+            (1, 1, 1, true)
+        );
+        assert_ne!(full.bitstream_header, default.bitstream_header);
     }
 }

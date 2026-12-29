@@ -118,6 +118,9 @@ pub enum CaptureError {
     },
     Backend(String),
     Timeout,
+    UnsupportedFormat {
+        format: PixelFormat,
+    },
 }
 
 impl fmt::Display for CaptureError {
@@ -129,6 +132,9 @@ impl fmt::Display for CaptureError {
             }
             Self::Backend(message) => write!(f, "capture backend error: {message}"),
             Self::Timeout => write!(f, "capture timed out waiting for a frame"),
+            Self::UnsupportedFormat { format } => {
+                write!(f, "capture backend does not produce {format:?} frames")
+            }
         }
     }
 }
@@ -240,14 +246,26 @@ impl VideoCaptureSource for SyntheticVideoSource {
     // capture-backed DMA-BUF/D3D11 textures and SIMD/NEON color conversion in production.
     fn next_frame(&mut self) -> Result<RawVideoFrame, CaptureError> {
         let bytes_per_pixel = match self.settings.format {
-            PixelFormat::Rgba8 | PixelFormat::Bgra8 => 4,
+            PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Bgrx8 | PixelFormat::Rgbx8 => 4,
             PixelFormat::Nv12 => 3,
             PixelFormat::Yuv420p => 3,
+            PixelFormat::P010 => {
+                return Err(CaptureError::UnsupportedFormat {
+                    format: self.settings.format,
+                });
+            }
         };
         let stride = match self.settings.format {
-            PixelFormat::Rgba8 | PixelFormat::Bgra8 => self.settings.width as usize * 4,
+            PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Bgrx8 | PixelFormat::Rgbx8 => {
+                self.settings.width as usize * 4
+            }
             PixelFormat::Nv12 => self.settings.width as usize,
             PixelFormat::Yuv420p => self.settings.width as usize,
+            PixelFormat::P010 => {
+                return Err(CaptureError::UnsupportedFormat {
+                    format: self.settings.format,
+                });
+            }
         };
         let height = self.settings.height as usize;
         let len = if self.settings.format == PixelFormat::Nv12

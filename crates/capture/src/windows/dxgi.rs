@@ -435,7 +435,8 @@ fn open_for_adapter(adapter: &ComPtr) -> Result<DesktopDuplication, String> {
             continue;
         }
         let pixel_format = match desc.mode_desc.format {
-            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8X8_UNORM => PixelFormat::Bgra8,
+            DXGI_FORMAT_B8G8R8A8_UNORM => PixelFormat::Bgra8,
+            DXGI_FORMAT_B8G8R8X8_UNORM => PixelFormat::Bgrx8,
             DXGI_FORMAT_R8G8B8A8_UNORM => PixelFormat::Rgba8,
             other => {
                 last_error = format!("unsupported DXGI output format {other}");

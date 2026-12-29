@@ -24,8 +24,8 @@ use liucast_encoder::{
     SoftwareBackend, VaapiBackend,
 };
 use liucast_graph::{
-    BranchPlan, DegradeReason, Graph, NodeAvailability, NodeThumbnail, THUMBNAIL_HEIGHT,
-    THUMBNAIL_WIDTH,
+    BranchPlan, DegradeReason, FilterKind, Graph, GraphNode, NodeAvailability, NodeKind,
+    NodeThumbnail, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH,
 };
 use liucast_media::{EncodedRecordingConfig, PacketRecorder, RecordingContainer};
 use liucast_mkv::parse_mkv;
@@ -33,7 +33,12 @@ use liucast_stream::{
     Canvas, DropPolicy, MultiStream, OutputConfig, PacketSink, SinkError, TransportKind,
 };
 use liucast_ui_core::{RecordingMetrics, CANVAS_LANDSCAPE, CANVAS_PORTRAIT};
-use liucast_video::{ColorSpace, CompositeConfig, Compositor};
+use liucast_video::{
+    apply_chroma_key, apply_lut_frame, apply_lut_frame_with_effects, blend_layer_into,
+    expand_padding_byte, parse_cube, solid_frame, BayerSize, ChromaKeyConfig, ColorInfo,
+    ColorSpace, CompositeConfig, Compositor, LumaKeyConfig, Lut, LutSpace, NoiseConfig,
+    PixelEffects, TransferFunction,
+};
 
 const TIMELINE_TIMEBASE_NUM: u32 = 1;
 const TIMELINE_TIMEBASE_DEN: u32 = 1_000_000_000;
@@ -71,6 +76,44 @@ struct RecordLiveOptions {
     mute_nodes: Vec<u64>,
     solo_nodes: Vec<u64>,
     graph: Option<PathBuf>,
+    // --- Video filters (LUT / chroma-luma key / color-dither-noise) -------
+    /// `--lut PATH`: `.cube` LUT applied to 4-byte frames (validated at parse).
+    lut: Option<PathBuf>,
+    /// `--lut-intensity N` (`0..=100`).
+    lut_intensity: Option<u8>,
+    /// `--lut-space-in log|rec709` (`0=LOG`, `1=REC709`).
+    lut_space_in: Option<u8>,
+    /// `--lut-space-out log|rec709` (`0=LOG`, `1=REC709`).
+    lut_space_out: Option<u8>,
+    /// `--lut-order antes|despues` (`false` = ANTES de TRAMA/RUIDO).
+    lut_order_after: Option<bool>,
+    /// `--lut-tetra si|no`: tetrahedral (true) vs. trilinear interpolation.
+    lut_tetrahedral: Option<bool>,
+    /// `--chroma-key green|blue|#RRGGBB`: enables the chroma key stage.
+    chroma_key: Option<ChromaKeyConfig>,
+    key_similarity: Option<u8>,
+    key_smoothness: Option<u8>,
+    key_spill: Option<u8>,
+    key_luma_preserve: Option<u8>,
+    key_clip_black: Option<u8>,
+    key_clip_white: Option<u8>,
+    key_mask_view: Option<bool>,
+    /// `--luma-key si|no`: adds the luma key stage to the chroma key.
+    luma_key: Option<bool>,
+    luma_threshold: Option<u8>,
+    // --- Color / dither / noise --------------------------------------------
+    /// `--transfer sdr|pq|hlg`.
+    transfer: Option<TransferFunction>,
+    /// `--colorspace bt709|bt2020` (`0=BT.709`, `1=BT.2020`).
+    colorspace: Option<u8>,
+    /// `--range limitado|completo` (`0=limitado`, `1=completo`).
+    range: Option<u8>,
+    /// `--dither si|no`: ordered Bayer dither in the RGB->NV12 conversion.
+    dither: Option<bool>,
+    /// `--noise si|no`: subtle noise in the RGB->NV12 conversion.
+    noise: Option<bool>,
+    /// `--bayer 4x4|8x8` (`0=4x4`, `1=8x8`).
+    bayer: Option<u8>,
 }
 
 impl Default for RecordLiveOptions {
@@ -101,6 +144,28 @@ impl Default for RecordLiveOptions {
             mute_nodes: Vec::new(),
             solo_nodes: Vec::new(),
             graph: None,
+            lut: None,
+            lut_intensity: None,
+            lut_space_in: None,
+            lut_space_out: None,
+            lut_order_after: None,
+            lut_tetrahedral: None,
+            chroma_key: None,
+            key_similarity: None,
+            key_smoothness: None,
+            key_spill: None,
+            key_luma_preserve: None,
+            key_clip_black: None,
+            key_clip_white: None,
+            key_mask_view: None,
+            luma_key: None,
+            luma_threshold: None,
+            transfer: None,
+            colorspace: None,
+            range: None,
+            dither: None,
+            noise: None,
+            bayer: None,
         }
     }
 }
@@ -163,6 +228,88 @@ fn parse_record_live_options(arguments: &[String]) -> Result<RecordLiveOptions, 
             "--mute-node" => options.mute_nodes.push(parse_number(value, option)?),
             "--solo-node" => options.solo_nodes.push(parse_number(value, option)?),
             "--graph" => options.graph = Some(PathBuf::from(value)),
+            "--lut" => {
+                let path = PathBuf::from(value);
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|error| format!("--lut {}: {error}", path.display()))?;
+                parse_cube(&text).map_err(|error| format!("--lut {}: {error}", path.display()))?;
+                options.lut = Some(path);
+            }
+            "--lut-intensity" => {
+                let intensity: u8 = parse_number(value, option)?;
+                if intensity > 100 {
+                    return Err("--lut-intensity must be between 0 and 100".into());
+                }
+                options.lut_intensity = Some(intensity);
+            }
+            "--lut-space-in" => options.lut_space_in = Some(parse_lut_space(value, option)?),
+            "--lut-space-out" => options.lut_space_out = Some(parse_lut_space(value, option)?),
+            "--lut-order" => {
+                options.lut_order_after = Some(match value.as_str() {
+                    "antes" => false,
+                    "despues" | "después" => true,
+                    _ => return Err("--lut-order must be antes or despues".into()),
+                });
+            }
+            "--lut-tetra" => options.lut_tetrahedral = Some(parse_si_no(value, option)?),
+            "--chroma-key" => {
+                let config = match value.as_str() {
+                    "green" | "verde" => ChromaKeyConfig::green(),
+                    "blue" | "azul" => ChromaKeyConfig::blue(),
+                    other => {
+                        let color = ChromaKeyConfig::parse_hex_color(other).ok_or_else(|| {
+                            "--chroma-key must be green, blue or #RRGGBB".to_string()
+                        })?;
+                        ChromaKeyConfig {
+                            key_color: color,
+                            ..Default::default()
+                        }
+                    }
+                };
+                options.chroma_key = Some(config);
+            }
+            "--key-similarity" => options.key_similarity = Some(parse_percent(value, option)?),
+            "--key-smoothness" => options.key_smoothness = Some(parse_percent(value, option)?),
+            "--key-spill" => options.key_spill = Some(parse_percent(value, option)?),
+            "--key-luma-preserve" => {
+                options.key_luma_preserve = Some(parse_percent(value, option)?)
+            }
+            "--key-clip-black" => options.key_clip_black = Some(parse_number(value, option)?),
+            "--key-clip-white" => options.key_clip_white = Some(parse_number(value, option)?),
+            "--key-mask-view" => options.key_mask_view = Some(parse_si_no(value, option)?),
+            "--luma-key" => options.luma_key = Some(parse_si_no(value, option)?),
+            "--luma-threshold" => options.luma_threshold = Some(parse_percent(value, option)?),
+            "--transfer" => {
+                options.transfer = Some(match value.as_str() {
+                    "sdr" | "SDR" => TransferFunction::Sdr,
+                    "pq" | "PQ" => TransferFunction::Pq,
+                    "hlg" | "HLG" => TransferFunction::Hlg,
+                    _ => return Err("--transfer must be sdr, pq or hlg".into()),
+                });
+            }
+            "--colorspace" => {
+                options.colorspace = Some(match value.as_str() {
+                    "bt709" | "BT709" | "BT.709" => 0,
+                    "bt2020" | "BT2020" | "BT.2020" => 1,
+                    _ => return Err("--colorspace must be bt709 or bt2020".into()),
+                });
+            }
+            "--range" => {
+                options.range = Some(match value.as_str() {
+                    "limitado" | "limited" => 0,
+                    "completo" | "full" => 1,
+                    _ => return Err("--range must be limitado or completo".into()),
+                });
+            }
+            "--dither" => options.dither = Some(parse_si_no(value, option)?),
+            "--noise" => options.noise = Some(parse_si_no(value, option)?),
+            "--bayer" => {
+                options.bayer = Some(match value.as_str() {
+                    "4x4" => 0,
+                    "8x8" => 1,
+                    _ => return Err("--bayer must be 4x4 or 8x8".into()),
+                });
+            }
             "--pipewire-target" => options.pipewire_target = Some(value.clone()),
             "--audio-device" => options.audio_device = Some(value.clone()),
             "--device" => options.device = Some(PathBuf::from(value)),
@@ -234,7 +381,36 @@ fn parse_record_live_options(arguments: &[String]) -> Result<RecordLiveOptions, 
             return Err("record-live --dual-output must differ from --output".into());
         }
     }
+    if let (Some(black), Some(white)) = (options.key_clip_black, options.key_clip_white) {
+        if white <= black {
+            return Err("--key-clip-white must be greater than --key-clip-black".into());
+        }
+    }
     Ok(options)
+}
+
+fn parse_si_no(value: &str, option: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "si" | "sí" | "1" | "true" | "on" => Ok(true),
+        "no" | "0" | "false" | "off" => Ok(false),
+        _ => Err(format!("invalid value for {option}: {value} (use si|no)")),
+    }
+}
+
+fn parse_percent(value: &str, option: &str) -> Result<u8, String> {
+    let percent: u8 = parse_number(value, option)?;
+    if percent > 100 {
+        return Err(format!("{option} must be between 0 and 100"));
+    }
+    Ok(percent)
+}
+
+fn parse_lut_space(value: &str, option: &str) -> Result<u8, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "log" => Ok(0),
+        "rec709" | "rec.709" => Ok(1),
+        _ => Err(format!("{option} must be log or rec709")),
+    }
 }
 
 fn parse_number<T: std::str::FromStr>(value: &str, option: &str) -> Result<T, String> {
@@ -788,7 +964,7 @@ fn downscale_frame_to_rgb(
     }
     let stride = frame.stride;
     match frame.format {
-        PixelFormat::Rgba8 | PixelFormat::Bgra8 => {
+        PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Bgrx8 | PixelFormat::Rgbx8 => {
             let Some(row_bytes) = src_w.checked_mul(4) else {
                 return false;
             };
@@ -804,7 +980,7 @@ fn downscale_frame_to_rgb(
             if frame.data.len() < needed {
                 return false;
             }
-            let bgra = frame.format == PixelFormat::Bgra8;
+            let bgra = frame.format.is_blue_first();
             out.clear();
             out.resize(dst_w * dst_h, 0);
             for dy in 0..dst_h {
@@ -927,6 +1103,50 @@ fn downscale_frame_to_rgb(
                 }
             }
         }
+        PixelFormat::P010 => {
+            // 10-bit semi-planar preview: u16 LE samples, top 10 bits are the
+            // value. The preview path keeps the top 8 bits (`v16 >> 8`), which
+            // is a plain truncation to 8-bit; the real 10-bit conversion is
+            // `liucast_video::pixel::p010_to_nv12`.
+            let Some(row_bytes) = src_w.checked_mul(2) else {
+                return false;
+            };
+            if stride < row_bytes
+                || src_w < 2
+                || src_h < 2
+                || !src_w.is_multiple_of(2)
+                || !src_h.is_multiple_of(2)
+            {
+                return false;
+            }
+            let Some(y_plane) = stride.checked_mul(src_h) else {
+                return false;
+            };
+            let Some(needed) = y_plane.checked_add(y_plane / 2) else {
+                return false;
+            };
+            if frame.data.len() < needed {
+                return false;
+            }
+            let coefficients = ColorSpace::BT709_LIMITED.coefficients();
+            out.clear();
+            out.resize(dst_w * dst_h, 0);
+            for dy in 0..dst_h {
+                let sy = dy * src_h / dst_h;
+                let y_row = sy * stride;
+                let uv_row = y_plane + (sy / 2) * stride;
+                for dx in 0..dst_w {
+                    let sx = dx * src_w / dst_w;
+                    let luma_offset = y_row + sx * 2;
+                    let luma = frame.data[luma_offset + 1];
+                    let uv = uv_row + (sx / 2) * 4;
+                    let [red, green, blue] =
+                        coefficients.yuv_to_rgb(luma, frame.data[uv + 1], frame.data[uv + 3]);
+                    out[dy * dst_w + dx] =
+                        (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue);
+                }
+            }
+        }
     }
     true
 }
@@ -1010,6 +1230,7 @@ fn pipeline_graph(options: &RecordLiveOptions) -> Result<Graph, String> {
 #[derive(Debug)]
 struct PipelineGraphGate {
     plan: BranchPlan,
+    graph: Graph,
     record_active: bool,
     record_reason: Option<DegradeReason>,
     portrait_active: bool,
@@ -1037,7 +1258,353 @@ fn pipeline_graph_gate(options: &RecordLiveOptions) -> Result<PipelineGraphGate,
         portrait_active: portrait.is_some_and(|branch| branch.active),
         portrait_reason: portrait.and_then(|branch| branch.reason),
         plan,
+        graph,
     })
+}
+
+/// One active LUT stage: parsed table plus the grading controls.
+#[derive(Clone, Debug)]
+struct LutStage {
+    lut: Lut,
+    intensity: u8,
+    space_in: LutSpace,
+    space_out: LutSpace,
+    tetrahedral: bool,
+}
+
+/// Video filter chain compiled from the CLI flags and the active graph nodes
+/// (`Filter(Lut)`, `Filter(ChromaKey)`, `Filter(ColorDitherNoise)`).
+///
+/// Precedence is CLI flag > node parameter > default. LUT and chroma/luma key
+/// run on packed 4-byte frames; ordered Bayer dither and subtle noise are fused
+/// into the RGB->NV12 conversion (`EncoderSettings::effects`) so no extra
+/// full-frame pass is paid. `--lut-order despues` is honored literally: the
+/// effects plane runs on the RGB frame before the LUT and the encoder's fused
+/// effects are disabled for that session; `antes` keeps effects fused.
+#[derive(Clone, Debug)]
+struct FilterChain {
+    lut: Option<LutStage>,
+    key: Option<ChromaKeyConfig>,
+    effects: PixelEffects,
+    lut_order_after: bool,
+    color_info: ColorInfo,
+    /// False when the capture delivers a planar format (NV12/P010/YUV420p):
+    /// LUT and key need 4-byte frames, so the chain degrades cleanly and the
+    /// fused effects stay on the conversion path.
+    rgb_filters_supported: bool,
+    warned_non_4byte: bool,
+}
+
+fn node_bool(node: &GraphNode, key: &str, default: bool) -> bool {
+    match node.param(key) {
+        Some(value) => matches!(value.trim(), "true" | "1" | "on" | "ON" | "si" | "sí"),
+        None => default,
+    }
+}
+
+fn node_u8(node: &GraphNode, key: &str, default: u8) -> u8 {
+    node.param(key)
+        .and_then(|value| value.trim().parse::<u8>().ok())
+        .unwrap_or(default)
+}
+
+fn color_space_from(colorspace: u8, range: u8) -> ColorSpace {
+    match (colorspace, range) {
+        (0, 0) => ColorSpace::BT709_LIMITED,
+        (0, _) => ColorSpace::BT709_FULL,
+        (1, 0) => ColorSpace::BT2020_LIMITED,
+        _ => ColorSpace::BT2020_FULL,
+    }
+}
+
+fn transfer_from(index: u8) -> TransferFunction {
+    match index {
+        1 => TransferFunction::Pq,
+        2 => TransferFunction::Hlg,
+        _ => TransferFunction::Sdr,
+    }
+}
+
+impl FilterChain {
+    fn build(
+        options: &RecordLiveOptions,
+        graph: &Graph,
+        active: &[u64],
+        rgb_filters_supported: bool,
+    ) -> Result<Self, String> {
+        let active_node = |wanted: NodeKind| -> Option<&GraphNode> {
+            active
+                .iter()
+                .rev()
+                .filter_map(|id| graph.node(*id))
+                .find(|node| node.kind == wanted)
+        };
+        let lut_node = active_node(NodeKind::Filter(FilterKind::Lut));
+        let key_node = active_node(NodeKind::Filter(FilterKind::ChromaKey));
+        let color_node = active_node(NodeKind::Filter(FilterKind::ColorDitherNoise));
+
+        // --- LUT ---------------------------------------------------------
+        let lut_path = match &options.lut {
+            Some(path) => Some(path.clone()),
+            None => lut_node
+                .and_then(|node| node.param("lut_file"))
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
+        };
+        let lut = match lut_path {
+            Some(path) => {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|error| format!("lut {}: {error}", path.display()))?;
+                let lut = parse_cube(&text)
+                    .map_err(|error| format!("lut {}: {error}", path.display()))?;
+                let intensity = options
+                    .lut_intensity
+                    .unwrap_or_else(|| {
+                        lut_node.map_or(100, |node| node_u8(node, "lut_intensity", 100))
+                    })
+                    .min(100);
+                let space_in = LutSpace::from_index(options.lut_space_in.unwrap_or_else(|| {
+                    lut_node.map_or(1, |node| node_u8(node, "lut_space_in", 1))
+                }));
+                let space_out = LutSpace::from_index(options.lut_space_out.unwrap_or_else(|| {
+                    lut_node.map_or(1, |node| node_u8(node, "lut_space_out", 1))
+                }));
+                let tetrahedral = options.lut_tetrahedral.unwrap_or_else(|| {
+                    lut_node.is_none_or(|node| node_bool(node, "lut_tetrahedral", true))
+                });
+                Some((
+                    path,
+                    LutStage {
+                        lut,
+                        intensity,
+                        space_in,
+                        space_out,
+                        tetrahedral,
+                    },
+                ))
+            }
+            None => None,
+        };
+        let lut_order_after = options
+            .lut_order_after
+            .unwrap_or_else(|| lut_node.is_some_and(|node| node_u8(node, "lut_order", 0) == 1));
+
+        // --- Chroma / luma key --------------------------------------------
+        let mut key = match &options.chroma_key {
+            Some(config) => Some(config.clone()),
+            None => key_node.map(|node| {
+                let key_color = node
+                    .param("key_color")
+                    .and_then(ChromaKeyConfig::parse_hex_color)
+                    .unwrap_or([0, 177, 64]);
+                ChromaKeyConfig {
+                    key_color,
+                    similarity: node_u8(node, "key_similarity", 40),
+                    smoothness: node_u8(node, "key_smoothness", 20),
+                    spill_suppression: node_u8(node, "key_spill", 80),
+                    despill_luma_preserve: node_u8(node, "key_luma_preserve", 50),
+                    clip_black: node_u8(node, "key_clip_black", 0),
+                    clip_white: node_u8(node, "key_clip_white", 255),
+                    mask_view: node_bool(node, "key_mask_view", false),
+                    luma_key: None,
+                    garbage_matte: None,
+                }
+            }),
+        };
+        if let Some(config) = key.as_mut() {
+            if let Some(value) = options.key_similarity {
+                config.similarity = value;
+            }
+            if let Some(value) = options.key_smoothness {
+                config.smoothness = value;
+            }
+            if let Some(value) = options.key_spill {
+                config.spill_suppression = value;
+            }
+            if let Some(value) = options.key_luma_preserve {
+                config.despill_luma_preserve = value;
+            }
+            if let Some(value) = options.key_clip_black {
+                config.clip_black = value;
+            }
+            if let Some(value) = options.key_clip_white {
+                config.clip_white = value;
+            }
+            if let Some(value) = options.key_mask_view {
+                config.mask_view = value;
+            }
+            if config.clip_white <= config.clip_black {
+                config.clip_white = config.clip_black.saturating_add(1);
+            }
+            let luma_enabled = options
+                .luma_key
+                .unwrap_or_else(|| key_node.is_some_and(|node| node_bool(node, "luma_key", false)));
+            if luma_enabled {
+                let threshold = options.luma_threshold.unwrap_or_else(|| {
+                    key_node.map_or(30, |node| node_u8(node, "luma_threshold", 30))
+                });
+                let low = (u16::from(threshold.min(100)) * 255 / 100) as u8;
+                let high = (u16::from(low) + 40).min(255) as u8;
+                config.luma_key = Some(LumaKeyConfig {
+                    threshold_lo: low,
+                    threshold_hi: high.max(low.saturating_add(1)),
+                    invert: false,
+                });
+            } else {
+                config.luma_key = None;
+            }
+        }
+
+        // --- Color space / transfer ---------------------------------------
+        let colorspace = options
+            .colorspace
+            .unwrap_or_else(|| color_node.map_or(0, |node| node_u8(node, "colorspace", 0)));
+        let range = options
+            .range
+            .unwrap_or_else(|| color_node.map_or(0, |node| node_u8(node, "range", 0)));
+        let transfer = options.transfer.unwrap_or_else(|| {
+            transfer_from(color_node.map_or(0, |node| node_u8(node, "transfer", 0)))
+        });
+        let color_info =
+            ColorInfo::new(color_space_from(colorspace, range)).with_transfer(transfer);
+
+        // --- Dither / noise (fused into RGB->NV12, opt-in via flags/params) -
+        // An active ColorDitherNoise node means the preset's "COLOR/TRAMA"
+        // filter was not bypassed, so it defaults dither+noise ON (matching
+        // `NodeParams::default()`); explicit CLI flags and the UI chrome
+        // toggles override it.
+        let bayer_index = options
+            .bayer
+            .unwrap_or_else(|| color_node.map_or(0, |node| node_u8(node, "bayer", 0)));
+        let dither_enabled = options.dither.unwrap_or(color_node.is_some());
+        let noise_enabled = options
+            .noise
+            .unwrap_or_else(|| color_node.is_some_and(|node| node_bool(node, "noise", true)));
+        let mut effects = PixelEffects::NONE;
+        if dither_enabled {
+            effects.dither = Some(if bayer_index == 1 {
+                BayerSize::S8
+            } else {
+                BayerSize::S4
+            });
+        }
+        if noise_enabled {
+            effects.noise = NoiseConfig {
+                enabled: true,
+                ..NoiseConfig::default()
+            };
+        }
+
+        let chain = Self {
+            lut: lut.map(|(_, stage)| stage),
+            key,
+            effects,
+            lut_order_after,
+            color_info,
+            rgb_filters_supported,
+            warned_non_4byte: false,
+        };
+        if chain.is_active() {
+            liucast_log::info!(
+                "app::record_live",
+                "filtros: color={:?}/{:?} lut={} key={} luma={} dither={:?} noise={} orden={} rgb_ok={}",
+                chain.color_info.space,
+                chain.color_info.transfer,
+                chain.lut.is_some(),
+                chain.key.is_some(),
+                chain.key.as_ref().is_some_and(|key| key.luma_key.is_some()),
+                chain.effects.dither,
+                chain.effects.noise.enabled,
+                if chain.lut_order_after { "DESPUES" } else { "ANTES" },
+                chain.rgb_filters_supported
+            );
+        }
+        Ok(chain)
+    }
+
+    fn is_active(&self) -> bool {
+        self.key.is_some() || self.lut.is_some() || self.effects != PixelEffects::NONE
+    }
+
+    /// True when the key stage produced straight alpha that must be flattened
+    /// onto an opaque background before NV12 conversion (not in mask view).
+    fn key_active(&self) -> bool {
+        self.key.as_ref().is_some_and(|key| !key.mask_view)
+    }
+
+    /// Effects handed to the encoder's RGB->NV12 conversion. Disabled when the
+    /// requested order is `DESPUES`: the plane effects already ran on RGB
+    /// before the LUT in [`Self::apply`].
+    fn encoder_effects(&self) -> PixelEffects {
+        if self.lut_order_after && self.lut.is_some() && self.rgb_filters_supported {
+            PixelEffects::NONE
+        } else {
+            self.effects
+        }
+    }
+
+    /// Applies key and LUT in place on packed 4-byte frames.
+    fn apply(&mut self, frame: &mut RawVideoFrame) -> Result<(), String> {
+        if !frame.format.is_4byte() || !self.rgb_filters_supported {
+            if !self.warned_non_4byte {
+                self.warned_non_4byte = true;
+                liucast_log::warn!(
+                    "app::record_live",
+                    "filtros LUT/LLAVE omitidos: formato {:?} no es 4-byte; dither/ruido siguen en la conversion NV12",
+                    frame.format
+                );
+            }
+            return Ok(());
+        }
+        if self.key.is_some() && frame.format.has_padding_byte() {
+            *frame = expand_padding_byte(frame).map_err(|error| error.to_string())?;
+        }
+        if let Some(key) = &self.key {
+            apply_chroma_key(frame, key).map_err(|error| error.to_string())?;
+        }
+        if let Some(stage) = &self.lut {
+            if self.lut_order_after {
+                apply_lut_frame_with_effects(
+                    frame,
+                    &stage.lut,
+                    stage.intensity,
+                    stage.space_in,
+                    stage.space_out,
+                    stage.tetrahedral,
+                    self.effects,
+                    true,
+                )
+                .map_err(|error| error.to_string())?;
+            } else {
+                apply_lut_frame(
+                    frame,
+                    &stage.lut,
+                    stage.intensity,
+                    stage.space_in,
+                    stage.space_out,
+                    stage.tetrahedral,
+                )
+                .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flattens a keyed frame onto an opaque black background so the encoder
+    /// never receives transparent pixels.
+    fn flatten_keyed(&self, frame: &RawVideoFrame) -> Result<RawVideoFrame, String> {
+        if !self.key_active() || !frame.format.is_4byte() || !self.rgb_filters_supported {
+            return Ok(frame.clone());
+        }
+        let mut background = solid_frame(frame.width, frame.height, frame.format, [0, 0, 0, 255]);
+        background.pts = frame.pts;
+        background.dts = frame.dts;
+        background.timebase_num = frame.timebase_num;
+        background.timebase_den = frame.timebase_den;
+        blend_layer_into(frame, 255, 0, 0, &mut background).map_err(|error| error.to_string())?;
+        Ok(background)
+    }
 }
 
 /// The 9:16 encode lane: a second VA-API session encoding a portrait canvas
@@ -1056,6 +1623,8 @@ fn open_portrait_setup(
     options: &RecordLiveOptions,
     vaapi: &VaapiBackend,
     device_label: &str,
+    color_info: ColorInfo,
+    effects: PixelEffects,
 ) -> Result<PortraitSetup, String> {
     let dual_path = options
         .dual_output
@@ -1071,6 +1640,8 @@ fn open_portrait_setup(
     let portrait_config = CompositeConfig {
         width: dual_w,
         height: dual_h,
+        color: color_info,
+        effects,
         ..CompositeConfig::default()
     };
     let compositor = Compositor::new(portrait_config)
@@ -1090,6 +1661,8 @@ fn open_portrait_setup(
     portrait_encoder_settings.keyframe_interval = options.keyframe_interval;
     portrait_encoder_settings.max_b_frames = 0;
     portrait_encoder_settings.low_latency = true;
+    portrait_encoder_settings.color = Some(color_info);
+    portrait_encoder_settings.effects = effects;
     let portrait_session = vaapi.open(&portrait_encoder_settings).map_err(|error| {
         liucast_log::error!(
             "app::record_live",
@@ -1249,6 +1822,7 @@ fn video_worker(
     initial_due_ns: Option<i64>,
     shared: WorkerShared,
     fps: u32,
+    mut chain: Option<FilterChain>,
 ) -> Result<(), String> {
     let period_ns = 1_000_000_000_u64 / u64::from(fps.max(1));
     let mut next_due_ns: Option<i64> = initial_due_ns;
@@ -1304,6 +1878,26 @@ fn video_worker(
         frame.dts = pts_ns;
         frame.timebase_num = TIMELINE_TIMEBASE_NUM;
         frame.timebase_den = TIMELINE_TIMEBASE_DEN;
+        if let Some(filters) = chain.as_mut() {
+            if let Err(error) = filters.apply(&mut frame) {
+                liucast_log::warn!("app::record_live", "filtro desactivado: {error}");
+                chain = None;
+            }
+        }
+        if let Some(filters) = chain.as_ref() {
+            if filters.key_active() {
+                match filters.flatten_keyed(&frame) {
+                    Ok(flat) => frame = flat,
+                    Err(error) => {
+                        liucast_log::warn!(
+                            "app::record_live",
+                            "llave desactivada al aplanar: {error}"
+                        );
+                        chain = None;
+                    }
+                }
+            }
+        }
         if let Some(last) = last_pts_ns {
             let delta = pts_ns - last;
             if delta <= 0 || delta > 1_000_000_000 {
@@ -2063,6 +2657,16 @@ fn run_pipeline_with_preview(
         graph_gate.plan.branches.len(),
         graph_gate.plan.inactive.len()
     );
+    // The filter chain needs to know whether the capture format can carry
+    // packed 4-byte LUT/key work; the first frame below decides it. Build the
+    // table/key configuration now so configuration errors abort before any
+    // capture device is opened.
+    let mut chain_plan = FilterChain::build(
+        options,
+        &graph_gate.graph,
+        &graph_gate.plan.active_order,
+        true,
+    )?;
 
     let capture_registry = CaptureRegistry::platform();
     let video_kind = choose_video_backend(&capture_registry, &options.video_source)?;
@@ -2229,6 +2833,9 @@ fn run_pipeline_with_preview(
             "captured dimensions {width}x{height} are not even/non-zero for H.264 4:2:0"
         ));
     }
+    if !capture_format.is_4byte() {
+        chain_plan.rgb_filters_supported = false;
+    }
 
     let mut video_params =
         VideoParameters::new(VideoCodec::H264, width, height, FrameRate::fps(options.fps));
@@ -2241,6 +2848,8 @@ fn run_pipeline_with_preview(
     video_encoder_settings.keyframe_interval = options.keyframe_interval;
     video_encoder_settings.max_b_frames = 0;
     video_encoder_settings.low_latency = true;
+    video_encoder_settings.color = Some(chain_plan.color_info);
+    video_encoder_settings.effects = chain_plan.encoder_effects();
     let vaapi = match &options.device {
         Some(path) => VaapiBackend::with_device(path),
         None => VaapiBackend::new(),
@@ -2288,7 +2897,13 @@ fn run_pipeline_with_preview(
     // TODO(opt-hw): the portrait crop/scale/NV12 path is CPU-only today; share
     // one GPU/DMA-BUF upload between the 16:9 and 9:16 encoders.
     let mut portrait_setup = if portrait_enabled {
-        match open_portrait_setup(options, &vaapi, &device_label) {
+        match open_portrait_setup(
+            options,
+            &vaapi,
+            &device_label,
+            chain_plan.color_info,
+            chain_plan.encoder_effects(),
+        ) {
             Ok(setup) => Some(setup),
             Err(error) => {
                 liucast_log::warn!(
@@ -2311,6 +2926,24 @@ fn run_pipeline_with_preview(
     first_frame.dts = first_video_pts_ns;
     first_frame.timebase_num = TIMELINE_TIMEBASE_NUM;
     first_frame.timebase_den = TIMELINE_TIMEBASE_DEN;
+    let mut chain = Some(chain_plan);
+    if let Some(filters) = chain.as_mut() {
+        if let Err(error) = filters.apply(&mut first_frame) {
+            liucast_log::warn!("app::record_live", "filtro desactivado: {error}");
+            chain = None;
+        }
+    }
+    if let Some(filters) = chain.as_ref() {
+        if filters.key_active() {
+            match filters.flatten_keyed(&first_frame) {
+                Ok(flat) => first_frame = flat,
+                Err(error) => {
+                    liucast_log::warn!("app::record_live", "llave desactivada al aplanar: {error}");
+                    chain = None;
+                }
+            }
+        }
+    }
     let first_packets = video_session
         .encode_video(&first_frame)
         .map_err(|error| format!("VA-API encode first frame: {error}"))?;
@@ -2613,6 +3246,7 @@ fn run_pipeline_with_preview(
                     initial_due_ns,
                     shared,
                     fps,
+                    chain,
                 );
                 if let Err(error) = &result {
                     record_error(&error_slot, &stop, error.clone());
@@ -3539,8 +4173,9 @@ mod tests {
             origin,
         };
 
-        let worker =
-            thread::spawn(move || video_worker(source, session, Some(portrait), None, shared, fps));
+        let worker = thread::spawn(move || {
+            video_worker(source, session, Some(portrait), None, shared, fps, None)
+        });
         thread::sleep(Duration::from_millis(200));
         stop.store(true, Ordering::Release);
         let result = worker.join().unwrap();
@@ -3574,12 +4209,15 @@ mod tests {
         color: [u8; 4],
     ) -> RawVideoFrame {
         let bytes = match format {
-            PixelFormat::Rgba8 | PixelFormat::Bgra8 => (width * height * 4) as usize,
+            PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Bgrx8 | PixelFormat::Rgbx8 => {
+                (width * height * 4) as usize
+            }
             PixelFormat::Nv12 | PixelFormat::Yuv420p => (width * height * 3 / 2) as usize,
+            PixelFormat::P010 => (width * height * 3) as usize,
         };
         let mut data = vec![0_u8; bytes];
         match format {
-            PixelFormat::Rgba8 | PixelFormat::Bgra8 => {
+            PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Bgrx8 | PixelFormat::Rgbx8 => {
                 for pixel in data.as_chunks_mut::<4>().0 {
                     *pixel = color;
                 }
@@ -3598,14 +4236,29 @@ mod tests {
                 data[y_plane..y_plane + chroma].fill(color[1]);
                 data[y_plane + chroma..].fill(color[2]);
             }
+            PixelFormat::P010 => {
+                let y_plane = (width * height) as usize * 2;
+                for sample in data[..y_plane].as_chunks_mut::<2>().0 {
+                    sample[0] = 0;
+                    sample[1] = color[0];
+                }
+                for sample in data[y_plane..].as_chunks_mut::<2>().0 {
+                    sample[0] = 0;
+                    sample[1] = color[1];
+                }
+            }
         }
         RawVideoFrame {
             width,
             height,
             format,
             stride: match format {
-                PixelFormat::Rgba8 | PixelFormat::Bgra8 => (width * 4) as usize,
+                PixelFormat::Rgba8
+                | PixelFormat::Bgra8
+                | PixelFormat::Bgrx8
+                | PixelFormat::Rgbx8 => (width * 4) as usize,
                 PixelFormat::Nv12 | PixelFormat::Yuv420p => width as usize,
+                PixelFormat::P010 => (width * 2) as usize,
             },
             pts: 0,
             dts: 0,
@@ -3801,5 +4454,468 @@ mod tests {
         assert_eq!(metrics.bitrate_bps, 5_900_000);
         assert_eq!(metrics.encoder, "VAAPI");
         assert!(metrics.is_active());
+    }
+
+    fn parse_args(arguments: &[&str]) -> Result<RecordLiveOptions, String> {
+        let owned: Vec<String> = arguments.iter().map(|value| (*value).to_string()).collect();
+        parse_record_live_options(&owned)
+    }
+
+    fn temporary_cube(text: &str) -> PathBuf {
+        let path = temporary_output_path().with_extension("cube");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn identity_cube_3d() -> String {
+        // Entries ordered `((b * N + g) * N + r)` (red fastest), identity map.
+        "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n".into()
+    }
+
+    fn channel_swap_cube_3d() -> String {
+        // Maps grid `(r, g, b)` to output `(b, g, r)`.
+        "LUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n".into()
+    }
+
+    /// Builds a filter chain from CLI flags only (no active graph nodes), so
+    /// defaults come from the flags instead of the preset's COLOR/TRAMA node.
+    fn chain_from_flags(arguments: &[&str], rgb_filters_supported: bool) -> FilterChain {
+        let options = parse_args(arguments).unwrap();
+        let graph = Graph::preset_local_mkv_1min();
+        FilterChain::build(&options, &graph, &[], rgb_filters_supported).unwrap()
+    }
+
+    #[test]
+    fn parser_accepts_video_filter_flags_and_rejects_bad_values() {
+        let cube = temporary_cube(&identity_cube_3d());
+        let cube_flag = cube.to_string_lossy().into_owned();
+        let options = parse_args(&[
+            "--lut",
+            &cube_flag,
+            "--lut-intensity",
+            "75",
+            "--lut-space-in",
+            "log",
+            "--lut-space-out",
+            "rec709",
+            "--lut-order",
+            "despues",
+            "--lut-tetra",
+            "no",
+            "--chroma-key",
+            "#00B140",
+            "--key-similarity",
+            "30",
+            "--key-smoothness",
+            "40",
+            "--key-spill",
+            "50",
+            "--key-luma-preserve",
+            "60",
+            "--key-clip-black",
+            "5",
+            "--key-clip-white",
+            "200",
+            "--key-mask-view",
+            "si",
+            "--luma-key",
+            "si",
+            "--luma-threshold",
+            "25",
+            "--transfer",
+            "pq",
+            "--colorspace",
+            "bt2020",
+            "--range",
+            "completo",
+            "--dither",
+            "no",
+            "--noise",
+            "si",
+            "--bayer",
+            "8x8",
+        ])
+        .unwrap();
+        assert_eq!(options.lut.as_deref(), Some(cube.as_path()));
+        assert_eq!(options.lut_intensity, Some(75));
+        assert_eq!(options.lut_space_in, Some(0));
+        assert_eq!(options.lut_space_out, Some(1));
+        assert_eq!(options.lut_order_after, Some(true));
+        assert_eq!(options.lut_tetrahedral, Some(false));
+        assert_eq!(options.chroma_key.as_ref().unwrap().key_color, [0, 177, 64]);
+        assert_eq!(options.key_similarity, Some(30));
+        assert_eq!(options.key_smoothness, Some(40));
+        assert_eq!(options.key_spill, Some(50));
+        assert_eq!(options.key_luma_preserve, Some(60));
+        assert_eq!(options.key_clip_black, Some(5));
+        assert_eq!(options.key_clip_white, Some(200));
+        assert_eq!(options.key_mask_view, Some(true));
+        assert_eq!(options.luma_key, Some(true));
+        assert_eq!(options.luma_threshold, Some(25));
+        assert_eq!(options.transfer, Some(TransferFunction::Pq));
+        assert_eq!(options.colorspace, Some(1));
+        assert_eq!(options.range, Some(1));
+        assert_eq!(options.dither, Some(false));
+        assert_eq!(options.noise, Some(true));
+        assert_eq!(options.bayer, Some(1));
+
+        // Named presets and bare hex colors.
+        for key in ["green", "verde", "blue", "azul"] {
+            let parsed = parse_args(&["--chroma-key", key]).unwrap();
+            assert!(parsed.chroma_key.is_some(), "{key}");
+        }
+        let blue = parse_args(&["--chroma-key", "blue"]).unwrap();
+        assert_eq!(blue.chroma_key.unwrap().key_color, [0, 71, 187]);
+        let hex = parse_args(&["--chroma-key", "00FF00"]).unwrap();
+        assert_eq!(hex.chroma_key.unwrap().key_color, [0, 255, 0]);
+        assert!(parse_args(&["--chroma-key", "zzz"]).is_err());
+        assert!(parse_args(&["--chroma-key", "#12345"]).is_err());
+
+        // Malformed values fail deterministically.
+        let bad_cases: &[&[&str]] = &[
+            &["--lut-intensity", "101"],
+            &["--luma-threshold", "101"],
+            &["--key-similarity", "101"],
+            &["--key-smoothness", "101"],
+            &["--key-spill", "101"],
+            &["--key-luma-preserve", "101"],
+            &["--key-mask-view", "quizas"],
+            &["--lut-order", "en-medio"],
+            &["--lut-space-in", "xyz"],
+            &["--lut-space-out", "xyz"],
+            &["--lut-tetra", "quizas"],
+            &["--transfer", "xyz"],
+            &["--colorspace", "xyz"],
+            &["--range", "xyz"],
+            &["--dither", "quizas"],
+            &["--noise", "quizas"],
+            &["--bayer", "16x16"],
+            &["--key-clip-black", "10", "--key-clip-white", "10"],
+            &["--key-clip-black", "200", "--key-clip-white", "100"],
+        ];
+        for bad in bad_cases {
+            assert!(parse_args(bad).is_err(), "{bad:?} should fail");
+        }
+
+        // Missing file or malformed `.cube` fails at parse with the flag name.
+        let missing = parse_args(&["--lut", "/nonexistent/liucast-lut.cube"]).unwrap_err();
+        assert!(missing.contains("--lut"), "{missing}");
+        let broken = temporary_cube("LUT_3D_SIZE 2\n0 0 0\n");
+        let broken_flag = broken.to_string_lossy().into_owned();
+        let error = parse_args(&["--lut", &broken_flag]).unwrap_err();
+        assert!(error.contains("--lut"), "{error}");
+
+        let _ = std::fs::remove_file(&cube);
+        let _ = std::fs::remove_file(&broken);
+    }
+
+    #[test]
+    fn filter_chain_applies_identity_and_swap_luts_in_place() {
+        let identity = temporary_cube(&identity_cube_3d());
+        let identity_flag = identity.to_string_lossy().into_owned();
+        let mut chain = chain_from_flags(&["--lut", &identity_flag], true);
+        assert!(chain.is_active());
+        assert!(chain.lut.is_some());
+        let mut frame = preview_frame(4, 2, PixelFormat::Rgba8, [10, 20, 30, 255]);
+        let original = frame.data.clone();
+        chain.apply(&mut frame).unwrap();
+        assert_eq!(frame.data, original, "identity LUT must not alter bits");
+        let _ = std::fs::remove_file(&identity);
+
+        // Swap LUT exchanges red and blue; 50% intensity blends halfway.
+        let swap = temporary_cube(&channel_swap_cube_3d());
+        let swap_flag = swap.to_string_lossy().into_owned();
+        let mut chain = chain_from_flags(&["--lut", &swap_flag], true);
+        chain.apply(&mut frame).unwrap();
+        assert_eq!(&frame.data[..4], &[30, 20, 10, 255]);
+        let mut half = preview_frame(2, 2, PixelFormat::Rgba8, [10, 20, 30, 255]);
+        let mut chain = chain_from_flags(&["--lut", &swap_flag, "--lut-intensity", "50"], true);
+        chain.apply(&mut half).unwrap();
+        assert_eq!(&half.data[..4], &[20, 20, 20, 255]);
+        // A 4-byte BGRA frame round-trips through the same channels.
+        let mut bgra = preview_frame(2, 2, PixelFormat::Bgra8, [30, 20, 10, 255]);
+        let mut chain = chain_from_flags(&["--lut", &swap_flag], true);
+        chain.apply(&mut bgra).unwrap();
+        assert_eq!(&bgra.data[..4], &[10, 20, 30, 255]);
+        let _ = std::fs::remove_file(&swap);
+    }
+
+    #[test]
+    fn filter_chain_applies_chroma_key_luma_key_and_flattens_to_opaque_black() {
+        let mut chain = chain_from_flags(&["--chroma-key", "green"], true);
+        assert!(chain.is_active());
+        assert!(chain.key_active());
+        // Key color goes fully transparent; red subject stays opaque.
+        let mut green = preview_frame(4, 2, PixelFormat::Rgba8, [0, 177, 64, 255]);
+        chain.apply(&mut green).unwrap();
+        assert!(
+            green
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 0),
+            "green screen must be keyed out"
+        );
+        let flattened = chain.flatten_keyed(&green).unwrap();
+        assert!(flattened
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| *pixel == [0, 0, 0, 255]));
+        let mut red = preview_frame(4, 2, PixelFormat::Rgba8, [255, 0, 0, 255]);
+        chain.apply(&mut red).unwrap();
+        assert!(red
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[3] == 255));
+        let flattened = chain.flatten_keyed(&red).unwrap();
+        assert!(flattened
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| *pixel == [255, 0, 0, 255]));
+
+        // BGRX8 input is expanded to BGRA8 before the key runs.
+        let mut bgrx = preview_frame(2, 2, PixelFormat::Bgrx8, [64, 177, 0, 0]);
+        let mut chain = chain_from_flags(&["--chroma-key", "green"], true);
+        chain.apply(&mut bgrx).unwrap();
+        assert_eq!(bgrx.format, PixelFormat::Bgra8);
+        assert!(bgrx.data.iter().skip(3).step_by(4).all(|alpha| *alpha == 0));
+
+        // Mask view draws the matte opaque and is not flattened.
+        let mut chain = chain_from_flags(&["--chroma-key", "green", "--key-mask-view", "si"], true);
+        assert!(chain.is_active());
+        assert!(!chain.key_active());
+        let mut mask = preview_frame(2, 2, PixelFormat::Rgba8, [0, 177, 64, 255]);
+        chain.apply(&mut mask).unwrap();
+        assert!(mask
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| *pixel == [0, 0, 0, 255]));
+        let flattened = chain.flatten_keyed(&mask).unwrap();
+        assert_eq!(flattened.data, mask.data);
+
+        // Luma key removes the dark red subject only when enabled.
+        let mut chain = chain_from_flags(
+            &[
+                "--chroma-key",
+                "green",
+                "--luma-key",
+                "si",
+                "--luma-threshold",
+                "60",
+            ],
+            true,
+        );
+        let mut red = preview_frame(2, 2, PixelFormat::Rgba8, [255, 0, 0, 255]);
+        chain.apply(&mut red).unwrap();
+        assert!(red.data.iter().skip(3).step_by(4).all(|alpha| *alpha == 0));
+        let mut plain = chain_from_flags(&["--chroma-key", "green"], true);
+        let mut red = preview_frame(2, 2, PixelFormat::Rgba8, [255, 0, 0, 255]);
+        plain.apply(&mut red).unwrap();
+        assert!(red
+            .data
+            .iter()
+            .skip(3)
+            .step_by(4)
+            .all(|alpha| *alpha == 255));
+    }
+
+    #[test]
+    fn filter_chain_degrades_honestly_on_planar_frames() {
+        let mut chain = chain_from_flags(
+            &[
+                "--chroma-key",
+                "green",
+                "--lut-order",
+                "despues",
+                "--dither",
+                "si",
+            ],
+            false,
+        );
+        assert!(!chain.rgb_filters_supported);
+        assert_eq!(chain.effects.dither, Some(BayerSize::S4));
+        // Planar capture disables the post-LUT effect split: the encoder keeps
+        // the fused effects.
+        assert_eq!(chain.encoder_effects(), chain.effects);
+        let mut nv12 = preview_frame(4, 4, PixelFormat::Nv12, [100, 128, 128, 0]);
+        let before = nv12.data.clone();
+        chain.apply(&mut nv12).unwrap();
+        assert_eq!(nv12.data, before, "NV12 must not be touched by LUT/key");
+        let flattened = chain.flatten_keyed(&nv12).unwrap();
+        assert_eq!(flattened.data, before);
+
+        // Even with 4-byte capture allowed, a planar frame is skipped safely.
+        let mut chain = chain_from_flags(&["--chroma-key", "green"], true);
+        assert!(chain.rgb_filters_supported);
+        let mut nv12 = preview_frame(4, 4, PixelFormat::Nv12, [100, 128, 128, 0]);
+        let before = nv12.data.clone();
+        chain.apply(&mut nv12).unwrap();
+        assert_eq!(nv12.data, before);
+    }
+
+    #[test]
+    fn filter_chain_lut_order_despues_moves_effects_out_of_the_encoder() {
+        let identity = temporary_cube(&identity_cube_3d());
+        let flag = identity.to_string_lossy().into_owned();
+
+        let antes = chain_from_flags(&["--lut", &flag, "--dither", "si"], true);
+        assert!(!antes.lut_order_after);
+        assert_eq!(antes.effects.dither, Some(BayerSize::S4));
+        assert_eq!(antes.encoder_effects(), antes.effects);
+
+        let despues = chain_from_flags(
+            &["--lut", &flag, "--lut-order", "despues", "--dither", "si"],
+            true,
+        );
+        assert!(despues.lut_order_after);
+        assert_eq!(despues.effects.dither, Some(BayerSize::S4));
+        assert_eq!(despues.encoder_effects(), PixelEffects::NONE);
+        // Applying the chain still works: the effects plane runs on RGB and
+        // the identity LUT keeps the dithered values within one LSB.
+        let mut frame = preview_frame(4, 2, PixelFormat::Rgba8, [128, 128, 128, 255]);
+        despues.clone().apply(&mut frame).unwrap();
+        for (channel, value) in frame.data[..3].iter().enumerate() {
+            let delta = i32::from(*value) - 128;
+            assert!(delta.abs() <= 1, "channel {channel} delta {delta}");
+        }
+        let _ = std::fs::remove_file(&identity);
+    }
+
+    #[test]
+    fn filter_chain_reads_graph_node_params_and_cli_wins() {
+        let active = vec![1_u64, 2, 3, 5, 4, 6];
+        let mut graph = Graph::preset_local_mkv_1min();
+        graph.set_node_param(3, "colorspace", "1").unwrap();
+        graph.set_node_param(3, "range", "1").unwrap();
+        graph.set_node_param(3, "transfer", "1").unwrap();
+        graph.set_node_param(3, "bayer", "1").unwrap();
+        graph.set_node_param(3, "noise", "false").unwrap();
+        let options = parse_args(&[]).unwrap();
+        let chain = FilterChain::build(&options, &graph, &active, true).unwrap();
+        assert_eq!(chain.color_info.space, ColorSpace::BT2020_FULL);
+        assert_eq!(chain.color_info.transfer, TransferFunction::Pq);
+        assert_eq!(chain.effects.dither, Some(BayerSize::S8));
+        assert!(!chain.effects.noise.enabled);
+
+        // CLI flags override the node parameters.
+        let options = parse_args(&[
+            "--colorspace",
+            "bt709",
+            "--range",
+            "limitado",
+            "--transfer",
+            "sdr",
+            "--bayer",
+            "4x4",
+            "--noise",
+            "si",
+        ])
+        .unwrap();
+        let chain = FilterChain::build(&options, &graph, &active, true).unwrap();
+        assert_eq!(chain.color_info.space, ColorSpace::BT709_LIMITED);
+        assert_eq!(chain.color_info.transfer, TransferFunction::Sdr);
+        assert_eq!(chain.effects.dither, Some(BayerSize::S4));
+        assert!(chain.effects.noise.enabled);
+
+        // The preset COLOR/TRAMA node defaults dither + noise ON.
+        let preset = Graph::preset_local_mkv_1min();
+        let options = parse_args(&[]).unwrap();
+        let chain = FilterChain::build(&options, &preset, &active, true).unwrap();
+        assert_eq!(chain.effects.dither, Some(BayerSize::S4));
+        assert!(chain.effects.noise.enabled);
+
+        // Bypassing node 3 removes that default; explicit flags still drive the
+        // effects and with both off the chain is inactive.
+        let mut bypassed = Graph::preset_local_mkv_1min();
+        bypassed.set_node_bypass(3, true).unwrap();
+        let plan = bypassed
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        assert!(!plan.active_order.contains(&3));
+        let options = parse_args(&["--dither", "no", "--noise", "no"]).unwrap();
+        let chain = FilterChain::build(&options, &bypassed, &plan.active_order, true).unwrap();
+        assert_eq!(chain.effects, PixelEffects::NONE);
+        assert!(!chain.is_active());
+    }
+
+    #[test]
+    fn filter_chain_reads_lut_node_params_and_cli_overrides() {
+        let identity = temporary_cube(&identity_cube_3d());
+        let swap = temporary_cube(&channel_swap_cube_3d());
+        let mut graph = Graph::preset_local_mkv_1min();
+        let lut_node = graph
+            .add_node(NodeKind::Filter(FilterKind::Lut), 8, 8, Some(1))
+            .unwrap();
+        graph
+            .set_node_param(lut_node, "lut_file", &identity.to_string_lossy())
+            .unwrap();
+        graph
+            .set_node_param(lut_node, "lut_intensity", "50")
+            .unwrap();
+        graph.set_node_param(lut_node, "lut_order", "1").unwrap();
+        graph
+            .set_node_param(lut_node, "lut_tetrahedral", "false")
+            .unwrap();
+        graph.set_node_param(lut_node, "lut_space_in", "0").unwrap();
+        let active = vec![lut_node];
+        let options = parse_args(&[]).unwrap();
+        let chain = FilterChain::build(&options, &graph, &active, true).unwrap();
+        let stage = chain.lut.as_ref().expect("LUT stage from node params");
+        assert_eq!(stage.intensity, 50);
+        assert_eq!(stage.space_in, LutSpace::Log);
+        assert_eq!(stage.space_out, LutSpace::Rec709);
+        assert!(!stage.tetrahedral);
+        assert!(chain.lut_order_after);
+
+        // CLI flags win over the node parameters (swap cube + full intensity +
+        // rec709 in/out, undoing the node's Log hint).
+        let swap_flag = swap.to_string_lossy().into_owned();
+        let options = parse_args(&[
+            "--lut",
+            &swap_flag,
+            "--lut-intensity",
+            "100",
+            "--lut-space-in",
+            "rec709",
+            "--lut-space-out",
+            "rec709",
+            "--lut-order",
+            "antes",
+            "--lut-tetra",
+            "si",
+        ])
+        .unwrap();
+        let chain = FilterChain::build(&options, &graph, &active, true).unwrap();
+        let stage = chain.lut.as_ref().unwrap();
+        assert_eq!(stage.intensity, 100);
+        assert_eq!(stage.space_in, LutSpace::Rec709);
+        assert_eq!(stage.space_out, LutSpace::Rec709);
+        assert!(stage.tetrahedral);
+        assert!(!chain.lut_order_after);
+        let mut frame = preview_frame(2, 2, PixelFormat::Rgba8, [10, 20, 30, 255]);
+        chain.clone().apply(&mut frame).unwrap();
+        assert_eq!(&frame.data[..4], &[30, 20, 10, 255]);
+
+        // A node parameter pointing at a missing file fails with the node id
+        // context from the header, never silently.
+        let missing = temporary_output_path().with_extension("missing.cube");
+        graph
+            .set_node_param(lut_node, "lut_file", &missing.to_string_lossy())
+            .unwrap();
+        let options = parse_args(&[]).unwrap();
+        let error = FilterChain::build(&options, &graph, &active, true).unwrap_err();
+        assert!(error.contains("lut"), "{error}");
+
+        let _ = std::fs::remove_file(&identity);
+        let _ = std::fs::remove_file(&swap);
     }
 }

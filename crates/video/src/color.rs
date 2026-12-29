@@ -228,22 +228,134 @@ impl YuvCoefficients {
 }
 
 /// Describes the color metadata carried by a frame/stream.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ColorInfo {
     pub space: ColorSpace,
+    pub transfer: TransferFunction,
+}
+
+/// Electro-optical transfer function label (`SDR` = BT.709/2.2 display pipe,
+/// `PQ` = SMPTE ST 2084, `HLG` = ARIB STD-B67 / BT.2100).
+///
+/// LiuCast labels and preserves the metadata; the real HDR tone mapping lives
+/// in the encoder when a 10-bit surface path exists (see `HANDOFF_OPT.md`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum TransferFunction {
+    #[default]
+    Sdr,
+    Pq,
+    Hlg,
+}
+
+impl TransferFunction {
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::Sdr => "SDR",
+            Self::Pq => "PQ",
+            Self::Hlg => "HLG",
+        }
+    }
+
+    /// Normalized signal `e` in `0.0..=1.0` -> display linear light for PQ
+    /// (ST 2084 EOTF) or HLG (BT.2100 reference OETF inverse). `Sdr` is the
+    /// plain BT.709 display gamma (`e^2.4` approximation of the 2.4 OETF).
+    pub fn to_linear(self, signal: f32) -> f32 {
+        let e = signal.clamp(0.0, 1.0);
+        match self {
+            Self::Sdr => e.powf(2.4),
+            Self::Pq => pq_eotf(e),
+            Self::Hlg => hlg_eotf(e),
+        }
+    }
+
+    /// Inverse mapping: display linear light `0.0..=1.0` -> normalized signal.
+    pub fn from_linear(self, linear: f32) -> f32 {
+        let l = linear.clamp(0.0, 1.0);
+        match self {
+            Self::Sdr => l.powf(1.0 / 2.4),
+            Self::Pq => pq_oetf(l),
+            Self::Hlg => hlg_oetf(l),
+        }
+    }
+}
+
+/// SMPTE ST 2084 EOTF: PQ signal `e` -> linear light normalized to 10000 nits.
+fn pq_eotf(e: f32) -> f32 {
+    const M1: f32 = 2610.0 / 16384.0;
+    const M2: f32 = 2523.0 / 4096.0 * 128.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = 2413.0 / 4096.0 * 32.0;
+    const C3: f32 = 2392.0 / 4096.0 * 32.0;
+    let p = e.powf(1.0 / M2);
+    let num = (p - C1).max(0.0);
+    let den = C2 - C3 * p;
+    if den <= 0.0 {
+        0.0
+    } else {
+        (num / den).powf(1.0 / M1)
+    }
+}
+
+/// Inverse PQ OETF: linear light normalized to 10000 nits -> PQ signal.
+fn pq_oetf(l: f32) -> f32 {
+    const M1: f32 = 2610.0 / 16384.0;
+    const M2: f32 = 2523.0 / 4096.0 * 128.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = 2413.0 / 4096.0 * 32.0;
+    const C3: f32 = 2392.0 / 4096.0 * 32.0;
+    let p = l.clamp(0.0, 1.0).powf(M1);
+    ((C1 + C2 * p) / (1.0 + C3 * p)).powf(M2)
+}
+
+/// BT.2100 HLG reference OETF inverse (`E` in `0..=1` -> scene linear).
+///
+/// `L = E^2 / 3` for `E <= 0.5` and `L = (exp((E - C) / A) + B) / 12` above,
+/// which is the exact inverse of the piecewise HLG OETF.
+fn hlg_eotf(e: f32) -> f32 {
+    const A: f32 = 0.178_832_77;
+    const B: f32 = 0.284_668_92;
+    const C: f32 = 0.559_910_7;
+    let e = e.clamp(0.0, 1.0);
+    if e <= 0.5 {
+        (e * e) / 3.0
+    } else {
+        (((e - C) / A).exp() + B) / 12.0
+    }
+}
+
+/// BT.2100 HLG reference OETF (`E` in `0..=1` scene linear -> signal).
+fn hlg_oetf(l: f32) -> f32 {
+    const A: f32 = 0.178_832_77;
+    const B: f32 = 0.284_668_92;
+    const C: f32 = 0.559_910_7;
+    let l = l.clamp(0.0, 1.0);
+    if l <= 1.0 / 12.0 {
+        (3.0 * l).sqrt()
+    } else {
+        A * (12.0 * l - B).max(0.0).ln() + C
+    }
 }
 
 impl Default for ColorInfo {
     fn default() -> Self {
         Self {
             space: ColorSpace::BT709_LIMITED,
+            transfer: TransferFunction::Sdr,
         }
     }
 }
 
 impl ColorInfo {
     pub const fn new(space: ColorSpace) -> Self {
-        Self { space }
+        Self {
+            space,
+            transfer: TransferFunction::Sdr,
+        }
+    }
+
+    pub const fn with_transfer(mut self, transfer: TransferFunction) -> Self {
+        self.transfer = transfer;
+        self
     }
 }
 
@@ -428,6 +540,61 @@ mod tests {
                 let pixel = c.rgb_to_yuv(red as u8, 77, 190);
                 assert_eq!(c.rgb_to_luma(red as u8, 77, 190), pixel.y);
             }
+        }
+    }
+
+    #[test]
+    fn transfer_labels_are_explicit() {
+        assert_eq!(TransferFunction::Sdr.label_es(), "SDR");
+        assert_eq!(TransferFunction::Pq.label_es(), "PQ");
+        assert_eq!(TransferFunction::Hlg.label_es(), "HLG");
+        assert_eq!(
+            ColorInfo::new(ColorSpace::BT709_LIMITED).transfer,
+            TransferFunction::Sdr
+        );
+        assert_eq!(
+            ColorInfo::new(ColorSpace::BT2020_LIMITED).transfer,
+            TransferFunction::Sdr
+        );
+        let hdr = ColorInfo::new(ColorSpace::BT2020_LIMITED).with_transfer(TransferFunction::Pq);
+        assert_eq!(hdr.transfer, TransferFunction::Pq);
+        assert_eq!(hdr.space, ColorSpace::BT2020_LIMITED);
+    }
+
+    #[test]
+    fn pq_anchors_and_round_trip() {
+        // ST 2084: signal 0 -> 0 linear, signal 1 -> 1.0 (10000 nits).
+        assert!(TransferFunction::Pq.to_linear(0.0).abs() < 1e-6);
+        assert!((TransferFunction::Pq.to_linear(1.0) - 1.0).abs() < 1e-4);
+        // 0.5081 encodes ~100 nits (1% of 10000) -> linear ~0.01.
+        let l100 = TransferFunction::Pq.to_linear(0.5081);
+        assert!((l100 - 0.01).abs() < 0.002, "l100={l100}");
+        for signal in [0.0_f32, 0.1, 0.25, 0.5, 0.75, 1.0] {
+            let recovered =
+                TransferFunction::Pq.from_linear(TransferFunction::Pq.to_linear(signal));
+            assert!(
+                (recovered - signal).abs() < 0.01,
+                "signal={signal} recovered={recovered}"
+            );
+        }
+    }
+
+    #[test]
+    fn hlg_anchors_and_round_trip() {
+        assert!(TransferFunction::Hlg.to_linear(0.0).abs() < 1e-6);
+        // HLG signal 0.5 -> scene linear 1/12 per BT.2100 (0.0833).
+        let half = TransferFunction::Hlg.to_linear(0.5);
+        assert!((half - 1.0 / 12.0).abs() < 1e-3, "half={half}");
+        // Signal 1.0 -> linear 1.0.
+        let one = TransferFunction::Hlg.to_linear(1.0);
+        assert!((one - 1.0).abs() < 1e-2, "one={one}");
+        for signal in [0.0_f32, 0.1, 0.25, 0.5, 0.75, 1.0] {
+            let recovered =
+                TransferFunction::Hlg.from_linear(TransferFunction::Hlg.to_linear(signal));
+            assert!(
+                (recovered - signal).abs() < 0.02,
+                "signal={signal} recovered={recovered}"
+            );
         }
     }
 }

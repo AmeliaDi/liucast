@@ -7,6 +7,7 @@ pub mod aac;
 mod aac_tables;
 pub mod audio;
 pub mod bitstream;
+pub mod color;
 pub mod frame;
 pub mod opus;
 pub mod packet;

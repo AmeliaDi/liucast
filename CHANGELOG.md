@@ -9,6 +9,57 @@ Todos los cambios relevantes de LiuCast. El workspace sigue una sola versión
 
 ### Añadido
 
+- **LUT 1D/3D `.cube`, chroma key / luma key y cadena de filtros en `record-live`:**
+  `crates/video/src/lut.rs` parsea `.cube` 1D/3D en Rust puro (`parse_cube`,
+  `Lut`, `LutSpace::{Log,Rec709}`, `apply_lut_frame`,
+  `apply_lut_frame_with_effects`, `LutCache`) con interpolación tetraédrica o
+  trilinear, intensidad 0–100 %, validación estricta de tamaño/NaN/Inf y
+  caché de tabla en memoria. `crates/video/src/key.rs` implementa
+  `ChromaKeyConfig` (`similarity`/`smoothness`/`spill_suppression`/
+  `luma_preserve`/`clip_black`/`clip_white`/`MASK_VIEW`, `parse_hex_color`),
+  `LumaKeyConfig`, `apply_chroma_key`, `premultiply_keyed_frame` y
+  `solid_frame`; el alpha keyed se aplana a negro opaco antes de NV12 para no
+  dejar halos en `16:9` ni `9:16`. `crates/video/src/pixel.rs` añade
+  `expand_padding_byte` (BGRX/RGBX), `rgba_to_p010`/`p010_to_nv12` y
+  `p010_to_nv12` declarado (el 10-bit real en VA-API sigue `Unsupported`
+  honesto). `crates/video/src/color.rs` cubre `BT709_LIMITED`/
+  `BT709_FULL`/`BT2020_LIMITED`/`BT2020_FULL` con transferencias
+  `Sdr`/`Pq`/`Hlg` y metadatos en SPS H.264/H.265/AV1
+  (`*_config_with_color` en `crates/codec`).
+- **`record-live` con filtros de vídeo:** `RecordLiveOptions` y el parser
+  aceptan `--lut PATH`, `--lut-intensity`, `--lut-space-in|out log|rec709`,
+  `--lut-order antes|despues`, `--lut-tetra si|no`, `--chroma-key
+  green|verde|blue|azul|#RRGGBB`, `--key-similarity|smoothness|spill|luma-preserve`,
+  `--key-clip-black|white`, `--key-mask-view`, `--luma-key`,
+  `--luma-threshold`, `--transfer sdr|pq|hlg`, `--colorspace bt709|bt2020`,
+  `--range limitado|completo`, `--dither si|no`, `--noise si|no` y
+  `--bayer 4x4|8x8` (documentados en `--help`). `FilterChain`/`LutStage`
+  construyen la cadena a partir de CLI > parámetros de nodos `LUT`/`CHROMA KEY`/
+  `COLOR/TRAMA` > defaults, aplican LUT/key/color/dither/ruido antes o después
+  de la conversión NV12 (`apply` + `flatten_keyed`, `encoder_effects()`) y
+  degradan honesto en frames no 4-byte con un `warn` único. La UI traduce los
+  nodos activos del grafo a flags (`recording_filter_arguments`, Linux) al
+  lanzar `record-live`.
+- **Grafo y UI:** `FilterKind::{Lut,ChromaKey}` en `crates/graph` con puertos
+  `VIDEO_IN`/`VIDEO_BGRA_OUT`, `GraphNode::{param,set_param,remove_param}`,
+  `Graph::{node_param,set_node_param}`; `NodeParams` de `ui-core` amplía
+  `colorspace,range,bayer,noise,noise_intensity,transfer,lut_file,
+  lut_intensity,lut_space_in,lut_space_out,lut_order,lut_tetrahedral,
+  lut_compare,key_color,key_similarity,key_smoothness,key_spill,
+  key_luma_preserve,key_clip_black,key_clip_white,key_mask_view,luma_key,
+  luma_threshold`; el inspector pinta las filas de `FORMAT/COLOR`, `LUT` y
+  `CHROMA_KEY`; `ChromeState{dither_enabled,noise_enabled,noise_seed}` viaja en
+  el snapshot.
+- **Tests:** `liucast-app` 7 (`parser_accepts_video_filter_flags_and_rejects_bad_values`,
+  `filter_chain_applies_identity_and_swap_luts_in_place`,
+  `filter_chain_applies_chroma_key_luma_key_and_flattens_to_opaque_black`,
+  `filter_chain_degrades_honestly_on_planar_frames`,
+  `filter_chain_lut_order_despues_moves_effects_out_of_the_encoder`,
+  `filter_chain_reads_graph_node_params_and_cli_wins`,
+  `filter_chain_reads_lut_node_params_and_cli_overrides`), más
+  `recording_filter_arguments_translate_graph_nodes_and_chrome_toggles`
+  (`main.rs`), además de los tests de `video` (LUT/color/key/pixel),
+  `codec` (`color.rs`) y `ui-core` (controles LUT/key).
 - **Viewport adaptable y monitor de previsualización en vivo en la UI:**
   `liucast-ui` arranca con base `1280x720` (`WIDE_WIDTH`/`WIDE_HEIGHT`,
   `MIN 960x540`, `MAX 3840x2160`, `layout_for`/`render_ui_sized`) y conserva

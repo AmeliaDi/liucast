@@ -156,25 +156,24 @@ pub fn escape_rbsp(rbsp: &[u8]) -> Vec<u8> {
     output
 }
 
+/// Remove emulation-prevention bytes from an RBSP NAL payload (not including
+/// the NAL header). Handles consecutive escapes (e.g. long zero runs) the way
+/// H.264/H.265 specify: a `0x03` following two output zero bytes is dropped and
+/// the next byte is copied verbatim.
 pub fn unescape_rbsp(payload: &[u8]) -> Result<Vec<u8>, CodecError> {
     let mut output = Vec::with_capacity(payload.len());
-    let mut index = 0;
-    while index < payload.len() {
-        if index + 2 < payload.len()
-            && payload[index] == 0
-            && payload[index + 1] == 0
-            && payload[index + 2] == 3
-        {
-            output.push(0);
-            output.push(0);
-            index += 3;
-            if index < payload.len() {
-                output.push(payload[index]);
-                index += 1;
-            }
+    let mut zeros = 0_u8;
+    for &byte in payload {
+        if zeros >= 2 && byte == 0x03 {
+            // Emulation-prevention byte; the following byte is data.
+            zeros = 0;
+            continue;
+        }
+        output.push(byte);
+        if byte == 0 {
+            zeros = zeros.saturating_add(1);
         } else {
-            output.push(payload[index]);
-            index += 1;
+            zeros = 0;
         }
     }
     Ok(output)
@@ -348,5 +347,28 @@ mod tests {
         let encoded = obu(1, &[0xaa]).unwrap();
         assert_eq!(encoded, [0x0a, 0x01, 0xaa]);
         assert!(obu(16, &[]).is_err());
+    }
+
+    #[test]
+    fn escape_and_unescape_round_trip_consecutive_escapes() {
+        // Long zero runs produce chained `00 00 03` sequences; the previous
+        // unescape implementation failed to strip the second escape.
+        for length in 0..=16_usize {
+            let rbsp: Vec<u8> = core::iter::repeat_n(0_u8, length).collect();
+            let escaped = escape_rbsp(&rbsp);
+            assert_eq!(unescape_rbsp(&escaped).unwrap(), rbsp, "length {length}");
+        }
+        let adversarial = [
+            0x90, 0, 0, 0, 0, 0, 0x78, 0, 0, 3, 0, 0, 0, 0x01, 0, 0, 2, 0, 0, 1, 0x00,
+        ];
+        let escaped = escape_rbsp(&adversarial);
+        assert_eq!(unescape_rbsp(&escaped).unwrap(), adversarial);
+        // Trailing escape with no following byte must also be stripped.
+        assert_eq!(unescape_rbsp(&[0, 0, 3]).unwrap(), [0, 0]);
+        // A legitimate `00 00 03` in the RBSP survives as `00 00 03 03`.
+        let with_three = [0, 0, 3, 0];
+        let escaped = escape_rbsp(&with_three);
+        assert_eq!(escaped, [0, 0, 3, 3, 0]);
+        assert_eq!(unescape_rbsp(&escaped).unwrap(), with_three);
     }
 }

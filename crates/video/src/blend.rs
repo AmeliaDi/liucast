@@ -61,22 +61,42 @@ pub fn blend_pixel(source: [u8; 4], destination: [u8; 4], opacity: u8) -> [u8; 4
 }
 
 fn ensure_match(source: &RawVideoFrame, destination: &RawVideoFrame) -> Result<(), VideoError> {
-    match source.format {
-        PixelFormat::Rgba8 | PixelFormat::Bgra8 => {}
-        other => return Err(VideoError::UnsupportedFormat(other)),
+    if !source.format.is_4byte() {
+        return Err(VideoError::UnsupportedFormat(source.format));
     }
-    match destination.format {
-        PixelFormat::Rgba8 | PixelFormat::Bgra8 => {}
-        other => return Err(VideoError::UnsupportedFormat(other)),
+    if !destination.format.is_4byte() {
+        return Err(VideoError::UnsupportedFormat(destination.format));
     }
     if source.format != destination.format {
         return Err(VideoError::InvalidConfig(
-            "source and destination must share RGBA/BGRA layout".into(),
+            "source and destination must share the same 4-byte layout".into(),
         ));
     }
     validate_frame(source)?;
     validate_frame(destination)?;
     Ok(())
+}
+
+/// Blend for opaque 4-byte layouts (`BGRX8`/`RGBX8`) whose 4th byte is padding.
+/// The source and destination alpha are treated as 255 and the output padding
+/// byte is written as 255 so the result is deterministic.
+// TODO(opt-hw): add an AVX2/NEON opaque variant that skips alpha math entirely;
+// today this portable row is only hit for BGRX/RGBX overlays.
+fn blend_row_opaque_portable(source_row: &[u8], destination_row: &mut [u8], opacity: u8) {
+    for (src, dst) in source_row
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(destination_row.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let mut opaque_src = *src;
+        opaque_src[3] = 255;
+        let mut opaque_dst = *dst;
+        opaque_dst[3] = 255;
+        let mut result = blend_pixel(opaque_src, opaque_dst, opacity);
+        result[3] = 255;
+        *dst = result;
+    }
 }
 
 /// Writes the premultiplied form of `source` into an RGBA/BGRA output buffer.
@@ -152,15 +172,24 @@ pub fn blend_layer_into(
     let span = (end_x - start_x) as usize;
     let src_x0 = (start_x - i64::from(x)) as usize;
     let dst_x0 = start_x as usize;
+    let opaque = source.format.has_padding_byte();
     for dst_y in start_y as usize..end_y as usize {
         let src_y = (dst_y as i64 - i64::from(y)) as usize;
         let src_start = src_y * source.stride + src_x0 * 4;
         let dst_start = dst_y * destination.stride + dst_x0 * 4;
-        blend_row_portable(
-            &source.data[src_start..src_start + span * 4],
-            &mut destination.data[dst_start..dst_start + span * 4],
-            opacity,
-        );
+        if opaque {
+            blend_row_opaque_portable(
+                &source.data[src_start..src_start + span * 4],
+                &mut destination.data[dst_start..dst_start + span * 4],
+                opacity,
+            );
+        } else {
+            blend_row_portable(
+                &source.data[src_start..src_start + span * 4],
+                &mut destination.data[dst_start..dst_start + span * 4],
+                opacity,
+            );
+        }
     }
     Ok(())
 }

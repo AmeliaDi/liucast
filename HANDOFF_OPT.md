@@ -93,6 +93,10 @@ WASAPI como `Live` (compilados para x64/ARM64) y WGC como `Detected`.
 | Estabilidad prolongada | **Medido (v0.2.0, host Linux x64):** 5 min continuos `record-live` dual 1280x720@30 + 720x1280@30 (synthetic, AAC-LC) con 0 drops/resyncs/reconnects, deriva A/V -8 ms, RSS 65 960→67 416 kB (pico 76 632) y VRAM estable; `ui --headless --mock --duration-ms` 60 s y 300 s con RSS +64 kB y `recent_events=8`. Detalle en la sección 3. No se ejecutó 1 h ni 1080p60. |
 | Fuzzing de parsers | **Funcional (básico, determinista):** corpus LCG propio sin `cargo-fuzz` en MKV, fMP4 (`trun` acotado con `checked_div`), RTMP AMF0 (`MAX_AMF_DEPTH=32`), chunk (`MAX_PEER_CHUNK_SIZE=16 MiB`), URL y TLS 1.3 (records, handshake, AES-GCM, DER, curvas, RSA, X.509). |
 | Control | **Funcional:** perfiles, escenas, fuentes, salidas, encoder, telemetría y recomendaciones HW. |
+| LUT 1D/3D `.cube` | **Live en `record-live` y UI:** `crates/video/src/lut.rs` (`parse_cube`, `Lut`, `LutSpace::{Log,Rec709}`, `apply_lut_frame`, `apply_lut_frame_with_effects`, `LutCache`) con interpolación tetraédrica/trilinear, intensidad 0–100 %, bypass, orden antes/después de TRAMA/RUIDO, caché en memoria y `// TODO(opt-hw)` para AVX2/NEON; flags `--lut*` y parámetros de nodo `LUT`. Probado con `.cube` identidad y swap en `record-live` release (H.264+AAC, `ffprobe` OK). |
+| Chroma key / luma key | **Live en `record-live` y UI:** `crates/video/src/key.rs` (`ChromaKeyConfig`, `LumaKeyConfig`, `apply_chroma_key`, `premultiply_keyed_frame`, `solid_frame`), el alpha keyed se aplana a negro opaco (`FilterChain::flatten_keyed`) antes de NV12 para evitar halos en 16:9/9:16; `--chroma-key`, `--key-*`, `--luma-key` y nodo `CHROMA KEY`. Garbage matte y `luma_key.invert` existen en el contrato pero no se exponen en parser/UI. |
+| Color/formatos | **Live (etiquetado):** `crates/video/src/color.rs` (`BT709_LIMITED/FULL`, `BT2020_LIMITED/FULL`, `TransferFunction::{Sdr,Pq,Hlg}`) y `crates/codec` (`VideoColorInfo`, `*_config_with_color`) escriben metadatos en SPS H.264/H.265/AV1; `--transfer pq|hlg` verificado con `ffprobe` (`color_transfer=smpte2084`, `color_space=bt2020nc`, `color_range=pc`). `BGRA8`/`RGBA8`/`BGRX8`/`RGBX8` con `expand_padding_byte`; `P010` declarado y convertido (`rgba_to_p010`/`p010_to_nv12`) pero **el 10-bit real en VA-API no se implementa** (rechazo honesto). HDR real/tone mapping no; solo etiquetado. |
+| `record-live` filtros | **Funcional (Linux):** `FilterChain`/`LutStage` en `crates/app/src/record_live.rs` combinan CLI > parámetros de nodos `LUT`/`CHROMA KEY`/`COLOR/TRAMA` > defaults, aplican LUT/key/color/dither/ruido antes o después de la conversión NV12 (`apply`, `flatten_keyed`, `encoder_effects()`), degradan honesto en frames no 4-byte (warn único) y pasan los toggles `dither`/`noise`/`bayer` desde `ChromeState` de la UI (`recording_filter_arguments`). |
 | Empaquetado | **Funcional:** `cargo run -p xtask -- package` genera `.deb` amd64/arm64, `.exe` Windows x64/arm64 y `SHA256SUMS.txt` deterministas en `dist/` (ignorado por Git). |
 
 ### Detectado, contrato o no disponible
@@ -105,6 +109,8 @@ WASAPI como `Live` (compilados para x64/ARM64) y WGC como `Detected`.
 | V4L2 / WGC | **Contrato compilado y detección**; sin sesión (WGC item/frame pool sin implementar). |
 | DXGI Desktop Duplication / WASAPI | **Live compilado en Windows x64/ARM64** (`capture::windows::dxgi`/`wasapi`, thread dedicado + cola acotada, staging BGRA/RGBA, PCM S16_LE con `AUTOCONVERTPCM` y respaldo F32→S16, loopback por `device` con "loopback"); sin ejecución nativa Windows. |
 | Captura Linux sin master DRM / formatos KMS no lineales | **Fallo explícito:** bajo KWin Wayland `GETFB2` no entrega handles sin DRM master; el fallback KMS solo soporta framebuffer primario lineal 8-bit (XRGB/ARGB/XBGR/ABGR). |
+| 10-bit `P010` real y HDR | **Solo contrato/etiquetado:** `rgba_to_p010`/`p010_to_nv12` existen en `crates/video/src/pixel.rs` y `PixelFormat::P010` en `crates/codec`, pero VA-API rechaza 10-bit (`Unsupported` honesto) y no hay tone mapping PQ/HLG; `--transfer pq|hlg` solo escribe metadatos. |
+| Filtros de vídeo fuera de `record-live` | **Parcial:** LUT/chroma/luma/color/dither/ruido se aplican en `record-live` (Linux) y se editan en la UI; la vista Nodos no ejecuta aún conversiones en el motor (`liucast-graph` modela nodos y parámetros; los kernels viven en `liucast-video`). `lut_compare` (A/B) es solo UI, garbage matte y `luma_key.invert` no se exponen en parser/UI, y `NoiseConfig` solo tiene ON/OFF (sin intensidad en `record-live`; `noise_intensity` de UI no se usa). `--lut-space log` aplica una curva Log→Rec709 aproximada (`powf(2.2)*1.2`). |
 | `record` comprimido con audio | **Limitado:** `record` clásico sigue siendo sintético (RAW/PCM/AAC vía `SoftwareSession`); `record-live` cubre Linux con VA-API H.264 (+ H.265 en `vaapi-smoke`) y audio AAC-LC o PCM. Opus/FLAC como encoder de grabación siguen en contrato (solo headers/`CodecPrivate`), y `record --video-codec h264 --audio-codec aac` sin backend combinado falla explícita. |
 | SRT | **Contract:** codecs de paquetes y handshake; sin caller/listener, ACK, pérdida ni cifrado extremo a extremo. |
 | WHIP/WebRTC | **Contract:** señalización HTTP/SDP; sin ICE, DTLS, SRTP ni medios. |
@@ -154,7 +160,7 @@ build. Si `LIB` y el caché de cargo-xwin faltan, el build script avisa y activa
 
 ## 2. Matriz de compilación y tests
 
-Comandos ejecutados el 2026-12-28 desde `liucast/` (versión `0.2.0`):
+Comandos ejecutados el 2026-12-28 desde `liucast/` (versión `0.2.0`); **re-verificados el 2026-12-29 en la fase 45** (LUT/chroma key/color/`FilterChain`, sin cambios en la matriz):
 
 - `cargo run -q -p xtask -- verify`: **PASS** (log en `target/verify-0.2.0.log`).
 - `cargo run -q -p xtask -- matrix`: **4/4 PASS** (log en `target/matrix-0.2.0.log`, `exit 0`), ejecutando por objetivo
@@ -162,7 +168,9 @@ Comandos ejecutados el 2026-12-28 desde `liucast/` (versión `0.2.0`):
   --all-targets --target <triple> -- -D warnings`.
 - `cargo test --workspace -- --test-threads=1`: **PASS**, 464 passed, 0 failed,
   11 ignored (incluye los tests nuevos de `capture` Windows/WASAPI que corren en
-  Linux host, los de `record-live` dual/AAC, `ui-core` y `ui`).
+  Linux host, los de `record-live` dual/AAC, `ui-core` y `ui`). **Fase 45
+  (2026-12-29, CI simulada sin Wayland/portal/ALSA/DRM):** 603 passed, 0
+  failed, 12 ignored.
 - `cargo run -q -p xtask -- windows-dll --target x86_64-pc-windows-msvc` y
   `--target aarch64-pc-windows-msvc`: **PASS**; compila/enlaza la DLL con
   `cargo-xwin`, valida machine `0x8664`/`0xAA64` y las 6 exportaciones
@@ -330,6 +338,11 @@ TLS 1.3 y cualquier atajo que degrade a texto plano.
 | `crates/app/src/record_live.rs` — `video_worker` | Ambos encodes (landscape y portrait) comparten hilo; separar carriles para aislamiento de latencia (`// TODO(opt-hw)` de scheduling). |
 | `crates/codec/src/aac.rs` — `AacLcEncoder` (`TODO(opt-hw)`) | MDCT 2048 puntos escalar `f64` por canal y reconstrucción de frame ~20 veces en la búsqueda de ganancia; vectorizar mariposas AVX2/FMA/NEON y cachear el frame reconstruido. |
 | `crates/codec/src/opus.rs` — `OpusEncoder` (`TODO(opt-hw)`) | Contrato sin CELT/SILK; implementar MDCT/bandas/energía con bloques cortos AVX2/NEON y FEC opcional. |
+| `crates/video/src/lut.rs` — `apply_lut_frame`, `apply_lut_frame_with_effects`, `sample_*`, `parse_cube` (`TODO(opt-hw)`) | **Nuevo (fase 45):** muestreo f32 escalar por píxel de la tabla 3D (tetraédrico o trilinear) y segundo pase RGB escalar (`apply_effects_plane_frame`) cuando `lut_order=despues`; vectorizar con AVX2/FMA y NEON, fusionar con la conversión NV12 y eliminar el pase extra de efectos. |
+| `crates/video/src/key.rs` — `apply_chroma_key`, `premultiply_keyed_frame` (`TODO(opt-hw)`) | **Nuevo (fase 45):** conversión Cb/Cr, comparación de color, suavizado y spill suppression escalares por píxel; SIMD AVX2/NEON con clamp/flags bit-exactos y procesar en bloques 2x2 alineados a la conversión NV12. |
+| `crates/video/src/pixel.rs` — `rgba_to_p010`, `p010_to_nv12`, `expand_padding_byte` (`TODO(opt-hw)`) | **Nuevo (fase 45):** kernels escalares para 10-bit y padding BGRX/RGBX; AVX2/NEON cuando VA-API/salida 10-bit real exista, manteniendo oráculo escalar. |
+| `crates/app/src/record_live.rs` — `FilterChain::apply`, `FilterChain::flatten_keyed` (`TODO(opt-hw)`) | **Nuevo (fase 45):** `apply` y `flatten_keyed` corren en el mismo hilo `video_worker` antes de cada encode (copia `solid_frame`+blend por frame keyed); usar pool de frames, `Arc` sin copia y un hilo por rama para que 9:16 no frene 16:9. Con `--lut-order despues` los efectos salen del encoder VA-API y se aplican por píxel en CPU (2.º pase), perdiendo el kernel fused NV12 SIMD. |
+| `crates/video/src/nv12.rs` — `rgba_to_nv12` con `PixelEffects` (`TODO(opt-hw)`) | **Nuevo (fase 45):** efectos dither/ruido dentro de la conversión (dispatch `liucast_video` AVX2/NEON bit-exact); medir coste del ruido por muestra y considerar tabla precomputada por fila. |
 | `crates/ui/src/native/mod.rs` — `render_ui` (`TODO(opt-hw)`) | Render software 960x540 en CPU (biseles, glifos, dither, ruido) por frame; evaluar dirty-rect / SIMD fill+dither y blit X11/Win32 sin copia. |
 | `crates/capture/src/linux/pipewire.rs` — `process_callback`/`copy_pipewire_buffer` | Copia actual: un `memcpy` por frame desde el buffer BGRx/RGBx mapeado de PipeWire a `Vec<u8>` con `stride` (ver `TODO(opt-hw)`). Importar DMA-BUF directamente como superficie VA-API (`vaCreateSurfaces`/modifiers) y conversión BGRx→NV12 SIMD AVX2/NEON para eliminar copia y conversión CPU. |
 | `crates/encoder/src/vaapi.rs` — `rgba_to_nv12` | **SIMD implementado:** AVX2/SSSE3/SSE4.1 para luma y croma 2x2 en x86_64; NEON `vld4q_u8`/pairwise para aarch64; fallback escalar idéntico. 425.49→753.45 Mpixel/s (1.77×) en 2560x1440. Tests bit-a-bit con RGBA/BGRA, stride y colas. La importación DMA-BUF/VA-API zero-copy sigue pendiente. |
@@ -856,3 +869,48 @@ reproducibles de la sección 3.
       para cachear fd/tarjeta); el build debug a 2560x1440 no alcanza tiempo
       real en grabación (usar `--release`); no hay test visual automatizado
       del mezclador (la evidencia es el QA manual con OCR).
+32. **LUT 1D/3D, chroma/luma key, espacios de color y `FilterChain` (fase 45).**
+    - **LUT:** `crates/video/src/lut.rs` (`parse_cube`, `Lut`, `LutSpace`,
+      `apply_lut_frame`, `apply_lut_frame_with_effects`, `LutCache`);
+      interpolación tetraédrica o trilinear, intensidad 0–100 %, clamp de rango y
+      rechazo de tamaños/NaN/Inf inválidos.
+    - **Key:** `crates/video/src/key.rs` (`ChromaKeyConfig`, `LumaKeyConfig`,
+      `apply_chroma_key`, `premultiply_keyed_frame`, `solid_frame`);
+      `FilterChain::flatten_keyed` aplana el alpha keyed a negro opaco antes de
+      NV12 para no dejar halos en 16:9/9:16.
+    - **Color/formatos:** `crates/video/src/color.rs` (`BT709_LIMITED`/
+      `BT709_FULL`/`BT2020_LIMITED`/`BT2020_FULL`, `TransferFunction::{Sdr,Pq,Hlg}`),
+      `crates/codec::color::VideoColorInfo` + `*_config_with_color` en SPS
+      H.264/H.265/AV1; `crates/video/src/pixel.rs` (`expand_padding_byte`,
+      `rgba_to_p010`, `p010_to_nv12`).
+    - **`record-live`:** `FilterChain`/`LutStage` y los flags `--lut*`,
+      `--chroma-key`, `--key-*`, `--luma-key`, `--luma-threshold`, `--transfer`,
+      `--colorspace`, `--range`, `--dither`, `--noise`, `--bayer`; precedencia
+      CLI > parámetros de nodos `LUT`/`CHROMA KEY`/`COLOR/TRAMA` > defaults;
+      degradación honesta en frames no 4-byte con un `warn` único.
+    - **Grafo/UI:** `FilterKind::{Lut,ChromaKey}`, `GraphNode::param`/
+      `Graph::{node_param,set_node_param}` (valor acotado a 128 bytes),
+      `NodeParams` con 24 claves nuevas de color/LUT/key, controles en el
+      inspector, `ChromeState` en el snapshot y `recording_filter_arguments`
+      en `crates/app/src/main.rs` para pasar los nodos activos a `record-live`.
+    - **Verificación (2026-12-29):** `xtask verify` PASS (`self-test: ok (2
+      tracks, 8 blocks, 20844 bytes)`, Blood `check/test/lint` OK),
+      `xtask matrix` 4/4 PASS (`-D warnings`), CI simulada 603 passed / 0 failed /
+      12 ignored; prueba release real `record-live --video-source synthetic
+      --width 640 --height 360 --audio-capture synthetic --duration-ms 3000`
+      con `.cube` identidad, `--chroma-key green`, `--transfer pq`,
+      `--colorspace bt2020`, `--range completo`, `--dither si --noise si
+      --bayer 8x8`, `--lut-order despues`: ok, drift -39 ms, 91 paquetes;
+      `ffprobe`: `h264 640x360 yuvj420p color_range=pc color_space=bt2020nc
+      color_transfer=smpte2084`, audio `aac 48000/2`; `ffmpeg -f null -` exit 0.
+      Prueba dual 16:9+9:16 con todos los filtros: ok, 231330 + 192164 bytes,
+      drift -9 ms.
+    - **Deuda honesta:** `P010`/10-bit real en VA-API `Unsupported`; HDR real
+      sin tone mapping (solo etiquetado PQ/HLG); `NoiseConfig` sin intensidad en
+      `record-live`; `lut_compare`, garbage matte y `luma_key.invert` no se
+      exponen en parser/UI; `--lut-space log` es una aproximación
+      (`powf(2.2)*1.2`); `Graph::set_node_param` limita valores a 128 bytes
+      (rutas LUT largas se rechazan); el build debug a 640x360 con filtros cae a
+      ~5 fps y puede superar el límite de deriva de 100 ms (usar `--release`);
+      los filters corren en el hilo `video_worker` (pool/hilo dedicado por rama
+      sigue pendiente, ver §3).
