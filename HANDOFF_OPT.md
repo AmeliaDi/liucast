@@ -215,6 +215,25 @@ Comandos ejecutados el 2026-12-28 desde `liucast/` (versión `0.2.0`):
 
 `xtask package`: **PASS**; `dist/liucast_0.2.0_{amd64.deb,arm64.deb,windows_x64.exe,windows_arm64.exe}` y `SHA256SUMS.txt` (4 líneas) generados; `sha256sum -c SHA256SUMS.txt` OK (4/4).
 
+**Nota de verificación 2026-12-29 (fase panel izquierdo + inspector contextual):**
+sobre el mismo HEAD (`76f48bb`) más la fase de `ui-core`/`ui`/`app` descrita en
+la sección 4 (punto 28):
+
+- `cargo run -q -p xtask -- verify`: **PASS** (all checks passed).
+- `cargo run -q -p xtask -- matrix`: **4/4 PASS** (Linux x64, Linux ARM64,
+  Windows x64, Windows ARM64; aviso esperado «Blood DLL build skipped for
+  Windows»).
+- CI simulada (`env -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u
+  XDG_RUNTIME_DIR -u DISPLAY`) con `cargo test --workspace --
+  --test-threads=1`: **546 passed, 0 failed, 12 ignored** (`liucast-ui` 51 + 1
+  ignored, `liucast-ui-core` 42, `liucast-app` 35 + 1 ignored).
+- `cargo fmt --all -- --check`: clean. Inventario: 562 `#[test]` en `crates/`,
+  77 `TODO(opt-hw)` en `crates/` (sin incremento en esta fase).
+- Límites: `dump_ui_bmps_for_visual_review` es `#[ignore]` (BMPs se revisan a
+  mano; no hay prueba visual automatizada); la edición de parámetros usa el
+  camino atómico `StudioController::set_node_param` ya verificado en la fase
+  de hot-swap.
+
 La matriz no ejecuta binarios cruzados ni valida drivers. Los `.exe` de
 `xtask package` se generan con `cargo-xwin` y `LIOCAST_BLOOD_SKIP_BUILD=1`
 (empaquetado determinista sin DLL); en cambio `cargo xwin build -p liucast-app`
@@ -717,3 +736,38 @@ reproducibles de la sección 3.
       (record_live). Límites: el preview solo se alimenta en Linux desde
       `record-live`/UI; en Windows el canvas wide pinta ver/mock, sin captura
       en vivo; no se añadió prueba de fps del renderer wide.
+28. **Panel izquierdo modular + inspector contextual completo (fase actual).**
+    `liucast-ui-core` añade `NodeParams` (`value_for`/`set_value`/`step_control`
+    /`toggle_control`/`cycle_control` con clamps), labels públicos en español
+    (`format_label`, `scale_label`, `colorspace_label`, `range_label`,
+    `bayer_label`, `color_label`, `codec_label`), `InspectorControl::{kind,
+    step,param_key,label_es}` e `inspector_rows(kind)` (filas completas por
+    tipo de nodo: entradas `PANTALLA`/`PIPEWIRE`/`CAMARA`/`DRM`, audio
+    `ALSA`/`MIC`/`SISTEMA`, filtros `COLOR`/`TRAMA`, widgets `CHAT`/`ALERTA`/
+    `DONAC`/`METRIC`/`TEXTO`/`IMAGEN`/`CAMARA` y salidas `MKV`/`TWITCH`/
+    `YOUTUBE`/`TIKTOK`/`RTMP`/`SRT`), `NodeInspector.{kind,rows}`, edición
+    atómica `commit_node_param` vía `StudioController::set_node_param`
+    (`Ok(false)` si el grafo rechaza, sin `Err`), handlers
+    `node_param_step/toggle/cycle/text_focus/trigger`, y CRUD de escenas
+    (`create_scene`, `duplicate_scene`, `begin_rename_scene`,
+    `scene_rename_char/backspace/commit`) y vínculo capa↔nodo
+    (`link_layer_node`/`unlink_layer_node`). `liucast-ui` añade 13 `UiEvent`
+    nuevos y `scene_rename`/`inspector_focus_control` en `UiSnapshot`.
+    `native/mod.rs`: `NODE_PALETTE` (16 nodos), paleta 2 columnas, rejilla
+    `NODOS:`, ESCENAS `[+]`/`[D]`/`[R]` con campo de renombrado, CAPAS botón
+    `N` (`N{node}`/`N-`), `UiHit::{InspectorRow,AddNode,SceneAdd,SceneDup,
+    SceneRename,LayerLink}` y `draw_node_inspector` pinta las filas extendidas
+    (Step/Toggle/Cycle/Text/Trigger) con valores reales (`%`, `dB`, `{w}x{h}`,
+    `fps`, `deg`, `SI/NO`, `x{n}`, `{}k`, `{}f`, `OK/PEND`). `interaction.rs`
+    añade `Key::Enter`, `scene_renaming`, `sync_flags` de 3 argumentos y los
+    brazos de todos los hits nuevos; `x11.rs`/`win32.rs` pasan
+    `scene_rename.is_some()`; `app/src/main.rs` enruta los 13 eventos.
+    - **Verificación:** `xtask verify` PASS, `xtask matrix` 4/4 PASS (-D
+      warnings), CI simulada 546 passed / 0 failed / 12 ignored. Tests nuevos:
+      `ui-core` 7, `ui` 5 + `dump_ui_bmps_for_visual_review` (`#[ignore]`),
+      `interaction` 1 (`scene_renaming_owns_characters_and_enter_commits`).
+      Lints corregidos: `needless_return`, `unnecessary_get_then_check`.
+      Límites: no hay test visual automatizado (solo BMPs manuales); las
+      filas del inspector dependen de `inspector_rows(kind)` y su valor se
+      formatea en la UI; `LinkLayerNode` vincula la capa seleccionada al nodo
+      seleccionado (`selected_node`) y no crea nodos nuevos.

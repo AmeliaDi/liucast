@@ -12,8 +12,8 @@ use liucast_core::{Rect, Scene, SceneId, SourceId};
 use liucast_graph::{Graph, NodeKind, NodeThumbnail};
 pub use liucast_ui_core::ViewMode;
 use liucast_ui_core::{
-    AudioChannel, ChromeState, ConfigAction, ConfigState, LeftTab, NodeInspector, OutputDraft,
-    PaletteCategory, PreviewState, RecentEvent, UiCore, UiModuleKind, UiModuleStatus,
+    AudioChannel, ChromeState, ConfigAction, ConfigState, InspectorControl, LeftTab, NodeInspector,
+    OutputDraft, PaletteCategory, PreviewState, RecentEvent, UiCore, UiModuleKind, UiModuleStatus,
 };
 use liucast_widget::{CanvasSpec, WidgetKind, WidgetLayout};
 
@@ -175,6 +175,41 @@ pub enum UiEvent {
     InspectorChar(char),
     InspectorBackspace,
     BlurInspector,
+    // Modular left panel: scenes CRUD.
+    CreateScene,
+    DuplicateScene(SceneId),
+    BeginRenameScene(SceneId),
+    SceneRenameChar(char),
+    SceneRenameBackspace,
+    SceneRenameCommit,
+    // Extended contextual inspector rows.
+    NodeParamStep {
+        node: u64,
+        control: InspectorControl,
+        delta: i32,
+    },
+    NodeParamToggle {
+        node: u64,
+        control: InspectorControl,
+    },
+    NodeParamCycle {
+        node: u64,
+        control: InspectorControl,
+    },
+    NodeParamTextFocus {
+        node: u64,
+        control: InspectorControl,
+    },
+    NodeParamTrigger {
+        node: u64,
+        control: InspectorControl,
+    },
+    // Layer <-> graph node binding.
+    LinkLayerNode {
+        widget: u64,
+        node: u64,
+    },
+    UnlinkLayerNode(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -231,6 +266,10 @@ pub struct UiSnapshot {
     pub palette_results: Vec<NodeKind>,
     pub node_inspector: Option<NodeInspector>,
     pub inspector_text_focus: bool,
+    /// Active scene rename field: `(scene id, current text)`.
+    pub scene_rename: Option<(SceneId, String)>,
+    /// Control owning the keyboard for an extended inspector text row.
+    pub inspector_focus_control: Option<InspectorControl>,
     /// Target frame rate of the active canvas (used by the compact telemetry
     /// line while recording; zero means unknown).
     pub target_fps: u32,
@@ -326,6 +365,8 @@ impl UiSnapshot {
             palette_results: snapshot.palette_results,
             node_inspector: snapshot.node_inspector,
             inspector_text_focus: snapshot.inspector_text_focus,
+            scene_rename: snapshot.scene_rename,
+            inspector_focus_control: snapshot.inspector_focus_control,
             target_fps,
             recent_events: snapshot.recent_events,
             preview: snapshot.preview,
@@ -488,7 +529,20 @@ impl UiModel {
             | UiEvent::NodeIngestBackspace(_)
             | UiEvent::InspectorChar(_)
             | UiEvent::InspectorBackspace
-            | UiEvent::BlurInspector => Ok(None),
+            | UiEvent::BlurInspector
+            | UiEvent::CreateScene
+            | UiEvent::DuplicateScene(_)
+            | UiEvent::BeginRenameScene(_)
+            | UiEvent::SceneRenameChar(_)
+            | UiEvent::SceneRenameBackspace
+            | UiEvent::SceneRenameCommit
+            | UiEvent::NodeParamStep { .. }
+            | UiEvent::NodeParamToggle { .. }
+            | UiEvent::NodeParamCycle { .. }
+            | UiEvent::NodeParamTextFocus { .. }
+            | UiEvent::NodeParamTrigger { .. }
+            | UiEvent::LinkLayerNode { .. }
+            | UiEvent::UnlinkLayerNode(_) => Ok(None),
         }
     }
 
@@ -554,6 +608,8 @@ impl UiModel {
             palette_results: Vec::new(),
             node_inspector: None,
             inspector_text_focus: false,
+            scene_rename: None,
+            inspector_focus_control: None,
             target_fps: 0,
             recent_events: Vec::new(),
             preview: PreviewState::default(),

@@ -29,6 +29,34 @@ const GRAPH_VIDEO_FILTER_NODE: u64 = 3;
 /// Audio capture node in the default graph.
 const GRAPH_AUDIO_CAPTURE_NODE: u64 = 2;
 
+/// Longest accepted scene name (deterministic validation shared with the UI).
+pub const MAX_SCENE_NAME_LEN: usize = 40;
+
+fn validated_scene_name(name: &str) -> Result<String, ControlError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(ControlError::InvalidConfig(
+            "scene name must not be empty".into(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_SCENE_NAME_LEN {
+        return Err(ControlError::InvalidConfig(format!(
+            "scene name exceeds {MAX_SCENE_NAME_LEN} characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn duplicate_scene_name(name: &str) -> String {
+    let candidate = format!("{name} 2");
+    if candidate.chars().count() <= MAX_SCENE_NAME_LEN {
+        return candidate;
+    }
+    let mut cut: String = candidate.chars().take(MAX_SCENE_NAME_LEN).collect();
+    cut = cut.trim_end().to_string();
+    cut
+}
+
 #[derive(Clone, Debug)]
 pub struct StudioProfile {
     pub name: String,
@@ -502,6 +530,95 @@ impl StudioController {
         self.profile.add_scene(scene);
     }
 
+    /// Current frame sequence counter of the graph runner (monotonic, survives
+    /// hot-swaps). Exposed so atomic edits can assert telemetry continuity.
+    pub fn frame_seq(&self) -> u64 {
+        self.frame_seq
+    }
+
+    /// Creates a new empty scene with the next free id. The active scene is
+    /// left unchanged (callers decide when to switch).
+    pub fn create_scene(&mut self, name: &str) -> Result<SceneId, ControlError> {
+        let name = validated_scene_name(name)?;
+        let id = self
+            .profile
+            .scenes
+            .iter()
+            .map(|scene| scene.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.profile.add_scene(Scene::new(id, name));
+        Ok(id)
+    }
+
+    /// Duplicates a scene and every source it owns, assigning fresh source ids
+    /// so the copy never aliases the original. Returns the new scene id.
+    pub fn duplicate_scene(&mut self, id: SceneId) -> Result<SceneId, ControlError> {
+        let source = self
+            .profile
+            .scenes
+            .iter()
+            .find(|scene| scene.id == id)
+            .cloned()
+            .ok_or_else(|| ControlError::NotFound(format!("scene {id}")))?;
+        let new_id = self
+            .profile
+            .scenes
+            .iter()
+            .map(|scene| scene.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let name = duplicate_scene_name(&source.name);
+        let mut copy = Scene::new(new_id, name);
+        let mut next_source = source
+            .sources
+            .iter()
+            .map(|item| item.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        for item in &source.sources {
+            let mut cloned = item.clone();
+            cloned.id = next_source;
+            next_source = next_source.saturating_add(1);
+            copy.add_source(cloned);
+        }
+        self.profile.add_scene(copy);
+        Ok(new_id)
+    }
+
+    /// Renames an existing scene; empty or over-long names are rejected.
+    pub fn rename_scene(&mut self, id: SceneId, name: &str) -> Result<(), ControlError> {
+        let name = validated_scene_name(name)?;
+        let scene = self
+            .profile
+            .scenes
+            .iter_mut()
+            .find(|scene| scene.id == id)
+            .ok_or_else(|| ControlError::NotFound(format!("scene {id}")))?;
+        scene.name = name;
+        Ok(())
+    }
+
+    /// Upserts a node parameter through the atomic hot-swap path: the edit is
+    /// applied to a candidate graph, compiled first, and only then published.
+    /// `frame_seq`, node metrics and active outputs survive the edit; an
+    /// unknown node or an invalid key/value leaves the graph untouched.
+    pub fn set_node_param(
+        &mut self,
+        node: u64,
+        key: &str,
+        value: &str,
+    ) -> Result<BranchPlan, ControlError> {
+        self.apply_graph_edit(|graph| graph.set_node_param(node, key, value))
+    }
+
+    pub fn node_param(&self, node: u64, key: &str) -> Option<&str> {
+        self.graph.node_param(node, key)
+    }
+
     pub fn apply_hardware_recommendation(
         &mut self,
         recommendation: &HardwareRecommendation,
@@ -872,6 +989,7 @@ impl StudioController {
 mod tests {
     use super::*;
     use liucast_codec::PixelFormat;
+    use liucast_core::SourceKind;
     use liucast_stream::{Canvas, PacketSink, SinkError};
     use std::sync::{Arc, Mutex};
 
@@ -1627,5 +1745,197 @@ mod tests {
         let unknown = NodeThumbnail::new(9, 12, 10, vec![0; 120]).unwrap();
         assert!(!controller.record_node_thumbnail(999, unknown));
         assert_eq!(controller.graph_thumbnails().len(), 1);
+    }
+
+    #[test]
+    fn scene_crud_creates_duplicates_and_renames_with_fresh_ids() {
+        let mut controller = StudioController::new(StudioProfile::new("scenes"));
+        let main = controller.profile().active_scene;
+        assert_eq!(main, 1);
+        assert_eq!(controller.profile().scenes.len(), 1);
+
+        // create: next free id, active scene untouched, rejects blank/long.
+        let created = controller.create_scene("  juegos  ").unwrap();
+        assert_eq!(created, 2);
+        assert_eq!(controller.profile().active_scene, main);
+        assert_eq!(
+            controller
+                .profile()
+                .scenes
+                .iter()
+                .find(|scene| scene.id == created)
+                .unwrap()
+                .name,
+            "juegos"
+        );
+        assert!(matches!(
+            controller.create_scene("   "),
+            Err(ControlError::InvalidConfig(_))
+        ));
+        let too_long = "x".repeat(MAX_SCENE_NAME_LEN + 1);
+        assert!(matches!(
+            controller.create_scene(&too_long),
+            Err(ControlError::InvalidConfig(_))
+        ));
+
+        // duplicate: sources cloned with fresh ids, original untouched.
+        controller.select_scene(created).unwrap();
+        let mut source = Source::new(1, "cam", SourceKind::Camera);
+        source.volume = 0.5;
+        controller.add_source(source).unwrap();
+        controller
+            .add_source(Source::new(2, "mic", SourceKind::AudioInput))
+            .unwrap();
+        let copy_id = controller.duplicate_scene(created).unwrap();
+        assert_eq!(copy_id, 3);
+        let copy = controller
+            .profile()
+            .scenes
+            .iter()
+            .find(|scene| scene.id == copy_id)
+            .unwrap();
+        let original = controller
+            .profile()
+            .scenes
+            .iter()
+            .find(|scene| scene.id == created)
+            .unwrap();
+        assert_eq!(copy.name, "juegos 2");
+        assert_eq!(copy.sources.len(), 2);
+        assert_eq!(copy.sources[0].name, "cam");
+        assert_eq!(copy.sources[0].volume, 0.5);
+        assert_eq!(copy.sources[0].id, 3);
+        assert_eq!(copy.sources[1].id, 4);
+        assert_eq!(original.sources[0].id, 1);
+        assert_eq!(original.sources[1].id, 2);
+        assert!(matches!(
+            controller.duplicate_scene(99),
+            Err(ControlError::NotFound(_))
+        ));
+
+        // rename: validates name and unknown id.
+        controller.rename_scene(copy_id, " charla ").unwrap();
+        assert_eq!(
+            controller
+                .profile()
+                .scenes
+                .iter()
+                .find(|scene| scene.id == copy_id)
+                .unwrap()
+                .name,
+            "charla"
+        );
+        assert!(matches!(
+            controller.rename_scene(copy_id, ""),
+            Err(ControlError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            controller.rename_scene(99, "x"),
+            Err(ControlError::NotFound(_))
+        ));
+        // Duplicating a scene whose name already reaches the limit truncates.
+        controller
+            .rename_scene(copy_id, &"z".repeat(MAX_SCENE_NAME_LEN))
+            .unwrap();
+        let long_copy = controller.duplicate_scene(copy_id).unwrap();
+        let long_name = &controller
+            .profile()
+            .scenes
+            .iter()
+            .find(|scene| scene.id == long_copy)
+            .unwrap()
+            .name;
+        assert_eq!(long_name.chars().count(), MAX_SCENE_NAME_LEN);
+    }
+
+    #[test]
+    fn set_node_param_is_atomic_and_preserves_streaming_sequence_and_metrics() {
+        let packets = Arc::new(Mutex::new(Vec::new()));
+        let mut controller = chaos_controller(
+            "node-param",
+            Box::new(CollectSink {
+                packets: Arc::clone(&packets),
+            }),
+        );
+        let frame = rgba_frame(64, 64);
+        let encoded = controller.encode_video(&frame).unwrap();
+        controller.broadcast_packets(&encoded).unwrap();
+        let seq_before = controller.frame_seq();
+        assert_eq!(seq_before, 1);
+        let evals_before = controller
+            .graph_metrics()
+            .nodes
+            .into_iter()
+            .find(|node| node.node == 3)
+            .unwrap()
+            .evals;
+        assert_eq!(evals_before, 1);
+        assert!(controller.is_streaming());
+
+        // Valid edit: published on the graph through the hot-swap path.
+        controller.set_node_param(4, "codec", "h264").unwrap();
+        assert_eq!(controller.node_param(4, "codec"), Some("h264"));
+        assert_eq!(controller.frame_seq(), seq_before);
+        assert!(controller.is_streaming());
+        let evals_after = controller
+            .graph_metrics()
+            .nodes
+            .into_iter()
+            .find(|node| node.node == 3)
+            .unwrap()
+            .evals;
+        assert_eq!(evals_after, evals_before);
+        // In-place update keeps a single entry.
+        controller.set_node_param(4, "codec", "hevc").unwrap();
+        controller
+            .set_node_param(4, "bitrate_kbps", "6000")
+            .unwrap();
+        assert_eq!(controller.node_param(4, "codec"), Some("hevc"));
+        assert_eq!(
+            controller.graph().node(4).unwrap().params.len(),
+            2,
+            "upsert should not append duplicates"
+        );
+
+        // Invalid edits: unknown node and bad key leave graph and stream intact.
+        let before = controller.graph().clone();
+        assert!(matches!(
+            controller.set_node_param(999, "codec", "h264"),
+            Err(ControlError::Graph(GraphError::UnknownNode(999)))
+        ));
+        assert!(matches!(
+            controller.set_node_param(4, "", "x"),
+            Err(ControlError::Graph(GraphError::Json(_)))
+        ));
+        assert_eq!(controller.graph(), &before);
+        assert!(controller.is_streaming());
+
+        // Encoding continues on the same runner after the edits.
+        let encoded = controller.encode_video(&frame).unwrap();
+        controller.broadcast_packets(&encoded).unwrap();
+        assert_eq!(controller.frame_seq(), seq_before + 1);
+        let evals_final = controller
+            .graph_metrics()
+            .nodes
+            .into_iter()
+            .find(|node| node.node == 3)
+            .unwrap()
+            .evals;
+        assert_eq!(evals_final, evals_before + 1);
+
+        // Editing a node param on a broken graph fails atomically: nothing changes.
+        let mut broken = controller.graph().clone();
+        assert!(broken.disconnect(1, 0, 3, 0));
+        // Simulate a locally invalid graph pending rewire: mirror into the
+        // controller graph directly so the candidate edit fails compilation.
+        controller.graph_mut().clone_from(&broken);
+        let broken_before = controller.graph().clone();
+        assert!(matches!(
+            controller.set_node_param(4, "codec", "av1"),
+            Err(ControlError::Graph(GraphError::MissingRequiredInput { .. }))
+        ));
+        assert_eq!(controller.graph(), &broken_before);
+        assert!(controller.is_streaming());
+        controller.stop_outputs().unwrap();
     }
 }

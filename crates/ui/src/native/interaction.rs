@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use liucast_core::Point;
 use liucast_ui_core::{AudioChannel, ConfigAction, InspectorControl, ViewMode};
 
-use super::{HitMap, UiHit};
+use super::{HitMap, InspectorRowAction, UiHit};
 use crate::UiEvent;
 
 /// Physical key identifiers normalized across window servers. X11 loads real
@@ -28,6 +28,7 @@ pub(crate) enum Key {
     Digit2,
     Backspace,
     Delete,
+    Enter,
     Char(char),
 }
 
@@ -44,6 +45,7 @@ impl Key {
             0xffc3 => Some(Self::F6),
             0xff09 => Some(Self::Tab),
             0xff08 => Some(Self::Backspace),
+            0xff0d => Some(Self::Enter),
             0xffff => Some(Self::Delete),
             0x31 => Some(Self::Digit1),
             0x32 => Some(Self::Digit2),
@@ -64,6 +66,7 @@ impl Key {
             0x75 => Some(Self::F6),
             0x09 => Some(Self::Tab),
             0x08 => Some(Self::Backspace),
+            0x0d => Some(Self::Enter),
             0x2e => Some(Self::Delete),
             0x31 => Some(Self::Digit1),
             0x32 => Some(Self::Digit2),
@@ -121,6 +124,7 @@ pub(crate) struct Interaction {
     text_focus: bool,
     palette_open: bool,
     inspector_text_focus: bool,
+    scene_renaming: bool,
     view_mode: ViewMode,
     redraw: bool,
 }
@@ -135,6 +139,7 @@ impl Interaction {
             text_focus: false,
             palette_open: false,
             inspector_text_focus: false,
+            scene_renaming: false,
             view_mode: ViewMode::Rapido,
             redraw: true,
         }
@@ -166,9 +171,15 @@ impl Interaction {
 
     /// Mirrors the node-view keyboard focus flags: the open palette owns typed
     /// characters for search, and the inspector field owns them while focused.
-    pub(crate) fn sync_flags(&mut self, palette_open: bool, inspector_text_focus: bool) {
+    pub(crate) fn sync_flags(
+        &mut self,
+        palette_open: bool,
+        inspector_text_focus: bool,
+        scene_renaming: bool,
+    ) {
         self.palette_open = palette_open;
         self.inspector_text_focus = inspector_text_focus;
+        self.scene_renaming = scene_renaming;
     }
 
     #[cfg(test)]
@@ -377,6 +388,46 @@ impl Interaction {
                 out.push_back(UiEvent::SetPaletteCategory(category));
             }
             UiHit::GraphPaletteAdd(kind) => out.push_back(UiEvent::PaletteAdd(kind)),
+            UiHit::AddNode(kind) => out.push_back(UiEvent::PaletteAdd(kind)),
+            UiHit::SceneAdd => out.push_back(UiEvent::CreateScene),
+            UiHit::SceneDup(id) => out.push_back(UiEvent::DuplicateScene(id)),
+            UiHit::SceneRename(id) => out.push_back(UiEvent::BeginRenameScene(id)),
+            UiHit::LayerLink(id) => match hitmap.selected_node {
+                Some(node) => out.push_back(UiEvent::LinkLayerNode { widget: id, node }),
+                None => out.push_back(UiEvent::UnlinkLayerNode(id)),
+            },
+            UiHit::InspectorRow(control, action) => {
+                if let Some(node) = hitmap.inspector_node {
+                    match action {
+                        InspectorRowAction::Dec => {
+                            out.push_back(UiEvent::NodeParamStep {
+                                node,
+                                control,
+                                delta: -control.step(),
+                            });
+                        }
+                        InspectorRowAction::Inc => {
+                            out.push_back(UiEvent::NodeParamStep {
+                                node,
+                                control,
+                                delta: control.step(),
+                            });
+                        }
+                        InspectorRowAction::Toggle => {
+                            out.push_back(UiEvent::NodeParamToggle { node, control });
+                        }
+                        InspectorRowAction::Cycle => {
+                            out.push_back(UiEvent::NodeParamCycle { node, control });
+                        }
+                        InspectorRowAction::Focus => {
+                            out.push_back(UiEvent::NodeParamTextFocus { node, control });
+                        }
+                        InspectorRowAction::Trigger => {
+                            out.push_back(UiEvent::NodeParamTrigger { node, control });
+                        }
+                    }
+                }
+            }
             UiHit::InspectorDec(control) => {
                 if let Some(node) = hitmap.inspector_node {
                     match control {
@@ -389,10 +440,7 @@ impl Interaction {
                         InspectorControl::Gain => {
                             out.push_back(UiEvent::NodeGainDelta { node, delta: -1 });
                         }
-                        InspectorControl::Mute
-                        | InspectorControl::Mock
-                        | InspectorControl::Text
-                        | InspectorControl::Ingest => {}
+                        _ => {}
                     }
                 }
             }
@@ -408,10 +456,7 @@ impl Interaction {
                         InspectorControl::Gain => {
                             out.push_back(UiEvent::NodeGainDelta { node, delta: 1 });
                         }
-                        InspectorControl::Mute
-                        | InspectorControl::Mock
-                        | InspectorControl::Text
-                        | InspectorControl::Ingest => {}
+                        _ => {}
                     }
                 }
             }
@@ -422,11 +467,7 @@ impl Interaction {
                             out.push_back(UiEvent::ToggleNodeParamMute(node));
                         }
                         InspectorControl::Mock => out.push_back(UiEvent::ToggleNodeMock(node)),
-                        InspectorControl::Crop
-                        | InspectorControl::Scale
-                        | InspectorControl::Gain
-                        | InspectorControl::Text
-                        | InspectorControl::Ingest => {}
+                        _ => {}
                     }
                 }
             }
@@ -439,11 +480,7 @@ impl Interaction {
                         InspectorControl::Ingest => {
                             out.push_back(UiEvent::ToggleNodeIngestFocus(node));
                         }
-                        InspectorControl::Crop
-                        | InspectorControl::Scale
-                        | InspectorControl::Gain
-                        | InspectorControl::Mute
-                        | InspectorControl::Mock => {}
+                        _ => {}
                     }
                 }
             }
@@ -553,6 +590,27 @@ impl Interaction {
             self.redraw = true;
             return;
         }
+        // A scene rename field owns typed characters until Enter/ESC commits.
+        if self.scene_renaming {
+            match key {
+                Key::Char(ch) => {
+                    out.push_back(UiEvent::SceneRenameChar(ch));
+                    self.redraw = true;
+                    return;
+                }
+                Key::Backspace => {
+                    out.push_back(UiEvent::SceneRenameBackspace);
+                    self.redraw = true;
+                    return;
+                }
+                Key::Enter | Key::Escape => {
+                    out.push_back(UiEvent::SceneRenameCommit);
+                    self.redraw = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
         // The open palette owns typed characters for its search query.
         if self.palette_open {
             match key {
@@ -610,7 +668,7 @@ impl Interaction {
             Key::Digit2 => out.push_back(UiEvent::SelectCanvas(2)),
             Key::Tab | Key::F6 => out.push_back(UiEvent::SetViewMode(self.view_mode.toggled())),
             Key::Delete => out.push_back(UiEvent::DeleteSelectedNodes),
-            Key::Backspace | Key::Char(_) => {}
+            Key::Enter | Key::Backspace | Key::Char(_) => {}
         }
         self.redraw = true;
     }
@@ -1101,7 +1159,7 @@ mod tests {
             core.apply(UiCoreEvent::PaletteChar(ch)).unwrap();
         }
         let hitmap = hitmap_for(&core);
-        interaction.sync_flags(true, false);
+        interaction.sync_flags(true, false, false);
         // Typing goes to the palette query while it is open.
         interaction.key(Key::Char('x'), &mut events);
         assert_eq!(events.pop_front(), Some(UiEvent::PaletteChar('x')));
@@ -1151,7 +1209,7 @@ mod tests {
             center_of(&hitmap, UiHit::InspectorFocus(InspectorControl::Ingest));
         interaction.pointer_down(&hitmap, field_x, field_y, &mut events);
         assert_eq!(events.pop_front(), Some(UiEvent::ToggleNodeIngestFocus(4)));
-        interaction.sync_flags(false, true);
+        interaction.sync_flags(false, true, false);
         interaction.key(Key::Char('z'), &mut events);
         assert_eq!(events.pop_front(), Some(UiEvent::InspectorChar('z')));
         interaction.key(Key::Backspace, &mut events);
@@ -1159,13 +1217,36 @@ mod tests {
         interaction.key(Key::Escape, &mut events);
         assert_eq!(events.pop_front(), Some(UiEvent::BlurInspector));
         // Once blurred, ESC quits again and Delete deletes selected nodes.
-        interaction.sync_flags(false, false);
+        interaction.sync_flags(false, false, false);
         interaction.key(Key::Delete, &mut events);
         assert_eq!(events.pop_front(), Some(UiEvent::DeleteSelectedNodes));
         interaction.key(Key::Escape, &mut events);
         assert_eq!(events.pop_front(), Some(UiEvent::Quit));
         assert_eq!(Key::from_x11_keysym(0xffff), Some(Key::Delete));
         assert_eq!(Key::from_win32_vk(0x2e), Some(Key::Delete));
+    }
+
+    #[test]
+    fn scene_renaming_owns_characters_and_enter_commits() {
+        let mut interaction = Interaction::new();
+        let mut events = VecDeque::new();
+        interaction.sync_flags(false, false, true);
+        interaction.key(Key::Char('A'), &mut events);
+        assert_eq!(events.pop_front(), Some(UiEvent::SceneRenameChar('A')));
+        interaction.key(Key::Backspace, &mut events);
+        assert_eq!(events.pop_front(), Some(UiEvent::SceneRenameBackspace));
+        // Enter commits instead of triggering the global no-op.
+        interaction.key(Key::Enter, &mut events);
+        assert_eq!(events.pop_front(), Some(UiEvent::SceneRenameCommit));
+        // ESC also commits (never quits the app while renaming).
+        interaction.key(Key::Escape, &mut events);
+        assert_eq!(events.pop_front(), Some(UiEvent::SceneRenameCommit));
+        assert_eq!(Key::from_x11_keysym(0xff0d), Some(Key::Enter));
+        assert_eq!(Key::from_win32_vk(0x0d), Some(Key::Enter));
+        // Once the fields are blurred, ESC quits again.
+        interaction.sync_flags(false, false, false);
+        interaction.key(Key::Escape, &mut events);
+        assert_eq!(events.pop_front(), Some(UiEvent::Quit));
     }
 
     #[test]

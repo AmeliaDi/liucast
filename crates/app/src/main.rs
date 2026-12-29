@@ -2988,6 +2988,57 @@ fn apply_ui_event(
         UiEvent::InspectorChar(ch) => apply_core_event(core, UiCoreEvent::InspectorChar(ch)),
         UiEvent::InspectorBackspace => apply_core_event(core, UiCoreEvent::InspectorBackspace),
         UiEvent::BlurInspector => apply_core_event(core, UiCoreEvent::BlurInspector),
+        UiEvent::CreateScene => {
+            apply_core_event(core, UiCoreEvent::CreateScene);
+            liucast_log::debug!("app::ui", "scene created");
+        }
+        UiEvent::DuplicateScene(id) => {
+            apply_core_event(core, UiCoreEvent::DuplicateScene(id));
+        }
+        UiEvent::BeginRenameScene(id) => {
+            apply_core_event(core, UiCoreEvent::BeginRenameScene(id));
+        }
+        UiEvent::SceneRenameChar(ch) => {
+            apply_core_event(core, UiCoreEvent::SceneRenameChar(ch));
+        }
+        UiEvent::SceneRenameBackspace => {
+            apply_core_event(core, UiCoreEvent::SceneRenameBackspace);
+        }
+        UiEvent::SceneRenameCommit => {
+            apply_core_event(core, UiCoreEvent::SceneRenameCommit);
+        }
+        UiEvent::NodeParamStep {
+            node,
+            control,
+            delta,
+        } => {
+            apply_core_event(
+                core,
+                UiCoreEvent::NodeParamStep {
+                    node,
+                    control,
+                    delta,
+                },
+            );
+        }
+        UiEvent::NodeParamToggle { node, control } => {
+            apply_core_event(core, UiCoreEvent::NodeParamToggle { node, control });
+        }
+        UiEvent::NodeParamCycle { node, control } => {
+            apply_core_event(core, UiCoreEvent::NodeParamCycle { node, control });
+        }
+        UiEvent::NodeParamTextFocus { node, control } => {
+            apply_core_event(core, UiCoreEvent::NodeParamTextFocus { node, control });
+        }
+        UiEvent::NodeParamTrigger { node, control } => {
+            apply_core_event(core, UiCoreEvent::NodeParamTrigger { node, control });
+        }
+        UiEvent::LinkLayerNode { widget, node } => {
+            apply_core_event(core, UiCoreEvent::LinkLayerNode { widget, node });
+        }
+        UiEvent::UnlinkLayerNode(widget) => {
+            apply_core_event(core, UiCoreEvent::UnlinkLayerNode(widget));
+        }
         UiEvent::MoveSource { .. }
         | UiEvent::ResizeSource { .. }
         | UiEvent::SetSourceVisible { .. } => {}

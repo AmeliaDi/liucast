@@ -186,6 +186,9 @@ impl PaletteCategory {
 
 /// Editable per-node parameters driven by the contextual inspector. Values are
 /// kept in integer units so snapshots stay deterministic and `Eq`-friendly.
+/// Every field maps 1:1 to a key persisted on the node through
+/// [`crate::UiCore::apply`] (`GraphNode::params`), so designs round-trip
+/// through `.lcg`/JSON without losing inspector edits.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NodeParams {
     /// `CAMARA` crop percentage (`0..=100`).
@@ -202,6 +205,569 @@ pub struct NodeParams {
     pub text: String,
     /// `SALIDA` destination URL or local file name.
     pub ingest: String,
+    // --- Video capture -------------------------------------------------
+    /// Capture source/node selector (portal, pipewire node, DRM connector...).
+    pub source: String,
+    /// Requested capture width in pixels (`640..=3840`).
+    pub width: u32,
+    /// Requested capture height in pixels (`360..=2160`).
+    pub height: u32,
+    /// Requested capture frame rate (`1..=120`).
+    pub fps: u32,
+    /// Pixel format: `0=BGRA8`, `1=NV12`, `2=YUYV`.
+    pub format: u8,
+    /// Per-edge crop percentages (`0..=100`).
+    pub crop_left: u8,
+    pub crop_right: u8,
+    pub crop_top: u8,
+    pub crop_bottom: u8,
+    /// Scaler: `0=nearest`, `1=bilinear`, `2=bicubic`.
+    pub scale_mode: u8,
+    /// Rotation in degrees: `0`, `90`, `180` or `270`.
+    pub rotation: u16,
+    // --- Audio ---------------------------------------------------------
+    /// ALSA/PipeWire device selector.
+    pub device: String,
+    /// Noise gate toggle.
+    pub noise_gate: bool,
+    /// Noise gate threshold in dB (`-60..=0`).
+    pub gate_threshold_db: i8,
+    /// Soft limiter (anti-clipping) toggle.
+    pub soft_limiter: bool,
+    /// Sidechain ducking toggle (music drops while the mic speaks).
+    pub ducking: bool,
+    /// Ducking attenuation in dB (`0..=30`).
+    pub duck_db: u8,
+    // --- Color filter --------------------------------------------------
+    /// `0=BT.709`, `1=BT.2020`.
+    pub colorspace: u8,
+    /// `0=limitado`, `1=completo`.
+    pub range: u8,
+    /// Ordered dither matrix: `0=4x4`, `1=8x8`.
+    pub bayer: u8,
+    /// Subtle noise toggle.
+    pub noise: bool,
+    /// Noise intensity percentage (`0..=100`).
+    pub noise_intensity: u8,
+    // --- Widget --------------------------------------------------------
+    /// Widget position X in canvas percent (`0..=100`).
+    pub pos_x: u16,
+    /// Widget position Y in canvas percent (`0..=100`).
+    pub pos_y: u16,
+    /// Widget width in canvas percent (`5..=100`).
+    pub size_w: u16,
+    /// Widget height in canvas percent (`5..=100`).
+    pub size_h: u16,
+    /// Widget opacity (`10..=100`).
+    pub opacity: u8,
+    /// Retro palette slot: `0=blanco`, `1=negro`, `2=cian`, `3=verde`,
+    /// `4=amarillo`, `5=rojo`, `6=navy`.
+    pub color: u8,
+    /// Retro 1px border toggle.
+    pub border: bool,
+    /// Snap to the 16:9 / 9:16 safe areas toggle.
+    pub safe_snap: bool,
+    /// Number of times the offline `PROBAR` trigger fired for this widget.
+    pub mock_trigger: u32,
+    // --- Output --------------------------------------------------------
+    /// Encoder: `0=H264`, `1=HEVC`, `2=AV1`, `3=AAC`, `4=OPUS`.
+    pub codec: u8,
+    /// Video bitrate in kbps (`500..=50000`, default `6000`).
+    pub bitrate_kbps: u16,
+    /// Output frame rate (`1..=120`, default `60`).
+    pub out_fps: u8,
+    /// Keyframe interval in frames (`1..=600`, default `120`).
+    pub idr_interval: u16,
+    /// Last offline preflight result (`true` = destination and state OK).
+    pub preflight: bool,
+}
+
+fn parse_clamped(value: &str, min: i64, max: i64) -> Option<i64> {
+    value
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .map(|parsed| parsed.clamp(min, max))
+}
+
+fn parse_bool(value: &str) -> bool {
+    matches!(value.trim(), "true" | "1" | "ON" | "on")
+}
+
+impl NodeParams {
+    /// Serialized value of the parameter backing `key`, using the same keys as
+    /// [`InspectorControl::param_key`]. Returns `None` for unknown keys.
+    pub fn value_for(&self, key: &str) -> Option<String> {
+        Some(match key {
+            "crop_percent" => self.crop_percent.to_string(),
+            "scale_tenths" => self.scale_tenths.to_string(),
+            "gain_db" => self.gain_db.to_string(),
+            "mute" => self.mute.to_string(),
+            "mock" => self.mock.to_string(),
+            "text" => self.text.clone(),
+            "ingest" => self.ingest.clone(),
+            "source" => self.source.clone(),
+            "width" => self.width.to_string(),
+            "height" => self.height.to_string(),
+            "fps" => self.fps.to_string(),
+            "format" => self.format.to_string(),
+            "crop_left" => self.crop_left.to_string(),
+            "crop_right" => self.crop_right.to_string(),
+            "crop_top" => self.crop_top.to_string(),
+            "crop_bottom" => self.crop_bottom.to_string(),
+            "scale_mode" => self.scale_mode.to_string(),
+            "rotation" => self.rotation.to_string(),
+            "device" => self.device.clone(),
+            "noise_gate" => self.noise_gate.to_string(),
+            "gate_threshold_db" => self.gate_threshold_db.to_string(),
+            "soft_limiter" => self.soft_limiter.to_string(),
+            "ducking" => self.ducking.to_string(),
+            "duck_db" => self.duck_db.to_string(),
+            "colorspace" => self.colorspace.to_string(),
+            "range" => self.range.to_string(),
+            "bayer" => self.bayer.to_string(),
+            "noise" => self.noise.to_string(),
+            "noise_intensity" => self.noise_intensity.to_string(),
+            "pos_x" => self.pos_x.to_string(),
+            "pos_y" => self.pos_y.to_string(),
+            "size_w" => self.size_w.to_string(),
+            "size_h" => self.size_h.to_string(),
+            "opacity" => self.opacity.to_string(),
+            "color" => self.color.to_string(),
+            "border" => self.border.to_string(),
+            "safe_snap" => self.safe_snap.to_string(),
+            "mock_trigger" => self.mock_trigger.to_string(),
+            "codec" => self.codec.to_string(),
+            "bitrate_kbps" => self.bitrate_kbps.to_string(),
+            "out_fps" => self.out_fps.to_string(),
+            "idr_interval" => self.idr_interval.to_string(),
+            "preflight" => self.preflight.to_string(),
+            _ => return None,
+        })
+    }
+
+    /// Seeds one field from a serialized graph parameter, clamped to its valid
+    /// range. Unknown keys and malformed values are ignored without mutating.
+    pub fn set_value(&mut self, key: &str, value: &str) -> bool {
+        match key {
+            "crop_percent" => {
+                if let Some(v) = parse_clamped(value, 0, 100) {
+                    self.crop_percent = v as u8;
+                }
+            }
+            "scale_tenths" => {
+                if let Some(v) = parse_clamped(value, 10, 40) {
+                    self.scale_tenths = v as u8;
+                }
+            }
+            "gain_db" => {
+                if let Some(v) = parse_clamped(value, -60, 12) {
+                    self.gain_db = v as i8;
+                }
+            }
+            "mute" => self.mute = parse_bool(value),
+            "mock" => self.mock = parse_bool(value),
+            "text" => self.text = value.to_string(),
+            "ingest" => self.ingest = value.to_string(),
+            "source" => self.source = value.to_string(),
+            "width" => {
+                if let Some(v) = parse_clamped(value, 640, 3840) {
+                    self.width = v as u32;
+                }
+            }
+            "height" => {
+                if let Some(v) = parse_clamped(value, 360, 2160) {
+                    self.height = v as u32;
+                }
+            }
+            "fps" => {
+                if let Some(v) = parse_clamped(value, 1, 120) {
+                    self.fps = v as u32;
+                }
+            }
+            "format" => {
+                if let Some(v) = parse_clamped(value, 0, 2) {
+                    self.format = v as u8;
+                }
+            }
+            "crop_left" => {
+                if let Some(v) = parse_clamped(value, 0, 100) {
+                    self.crop_left = v as u8;
+                }
+            }
+            "crop_right" => {
+                if let Some(v) = parse_clamped(value, 0, 100) {
+                    self.crop_right = v as u8;
+                }
+            }
+            "crop_top" => {
+                if let Some(v) = parse_clamped(value, 0, 100) {
+                    self.crop_top = v as u8;
+                }
+            }
+            "crop_bottom" => {
+                if let Some(v) = parse_clamped(value, 0, 100) {
+                    self.crop_bottom = v as u8;
+                }
+            }
+            "scale_mode" => {
+                if let Some(v) = parse_clamped(value, 0, 2) {
+                    self.scale_mode = v as u8;
+                }
+            }
+            "rotation" => {
+                if let Some(v) = parse_clamped(value, 0, 270) {
+                    self.rotation = v as u16;
+                }
+            }
+            "device" => self.device = value.to_string(),
+            "noise_gate" => self.noise_gate = parse_bool(value),
+            "gate_threshold_db" => {
+                if let Some(v) = parse_clamped(value, -60, 0) {
+                    self.gate_threshold_db = v as i8;
+                }
+            }
+            "soft_limiter" => self.soft_limiter = parse_bool(value),
+            "ducking" => self.ducking = parse_bool(value),
+            "duck_db" => {
+                if let Some(v) = parse_clamped(value, 0, 30) {
+                    self.duck_db = v as u8;
+                }
+            }
+            "colorspace" => {
+                if let Some(v) = parse_clamped(value, 0, 1) {
+                    self.colorspace = v as u8;
+                }
+            }
+            "range" => {
+                if let Some(v) = parse_clamped(value, 0, 1) {
+                    self.range = v as u8;
+                }
+            }
+            "bayer" => {
+                if let Some(v) = parse_clamped(value, 0, 1) {
+                    self.bayer = v as u8;
+                }
+            }
+            "noise" => self.noise = parse_bool(value),
+            "noise_intensity" => {
+                if let Some(v) = parse_clamped(value, 0, 100) {
+                    self.noise_intensity = v as u8;
+                }
+            }
+            "pos_x" => {
+                if let Some(v) = parse_clamped(value, 0, 100) {
+                    self.pos_x = v as u16;
+                }
+            }
+            "pos_y" => {
+                if let Some(v) = parse_clamped(value, 0, 100) {
+                    self.pos_y = v as u16;
+                }
+            }
+            "size_w" => {
+                if let Some(v) = parse_clamped(value, 5, 100) {
+                    self.size_w = v as u16;
+                }
+            }
+            "size_h" => {
+                if let Some(v) = parse_clamped(value, 5, 100) {
+                    self.size_h = v as u16;
+                }
+            }
+            "opacity" => {
+                if let Some(v) = parse_clamped(value, 10, 100) {
+                    self.opacity = v as u8;
+                }
+            }
+            "color" => {
+                if let Some(v) = parse_clamped(value, 0, 6) {
+                    self.color = v as u8;
+                }
+            }
+            "border" => self.border = parse_bool(value),
+            "safe_snap" => self.safe_snap = parse_bool(value),
+            "mock_trigger" => {
+                if let Some(v) = parse_clamped(value, 0, u32::MAX as i64) {
+                    self.mock_trigger = v as u32;
+                }
+            }
+            "codec" => {
+                if let Some(v) = parse_clamped(value, 0, 4) {
+                    self.codec = v as u8;
+                }
+            }
+            "bitrate_kbps" => {
+                if let Some(v) = parse_clamped(value, 500, 50_000) {
+                    self.bitrate_kbps = v as u16;
+                }
+            }
+            "out_fps" => {
+                if let Some(v) = parse_clamped(value, 1, 120) {
+                    self.out_fps = v as u8;
+                }
+            }
+            "idr_interval" => {
+                if let Some(v) = parse_clamped(value, 1, 600) {
+                    self.idr_interval = v as u16;
+                }
+            }
+            "preflight" => self.preflight = parse_bool(value),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Applies one `-`/`+` step to the numeric control with its clamp; returns
+    /// the short Spanish status detail.
+    pub fn step_control(&mut self, control: InspectorControl, delta: i32) -> String {
+        use InspectorControl as C;
+        let clamp = |value: i64, min: i64, max: i64| value.clamp(min, max);
+        match control {
+            C::Crop => {
+                self.crop_percent =
+                    clamp(i64::from(self.crop_percent) + i64::from(delta), 0, 100) as u8;
+                format!("crop {}%", self.crop_percent)
+            }
+            C::Scale => {
+                self.scale_tenths =
+                    clamp(i64::from(self.scale_tenths) + i64::from(delta), 10, 40) as u8;
+                format!(
+                    "escala {}.{}x",
+                    self.scale_tenths / 10,
+                    self.scale_tenths % 10
+                )
+            }
+            C::Gain => {
+                self.gain_db = clamp(i64::from(self.gain_db) + i64::from(delta), -60, 12) as i8;
+                format!("ganancia {} dB", self.gain_db)
+            }
+            C::Width => {
+                self.width = clamp(i64::from(self.width) + i64::from(delta), 640, 3840) as u32;
+                format!("{}x{}", self.width, self.height)
+            }
+            C::Height => {
+                self.height = clamp(i64::from(self.height) + i64::from(delta), 360, 2160) as u32;
+                format!("{}x{}", self.width, self.height)
+            }
+            C::Fps => {
+                self.fps = clamp(i64::from(self.fps) + i64::from(delta), 1, 120) as u32;
+                format!("{} fps", self.fps)
+            }
+            C::CropLeft => {
+                self.crop_left = clamp(i64::from(self.crop_left) + i64::from(delta), 0, 100) as u8;
+                format!("crop izq {}%", self.crop_left)
+            }
+            C::CropRight => {
+                self.crop_right =
+                    clamp(i64::from(self.crop_right) + i64::from(delta), 0, 100) as u8;
+                format!("crop der {}%", self.crop_right)
+            }
+            C::CropTop => {
+                self.crop_top = clamp(i64::from(self.crop_top) + i64::from(delta), 0, 100) as u8;
+                format!("crop arr {}%", self.crop_top)
+            }
+            C::CropBottom => {
+                self.crop_bottom =
+                    clamp(i64::from(self.crop_bottom) + i64::from(delta), 0, 100) as u8;
+                format!("crop aba {}%", self.crop_bottom)
+            }
+            C::GateThreshold => {
+                self.gate_threshold_db =
+                    clamp(i64::from(self.gate_threshold_db) + i64::from(delta), -60, 0) as i8;
+                format!("umbral {} dB", self.gate_threshold_db)
+            }
+            C::DuckAmount => {
+                self.duck_db = clamp(i64::from(self.duck_db) + i64::from(delta), 0, 30) as u8;
+                format!("duck {} dB", self.duck_db)
+            }
+            C::NoiseIntensity => {
+                self.noise_intensity =
+                    clamp(i64::from(self.noise_intensity) + i64::from(delta), 0, 100) as u8;
+                format!("ruido {}%", self.noise_intensity)
+            }
+            C::PosX => {
+                self.pos_x = clamp(i64::from(self.pos_x) + i64::from(delta), 0, 100) as u16;
+                format!("x {}%", self.pos_x)
+            }
+            C::PosY => {
+                self.pos_y = clamp(i64::from(self.pos_y) + i64::from(delta), 0, 100) as u16;
+                format!("y {}%", self.pos_y)
+            }
+            C::SizeW => {
+                self.size_w = clamp(i64::from(self.size_w) + i64::from(delta), 5, 100) as u16;
+                format!("ancho {}%", self.size_w)
+            }
+            C::SizeH => {
+                self.size_h = clamp(i64::from(self.size_h) + i64::from(delta), 5, 100) as u16;
+                format!("alto {}%", self.size_h)
+            }
+            C::Opacity => {
+                self.opacity = clamp(i64::from(self.opacity) + i64::from(delta), 10, 100) as u8;
+                format!("opacidad {}%", self.opacity)
+            }
+            C::Bitrate => {
+                self.bitrate_kbps =
+                    clamp(i64::from(self.bitrate_kbps) + i64::from(delta), 500, 50_000) as u16;
+                format!("{} kbps", self.bitrate_kbps)
+            }
+            C::OutputFps => {
+                self.out_fps = clamp(i64::from(self.out_fps) + i64::from(delta), 1, 120) as u8;
+                format!("{} fps salida", self.out_fps)
+            }
+            C::Idr => {
+                self.idr_interval =
+                    clamp(i64::from(self.idr_interval) + i64::from(delta), 1, 600) as u16;
+                format!("IDR cada {} frames", self.idr_interval)
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Flips one boolean control; returns the short Spanish status detail.
+    pub fn toggle_control(&mut self, control: InspectorControl) -> String {
+        use InspectorControl as C;
+        match control {
+            C::Mute => {
+                self.mute = !self.mute;
+                format!("mute {}", if self.mute { "ON" } else { "OFF" })
+            }
+            C::Mock => {
+                self.mock = !self.mock;
+                format!("mock {}", if self.mock { "ON" } else { "OFF" })
+            }
+            C::NoiseGate => {
+                self.noise_gate = !self.noise_gate;
+                format!("puerta {}", if self.noise_gate { "ON" } else { "OFF" })
+            }
+            C::SoftLimiter => {
+                self.soft_limiter = !self.soft_limiter;
+                format!("limitador {}", if self.soft_limiter { "ON" } else { "OFF" })
+            }
+            C::Ducking => {
+                self.ducking = !self.ducking;
+                format!("ducking {}", if self.ducking { "ON" } else { "OFF" })
+            }
+            C::Noise => {
+                self.noise = !self.noise;
+                format!("ruido {}", if self.noise { "ON" } else { "OFF" })
+            }
+            C::Border => {
+                self.border = !self.border;
+                format!("borde {}", if self.border { "ON" } else { "OFF" })
+            }
+            C::SafeSnap => {
+                self.safe_snap = !self.safe_snap;
+                format!("zona segura {}", if self.safe_snap { "ON" } else { "OFF" })
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Advances one wrapping choice control; returns the short status detail.
+    pub fn cycle_control(&mut self, control: InspectorControl) -> String {
+        use InspectorControl as C;
+        match control {
+            C::Format => {
+                self.format = (self.format + 1) % 3;
+                format!("formato {}", format_label(self.format))
+            }
+            C::ScaleMode => {
+                self.scale_mode = (self.scale_mode + 1) % 3;
+                format!("escala {}", scale_label(self.scale_mode))
+            }
+            C::Rotation => {
+                self.rotation = match self.rotation {
+                    0 => 90,
+                    90 => 180,
+                    180 => 270,
+                    _ => 0,
+                };
+                format!("rotacion {} deg", self.rotation)
+            }
+            C::Colorspace => {
+                self.colorspace = (self.colorspace + 1) % 2;
+                format!("espacio {}", colorspace_label(self.colorspace))
+            }
+            C::Range => {
+                self.range = (self.range + 1) % 2;
+                format!("rango {}", range_label(self.range))
+            }
+            C::Bayer => {
+                self.bayer = (self.bayer + 1) % 2;
+                format!("bayer {}", bayer_label(self.bayer))
+            }
+            C::Color => {
+                self.color = (self.color + 1) % 7;
+                format!("color {}", color_label(self.color))
+            }
+            C::Codec => {
+                self.codec = (self.codec + 1) % 5;
+                format!("codec {}", codec_label(self.codec))
+            }
+            _ => String::new(),
+        }
+    }
+}
+
+/// Short Spanish labels shared by the status bar and the inspector rows.
+pub const fn format_label(value: u8) -> &'static str {
+    match value {
+        0 => "BGRA8",
+        1 => "NV12",
+        _ => "YUYV",
+    }
+}
+
+pub const fn scale_label(value: u8) -> &'static str {
+    match value {
+        0 => "NEAREST",
+        1 => "BILINEAL",
+        _ => "BICUBIC",
+    }
+}
+
+pub const fn colorspace_label(value: u8) -> &'static str {
+    match value {
+        0 => "BT.709",
+        _ => "BT.2020",
+    }
+}
+
+pub const fn range_label(value: u8) -> &'static str {
+    match value {
+        0 => "LIMITADO",
+        _ => "COMPLETO",
+    }
+}
+
+pub const fn bayer_label(value: u8) -> &'static str {
+    match value {
+        0 => "4x4",
+        _ => "8x8",
+    }
+}
+
+pub const fn color_label(value: u8) -> &'static str {
+    match value {
+        0 => "BLANCO",
+        1 => "NEGRO",
+        2 => "CIAN",
+        3 => "VERDE",
+        4 => "AMARILLO",
+        5 => "ROJO",
+        _ => "NAVY",
+    }
+}
+
+pub const fn codec_label(value: u8) -> &'static str {
+    match value {
+        0 => "H264",
+        1 => "HEVC",
+        2 => "AV1",
+        3 => "AAC",
+        _ => "OPUS",
+    }
 }
 
 impl Default for NodeParams {
@@ -214,13 +780,50 @@ impl Default for NodeParams {
             mock: false,
             text: String::new(),
             ingest: String::new(),
+            source: String::new(),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            format: 0,
+            crop_left: 0,
+            crop_right: 0,
+            crop_top: 0,
+            crop_bottom: 0,
+            scale_mode: 1,
+            rotation: 0,
+            device: String::new(),
+            noise_gate: false,
+            gate_threshold_db: -45,
+            soft_limiter: true,
+            ducking: false,
+            duck_db: 12,
+            colorspace: 0,
+            range: 0,
+            bayer: 0,
+            noise: true,
+            noise_intensity: 30,
+            pos_x: 10,
+            pos_y: 10,
+            size_w: 40,
+            size_h: 30,
+            opacity: 80,
+            color: 0,
+            border: true,
+            safe_snap: true,
+            mock_trigger: 0,
+            codec: 0,
+            bitrate_kbps: 6000,
+            out_fps: 60,
+            idr_interval: 120,
+            preflight: false,
         }
     }
 }
 
 /// Control shown by the contextual inspector for the selected node.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum InspectorControl {
+    // Legacy compact controls (kept first so the compact panel stays usable).
     Crop,
     Scale,
     Gain,
@@ -228,9 +831,241 @@ pub enum InspectorControl {
     Mock,
     Text,
     Ingest,
+    // Video capture.
+    VideoSource,
+    Width,
+    Height,
+    Fps,
+    Format,
+    CropLeft,
+    CropRight,
+    CropTop,
+    CropBottom,
+    ScaleMode,
+    Rotation,
+    // Audio.
+    Device,
+    NoiseGate,
+    GateThreshold,
+    SoftLimiter,
+    Ducking,
+    DuckAmount,
+    // Color filter.
+    Colorspace,
+    Range,
+    Bayer,
+    Noise,
+    NoiseIntensity,
+    // Widget.
+    PosX,
+    PosY,
+    SizeW,
+    SizeH,
+    Opacity,
+    Color,
+    Border,
+    SafeSnap,
+    MockTrigger,
+    // Output.
+    Codec,
+    Bitrate,
+    OutputFps,
+    Idr,
+    Preflight,
+    Bypass,
 }
 
-/// Control set a node kind exposes; only these rows are drawn in the inspector.
+/// Widget family drawn for an inspector row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InspectorControlKind {
+    /// Numeric value with `-` / `+` buttons.
+    Step,
+    /// Boolean `SI/NO` button.
+    Toggle,
+    /// Wrapping choice button (`VALOR >`).
+    Cycle,
+    /// Free-text field owned by the keyboard while focused.
+    Text,
+    /// One-shot action button (`PROBAR` / `PREFLIGHT`).
+    Trigger,
+}
+
+impl InspectorControl {
+    /// Compact Spanish label drawn by the right-panel inspector.
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::Crop => "CROP",
+            Self::Scale => "ESC",
+            Self::Gain => "GAN",
+            Self::Mute => "SONIDO",
+            Self::Mock => "MOCK",
+            Self::Text => "TEXTO",
+            Self::Ingest => "DESTINO",
+            Self::VideoSource => "FUENTE",
+            Self::Width => "ANCHO",
+            Self::Height => "ALTO",
+            Self::Fps => "FPS",
+            Self::Format => "FORMATO",
+            Self::CropLeft => "CROP IZQ",
+            Self::CropRight => "CROP DER",
+            Self::CropTop => "CROP ARR",
+            Self::CropBottom => "CROP ABA",
+            Self::ScaleMode => "ESCALA",
+            Self::Rotation => "ROT",
+            Self::Device => "DISPOSITIVO",
+            Self::NoiseGate => "PUERTA",
+            Self::GateThreshold => "UMBRAL",
+            Self::SoftLimiter => "LIMITADOR",
+            Self::Ducking => "DUCKING",
+            Self::DuckAmount => "DUCK dB",
+            Self::Colorspace => "ESPACIO",
+            Self::Range => "RANGO",
+            Self::Bayer => "BAYER",
+            Self::Noise => "RUIDO",
+            Self::NoiseIntensity => "INTENS",
+            Self::PosX => "X",
+            Self::PosY => "Y",
+            Self::SizeW => "ANCHO",
+            Self::SizeH => "ALTO",
+            Self::Opacity => "OPACIDAD",
+            Self::Color => "COLOR",
+            Self::Border => "BORDE",
+            Self::SafeSnap => "ZONA SEG",
+            Self::MockTrigger => "PROBAR",
+            Self::Codec => "CODEC",
+            Self::Bitrate => "BITRATE",
+            Self::OutputFps => "FPS SALIDA",
+            Self::Idr => "IDR",
+            Self::Preflight => "PREFLIGHT",
+            Self::Bypass => "BYPASS",
+        }
+    }
+
+    /// Row widget family used by the renderer and the input router.
+    pub const fn kind(self) -> InspectorControlKind {
+        match self {
+            Self::Crop
+            | Self::Scale
+            | Self::Gain
+            | Self::Width
+            | Self::Height
+            | Self::Fps
+            | Self::CropLeft
+            | Self::CropRight
+            | Self::CropTop
+            | Self::CropBottom
+            | Self::GateThreshold
+            | Self::DuckAmount
+            | Self::NoiseIntensity
+            | Self::PosX
+            | Self::PosY
+            | Self::SizeW
+            | Self::SizeH
+            | Self::Opacity
+            | Self::Bitrate
+            | Self::OutputFps
+            | Self::Idr => InspectorControlKind::Step,
+            Self::Mute
+            | Self::Mock
+            | Self::NoiseGate
+            | Self::SoftLimiter
+            | Self::Ducking
+            | Self::Noise
+            | Self::Border
+            | Self::SafeSnap
+            | Self::Bypass => InspectorControlKind::Toggle,
+            Self::Format
+            | Self::ScaleMode
+            | Self::Rotation
+            | Self::Colorspace
+            | Self::Range
+            | Self::Bayer
+            | Self::Color
+            | Self::Codec => InspectorControlKind::Cycle,
+            Self::Text | Self::Ingest | Self::VideoSource | Self::Device => {
+                InspectorControlKind::Text
+            }
+            Self::MockTrigger | Self::Preflight => InspectorControlKind::Trigger,
+        }
+    }
+
+    /// Increment applied by one `-`/`+` click (before clamping).
+    pub const fn step(self) -> i32 {
+        match self {
+            Self::Crop
+            | Self::CropLeft
+            | Self::CropRight
+            | Self::CropTop
+            | Self::CropBottom
+            | Self::PosX
+            | Self::PosY
+            | Self::SizeW
+            | Self::SizeH
+            | Self::OutputFps => 5,
+            Self::Width => 160,
+            Self::Height => 120,
+            Self::GateThreshold | Self::DuckAmount => 3,
+            Self::NoiseIntensity | Self::Opacity => 10,
+            Self::Bitrate => 500,
+            Self::Idr => 30,
+            _ => 1,
+        }
+    }
+
+    /// Graph parameter key (`GraphNode::params`) backing this control, or
+    /// `None` when the value lives on the node flag itself (`Bypass`).
+    pub const fn param_key(self) -> Option<&'static str> {
+        match self {
+            Self::Crop => Some("crop_percent"),
+            Self::Scale => Some("scale_tenths"),
+            Self::Gain => Some("gain_db"),
+            Self::Mute => Some("mute"),
+            Self::Mock => Some("mock"),
+            Self::Text => Some("text"),
+            Self::Ingest => Some("ingest"),
+            Self::VideoSource => Some("source"),
+            Self::Width => Some("width"),
+            Self::Height => Some("height"),
+            Self::Fps => Some("fps"),
+            Self::Format => Some("format"),
+            Self::CropLeft => Some("crop_left"),
+            Self::CropRight => Some("crop_right"),
+            Self::CropTop => Some("crop_top"),
+            Self::CropBottom => Some("crop_bottom"),
+            Self::ScaleMode => Some("scale_mode"),
+            Self::Rotation => Some("rotation"),
+            Self::Device => Some("device"),
+            Self::NoiseGate => Some("noise_gate"),
+            Self::GateThreshold => Some("gate_threshold_db"),
+            Self::SoftLimiter => Some("soft_limiter"),
+            Self::Ducking => Some("ducking"),
+            Self::DuckAmount => Some("duck_db"),
+            Self::Colorspace => Some("colorspace"),
+            Self::Range => Some("range"),
+            Self::Bayer => Some("bayer"),
+            Self::Noise => Some("noise"),
+            Self::NoiseIntensity => Some("noise_intensity"),
+            Self::PosX => Some("pos_x"),
+            Self::PosY => Some("pos_y"),
+            Self::SizeW => Some("size_w"),
+            Self::SizeH => Some("size_h"),
+            Self::Opacity => Some("opacity"),
+            Self::Color => Some("color"),
+            Self::Border => Some("border"),
+            Self::SafeSnap => Some("safe_snap"),
+            Self::MockTrigger => Some("mock_trigger"),
+            Self::Codec => Some("codec"),
+            Self::Bitrate => Some("bitrate_kbps"),
+            Self::OutputFps => Some("out_fps"),
+            Self::Idr => Some("idr_interval"),
+            Self::Preflight => Some("preflight"),
+            Self::Bypass => None,
+        }
+    }
+}
+
+/// Control set a node kind exposes in its compact legacy rows; only these
+/// legacy controls are drawn with the classic hit regions.
 pub fn inspector_controls(kind: NodeKind) -> Vec<InspectorControl> {
     match kind {
         NodeKind::Widget(WidgetNodeKind::Camera) => {
@@ -248,15 +1083,104 @@ pub fn inspector_controls(kind: NodeKind) -> Vec<InspectorControl> {
     }
 }
 
+/// Complete, real inspector rows for a node kind (legacy controls first, then
+/// the extended per-type parameters). Every row is backed by a real parameter:
+/// no placeholders.
+pub fn inspector_rows(kind: NodeKind) -> Vec<InspectorControl> {
+    use InspectorControl as C;
+    let mut rows = inspector_controls(kind);
+    let extra: &[C] = match kind {
+        NodeKind::Capture(CaptureNodeKind::SyntheticVideo)
+        | NodeKind::Capture(CaptureNodeKind::WaylandPortal)
+        | NodeKind::Capture(CaptureNodeKind::PipeWire)
+        | NodeKind::Capture(CaptureNodeKind::DrmKms) => &[
+            C::VideoSource,
+            C::Width,
+            C::Height,
+            C::Fps,
+            C::Format,
+            C::CropLeft,
+            C::CropRight,
+            C::CropTop,
+            C::CropBottom,
+            C::ScaleMode,
+            C::Rotation,
+        ],
+        NodeKind::Capture(CaptureNodeKind::AlsaAudio) | NodeKind::Filter(FilterKind::AudioMix) => {
+            &[
+                C::Device,
+                C::NoiseGate,
+                C::GateThreshold,
+                C::SoftLimiter,
+                C::Ducking,
+                C::DuckAmount,
+            ]
+        }
+        NodeKind::Filter(FilterKind::ColorDitherNoise) => &[
+            C::Colorspace,
+            C::Range,
+            C::Bayer,
+            C::Noise,
+            C::NoiseIntensity,
+            C::Bypass,
+        ],
+        NodeKind::Widget(WidgetNodeKind::Camera) => &[
+            C::PosX,
+            C::PosY,
+            C::SizeW,
+            C::SizeH,
+            C::Opacity,
+            C::Color,
+            C::Border,
+            C::SafeSnap,
+            C::Mock,
+            C::MockTrigger,
+        ],
+        NodeKind::Widget(WidgetNodeKind::Text) => &[
+            C::PosX,
+            C::PosY,
+            C::SizeW,
+            C::SizeH,
+            C::Opacity,
+            C::Color,
+            C::Border,
+            C::SafeSnap,
+            C::MockTrigger,
+        ],
+        NodeKind::Widget(_) => &[
+            C::PosX,
+            C::PosY,
+            C::SizeW,
+            C::SizeH,
+            C::Opacity,
+            C::Color,
+            C::Border,
+            C::SafeSnap,
+            C::MockTrigger,
+        ],
+        NodeKind::Output(_) => &[C::Codec, C::Bitrate, C::OutputFps, C::Idr, C::Preflight],
+    };
+    for control in extra {
+        if !rows.contains(control) {
+            rows.push(*control);
+        }
+    }
+    rows
+}
+
 /// Snapshot of the contextual inspector: the selected node, its availability,
 /// relevant controls and current parameter values.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NodeInspector {
     pub node: u64,
+    pub kind: NodeKind,
     pub title: String,
     pub kind_label: &'static str,
     pub availability: NodeAvailability,
+    /// Compact legacy control set (kept for the classic hit regions).
     pub controls: Vec<InspectorControl>,
+    /// Complete row list for this node kind (legacy controls first).
+    pub rows: Vec<InspectorControl>,
     pub params: NodeParams,
     /// Honest output state (`LOCAL`, `EN VIVO`, `CONTRATO`, `NO DISP.`) for
     /// `SALIDA` nodes; `None` for non-output kinds.
@@ -560,6 +1484,42 @@ pub enum UiCoreEvent {
     InspectorChar(char),
     InspectorBackspace,
     BlurInspector,
+    // Modular left panel: scenes CRUD.
+    CreateScene,
+    DuplicateScene(SceneId),
+    BeginRenameScene(SceneId),
+    SceneRenameChar(char),
+    SceneRenameBackspace,
+    SceneRenameCommit,
+    // Extended contextual inspector rows (every control beyond the legacy
+    // compact set is routed through these granular events).
+    NodeParamStep {
+        node: u64,
+        control: InspectorControl,
+        delta: i32,
+    },
+    NodeParamToggle {
+        node: u64,
+        control: InspectorControl,
+    },
+    NodeParamCycle {
+        node: u64,
+        control: InspectorControl,
+    },
+    NodeParamTextFocus {
+        node: u64,
+        control: InspectorControl,
+    },
+    NodeParamTrigger {
+        node: u64,
+        control: InspectorControl,
+    },
+    // Layer <-> graph node binding (stored on the widget settings).
+    LinkLayerNode {
+        widget: u64,
+        node: u64,
+    },
+    UnlinkLayerNode(u64),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -625,6 +1585,12 @@ pub struct UiCoreSnapshot {
     pub palette_results: Vec<NodeKind>,
     pub node_inspector: Option<NodeInspector>,
     pub inspector_text_focus: bool,
+    /// Active scene rename field: `(scene id, current text)`.
+    pub scene_rename: Option<(SceneId, String)>,
+    /// Control owning the keyboard while an extended inspector text field is
+    /// focused (`VideoSource` / `Device`); `None` falls back to the legacy
+    /// per-kind routing.
+    pub inspector_focus_control: Option<InspectorControl>,
     pub graph_presets: Vec<&'static str>,
     pub preview: PreviewState,
     pub node_thumbnails: Vec<(u64, NodeThumbnail)>,
@@ -705,6 +1671,8 @@ pub struct UiCore {
     palette_query: String,
     node_params: BTreeMap<u64, NodeParams>,
     inspector_text_focus: bool,
+    inspector_focus_control: Option<InspectorControl>,
+    scene_rename: Option<(SceneId, String)>,
     preview: PreviewState,
     node_thumbnails: BTreeMap<u64, NodeThumbnail>,
 }
@@ -775,6 +1743,8 @@ impl UiCore {
             palette_query: String::new(),
             node_params: BTreeMap::new(),
             inspector_text_focus: false,
+            inspector_focus_control: None,
+            scene_rename: None,
             preview: PreviewState::default(),
             node_thumbnails: BTreeMap::new(),
         })
@@ -838,6 +1808,8 @@ impl UiCore {
             palette_results: self.palette_results(),
             node_inspector: self.build_inspector(),
             inspector_text_focus: self.inspector_text_focus,
+            scene_rename: self.scene_rename.clone(),
+            inspector_focus_control: self.inspector_focus_control,
             graph_presets: liucast_graph::PRESETS.to_vec(),
             preview: self.preview.clone(),
             node_thumbnails: self
@@ -962,9 +1934,9 @@ impl UiCore {
         self.graph = graph;
         self.selected_node = None;
         self.selected_nodes.clear();
-        self.marquee = None;
         self.node_params.clear();
         self.inspector_text_focus = false;
+        self.inspector_focus_control = None;
         self.palette_query.clear();
         self.link_source = None;
         self.graph_valid = true;
@@ -981,6 +1953,7 @@ impl UiCore {
         self.selected_node = Some(id);
         self.selected_nodes = vec![id];
         self.inspector_text_focus = false;
+        self.inspector_focus_control = None;
         self.status = format!(
             "nodo {id} {} | {} | {}",
             node.title,
@@ -1155,6 +2128,7 @@ impl UiCore {
             );
         }
         self.inspector_text_focus = false;
+        self.inspector_focus_control = None;
         Ok(())
     }
 
@@ -1162,6 +2136,7 @@ impl UiCore {
         self.selected_nodes.clear();
         self.selected_node = None;
         self.inspector_text_focus = false;
+        self.inspector_focus_control = None;
     }
 
     /// Starts a marquee box (graph-local pixels) that selects nodes on release.
@@ -1170,6 +2145,7 @@ impl UiCore {
         let y = y.clamp(0, GRAPH_MAX_Y + NODE_HEIGHT);
         self.marquee = Some((x, y, x, y));
         self.inspector_text_focus = false;
+        self.inspector_focus_control = None;
     }
 
     pub fn update_marquee(&mut self, x: i32, y: i32) {
@@ -1252,6 +2228,7 @@ impl UiCore {
         self.selected_nodes.clear();
         self.selected_node = None;
         self.inspector_text_focus = false;
+        self.inspector_focus_control = None;
         if removed > 0 {
             self.revalidate_graph();
             self.sync_graph_controller();
@@ -1371,6 +2348,7 @@ impl UiCore {
         self.selected_nodes = vec![id];
         self.selected_node = Some(id);
         self.inspector_text_focus = false;
+        self.inspector_focus_control = None;
         self.palette_open = false;
         self.revalidate_graph();
         self.sync_graph_controller();
@@ -1382,11 +2360,62 @@ impl UiCore {
         self.status = format!("nodo {node}: {detail}");
     }
 
+    /// Persists one inspector parameter through the atomic
+    /// `StudioController::set_node_param` hot-swap so `frame_seq`, metrics and
+    /// active outputs survive the edit. When the controller rejects the
+    /// candidate (for example a graph left invalid by a cut required wire) the
+    /// edit is mirrored on the local graph so the inspector never lies, the
+    /// honest `graph_status` explains the failure and `Ok(false)` is returned.
+    /// Returns `Err` only when neither graph accepts the value (unknown node).
+    fn commit_node_param(
+        &mut self,
+        node: u64,
+        control: InspectorControl,
+        value: &str,
+    ) -> Result<bool, UiCoreError> {
+        let Some(key) = control.param_key() else {
+            return Ok(false);
+        };
+        if self.graph.node(node).is_none() {
+            return Err(UiCoreError::InvalidState("nodo no encontrado".into()));
+        }
+        match self.controller.set_node_param(node, key, value) {
+            Ok(_) => {
+                let _ = self.graph.set_node_param(node, key, value);
+                self.revalidate_graph();
+                Ok(true)
+            }
+            Err(error) => {
+                let local = self.graph.set_node_param(node, key, value).is_ok();
+                if local {
+                    self.revalidate_graph();
+                }
+                self.graph_status = format!("GRAFO: {error}");
+                if local {
+                    Ok(false)
+                } else {
+                    Err(UiCoreError::InvalidState("nodo no encontrado".into()))
+                }
+            }
+        }
+    }
+
+    fn require_node(&mut self, node: u64) -> bool {
+        if self.graph.node(node).is_some() {
+            return true;
+        }
+        self.status = "nodo no encontrado".into();
+        false
+    }
+
     pub fn node_crop_delta(&mut self, node: u64, delta: i32) -> Result<(), UiCoreError> {
         let params = self.node_params.entry(node).or_default();
         let next = i32::from(params.crop_percent) + delta;
         params.crop_percent = u8::try_from(next.clamp(0, 100)).unwrap_or(0);
         let value = params.crop_percent;
+        if self.graph.node(node).is_some() {
+            let _ = self.commit_node_param(node, InspectorControl::Crop, &value.to_string());
+        }
         self.refresh_node_status(node, &format!("crop {value}%"));
         Ok(())
     }
@@ -1396,6 +2425,9 @@ impl UiCore {
         let next = i32::from(params.scale_tenths) + delta;
         params.scale_tenths = u8::try_from(next.clamp(10, 40)).unwrap_or(10);
         let tenths = params.scale_tenths;
+        if self.graph.node(node).is_some() {
+            let _ = self.commit_node_param(node, InspectorControl::Scale, &tenths.to_string());
+        }
         self.refresh_node_status(node, &format!("escala {}.{}x", tenths / 10, tenths % 10));
         Ok(())
     }
@@ -1405,6 +2437,9 @@ impl UiCore {
         let next = i32::from(params.gain_db) + delta;
         params.gain_db = i8::try_from(next.clamp(-60, 12)).unwrap_or(0);
         let gain = params.gain_db;
+        if self.graph.node(node).is_some() {
+            let _ = self.commit_node_param(node, InspectorControl::Gain, &gain.to_string());
+        }
         self.refresh_node_status(node, &format!("ganancia {gain} dB"));
         Ok(())
     }
@@ -1416,6 +2451,7 @@ impl UiCore {
         let params = self.node_params.entry(node).or_default();
         params.mute = !params.mute;
         let flag = params.mute;
+        let _ = self.commit_node_param(node, InspectorControl::Mute, &flag.to_string());
         self.refresh_node_status(node, &format!("mute {}", if flag { "ON" } else { "OFF" }));
         Ok(())
     }
@@ -1427,6 +2463,7 @@ impl UiCore {
         let params = self.node_params.entry(node).or_default();
         params.mock = !params.mock;
         let flag = params.mock;
+        let _ = self.commit_node_param(node, InspectorControl::Mock, &flag.to_string());
         self.refresh_node_status(node, &format!("mock {}", if flag { "ON" } else { "OFF" }));
         Ok(())
     }
@@ -1437,6 +2474,9 @@ impl UiCore {
             return Err(UiCoreError::InvalidState("nodo no encontrado".into()));
         }
         self.inspector_text_focus = !self.inspector_text_focus;
+        if !self.inspector_text_focus {
+            self.inspector_focus_control = None;
+        }
         self.selected_node = Some(node);
         self.status = if self.inspector_text_focus {
             format!("nodo {node}: edita el campo y pulsa ESC")
@@ -1454,6 +2494,8 @@ impl UiCore {
         if params.text.chars().count() < 40 && !ch.is_control() {
             params.text.push(ch);
         }
+        let value = params.text.clone();
+        let _ = self.commit_node_param(node, InspectorControl::Text, &value);
         Ok(())
     }
 
@@ -1464,6 +2506,12 @@ impl UiCore {
         if let Some(params) = self.node_params.get_mut(&node) {
             params.text.pop();
         }
+        let value = self
+            .node_params
+            .get(&node)
+            .map(|params| params.text.clone())
+            .unwrap_or_default();
+        let _ = self.commit_node_param(node, InspectorControl::Text, &value);
         Ok(())
     }
 
@@ -1489,6 +2537,8 @@ impl UiCore {
         if params.ingest.chars().count() < 80 && !ch.is_control() {
             params.ingest.push(ch);
         }
+        let value = params.ingest.clone();
+        let _ = self.commit_node_param(node, InspectorControl::Ingest, &value);
         Ok(())
     }
 
@@ -1497,11 +2547,14 @@ impl UiCore {
             return Err(UiCoreError::InvalidState("nodo no encontrado".into()));
         };
         params.ingest.pop();
+        let value = params.ingest.clone();
+        let _ = self.commit_node_param(node, InspectorControl::Ingest, &value);
         Ok(())
     }
 
     /// Typed character for the focused inspector field (`TEXTO` -> `text`,
-    /// `SALIDA` -> `ingest`). Ignored when no field is focused.
+    /// `SALIDA` -> `ingest`, `VideoSource` -> `source`, `Device` -> `device`).
+    /// Ignored when no field is focused.
     pub fn inspector_char(&mut self, ch: char) -> Result<(), UiCoreError> {
         if !self.inspector_text_focus {
             return Ok(());
@@ -1509,6 +2562,13 @@ impl UiCore {
         let Some(node) = self.selected_node else {
             return Ok(());
         };
+        if let Some(control) = self.inspector_focus_control {
+            match control {
+                InspectorControl::VideoSource => return self.node_source_char(node, ch),
+                InspectorControl::Device => return self.node_device_char(node, ch),
+                _ => {}
+            }
+        }
         match self.graph.node(node).map(|item| item.kind) {
             Some(NodeKind::Widget(WidgetNodeKind::Text)) => self.node_text_char(node, ch),
             Some(NodeKind::Output(_)) => self.node_ingest_char(node, ch),
@@ -1524,6 +2584,13 @@ impl UiCore {
         let Some(node) = self.selected_node else {
             return Ok(());
         };
+        if let Some(control) = self.inspector_focus_control {
+            match control {
+                InspectorControl::VideoSource => return self.node_source_backspace(node),
+                InspectorControl::Device => return self.node_device_backspace(node),
+                _ => {}
+            }
+        }
         match self.graph.node(node).map(|item| item.kind) {
             Some(NodeKind::Widget(WidgetNodeKind::Text)) => self.node_text_backspace(node),
             Some(NodeKind::Output(_)) => self.node_ingest_backspace(node),
@@ -1533,12 +2600,376 @@ impl UiCore {
 
     /// Leaves keyboard editing of the inspector field (ESC while focused).
     pub fn blur_inspector(&mut self) {
+        self.inspector_focus_control = None;
         if self.inspector_text_focus {
             self.inspector_text_focus = false;
             if let Some(node) = self.selected_node {
                 self.status = format!("nodo {node}: edicion terminada");
             }
         }
+    }
+
+    // --- Extended inspector rows ---------------------------------------
+
+    /// `-`/`+` step on any numeric inspector control (legacy ones keep their
+    /// classic handlers so clamp/status behaviour stays identical).
+    pub fn node_param_step(
+        &mut self,
+        node: u64,
+        control: InspectorControl,
+        delta: i32,
+    ) -> Result<(), UiCoreError> {
+        if !self.require_node(node) {
+            return Ok(());
+        }
+        match control {
+            InspectorControl::Crop => return self.node_crop_delta(node, delta),
+            InspectorControl::Scale => return self.node_scale_delta(node, delta),
+            InspectorControl::Gain => return self.node_gain_delta(node, delta),
+            _ => {}
+        }
+        if control.kind() != InspectorControlKind::Step {
+            return Ok(());
+        }
+        let detail = self
+            .node_params_entry(node)
+            .map(|params| params.step_control(control, delta))
+            .unwrap_or_default();
+        if detail.is_empty() {
+            return Ok(());
+        }
+        let value = self
+            .node_params
+            .get(&node)
+            .and_then(|params| control.param_key().and_then(|k| params.value_for(k)))
+            .unwrap_or_default();
+        self.commit_node_param(node, control, &value)?;
+        self.refresh_node_status(node, &detail);
+        Ok(())
+    }
+
+    /// `SI/NO` toggle on any boolean inspector control (`BYPASS` toggles the
+    /// node flag through the atomic hot-swap path).
+    pub fn node_param_toggle(
+        &mut self,
+        node: u64,
+        control: InspectorControl,
+    ) -> Result<(), UiCoreError> {
+        if !self.require_node(node) {
+            return Ok(());
+        }
+        match control {
+            InspectorControl::Mute => return self.toggle_node_param_mute(node),
+            InspectorControl::Mock => return self.toggle_node_mock(node),
+            InspectorControl::Bypass => return self.toggle_node_bypass(node),
+            _ => {}
+        }
+        if control.kind() != InspectorControlKind::Toggle {
+            return Ok(());
+        }
+        let detail = self
+            .node_params_entry(node)
+            .map(|params| params.toggle_control(control))
+            .unwrap_or_default();
+        if detail.is_empty() {
+            return Ok(());
+        }
+        let value = self
+            .node_params
+            .get(&node)
+            .and_then(|params| control.param_key().and_then(|k| params.value_for(k)))
+            .unwrap_or_default();
+        self.commit_node_param(node, control, &value)?;
+        self.refresh_node_status(node, &detail);
+        Ok(())
+    }
+
+    /// Wrapping choice button (`VALOR >`) on cycle inspector controls.
+    pub fn node_param_cycle(
+        &mut self,
+        node: u64,
+        control: InspectorControl,
+    ) -> Result<(), UiCoreError> {
+        if !self.require_node(node) {
+            return Ok(());
+        }
+        if control.kind() != InspectorControlKind::Cycle {
+            return Ok(());
+        }
+        let detail = self
+            .node_params_entry(node)
+            .map(|params| params.cycle_control(control))
+            .unwrap_or_default();
+        if detail.is_empty() {
+            return Ok(());
+        }
+        let value = self
+            .node_params
+            .get(&node)
+            .and_then(|params| control.param_key().and_then(|k| params.value_for(k)))
+            .unwrap_or_default();
+        self.commit_node_param(node, control, &value)?;
+        self.refresh_node_status(node, &detail);
+        Ok(())
+    }
+
+    /// Focuses a text-bearing inspector row. Legacy `TEXTO`/`ingest` fields keep
+    /// their classic toggle; `FUENTE`/`DISPOSITIVO` own the keyboard while
+    /// `inspector_focus_control` points at them.
+    pub fn node_param_text_focus(
+        &mut self,
+        node: u64,
+        control: InspectorControl,
+    ) -> Result<(), UiCoreError> {
+        if !self.require_node(node) {
+            return Ok(());
+        }
+        match control {
+            InspectorControl::Text | InspectorControl::Ingest => {
+                self.inspector_focus_control = None;
+                self.toggle_inspector_text_focus(node)
+            }
+            InspectorControl::VideoSource | InspectorControl::Device => {
+                if self.inspector_text_focus
+                    && self.inspector_focus_control == Some(control)
+                    && self.selected_node == Some(node)
+                {
+                    self.blur_inspector();
+                    return Ok(());
+                }
+                self.selected_node = Some(node);
+                self.inspector_text_focus = true;
+                self.inspector_focus_control = Some(control);
+                self.status = format!("nodo {node}: edita el campo y pulsa ESC");
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn node_source_char(&mut self, node: u64, ch: char) -> Result<(), UiCoreError> {
+        let Some(params) = self.node_params_entry(node) else {
+            return Err(UiCoreError::InvalidState("nodo no encontrado".into()));
+        };
+        if params.source.chars().count() < 80 && !ch.is_control() {
+            params.source.push(ch);
+        }
+        let value = params.source.clone();
+        let _ = self.commit_node_param(node, InspectorControl::VideoSource, &value);
+        Ok(())
+    }
+
+    pub fn node_source_backspace(&mut self, node: u64) -> Result<(), UiCoreError> {
+        let Some(params) = self.node_params_entry(node) else {
+            return Err(UiCoreError::InvalidState("nodo no encontrado".into()));
+        };
+        params.source.pop();
+        let value = params.source.clone();
+        let _ = self.commit_node_param(node, InspectorControl::VideoSource, &value);
+        Ok(())
+    }
+
+    pub fn node_device_char(&mut self, node: u64, ch: char) -> Result<(), UiCoreError> {
+        let Some(params) = self.node_params_entry(node) else {
+            return Err(UiCoreError::InvalidState("nodo no encontrado".into()));
+        };
+        if params.device.chars().count() < 80 && !ch.is_control() {
+            params.device.push(ch);
+        }
+        let value = params.device.clone();
+        let _ = self.commit_node_param(node, InspectorControl::Device, &value);
+        Ok(())
+    }
+
+    pub fn node_device_backspace(&mut self, node: u64) -> Result<(), UiCoreError> {
+        let Some(params) = self.node_params_entry(node) else {
+            return Err(UiCoreError::InvalidState("nodo no encontrado".into()));
+        };
+        params.device.pop();
+        let value = params.device.clone();
+        let _ = self.commit_node_param(node, InspectorControl::Device, &value);
+        Ok(())
+    }
+
+    /// One-shot inspector action: `PROBAR` publishes the next offline mock
+    /// event into the widget bus; `PREFLIGHT` reports an honest offline check
+    /// of the output node (no network session is ever opened).
+    pub fn node_param_trigger(
+        &mut self,
+        node: u64,
+        control: InspectorControl,
+    ) -> Result<(), UiCoreError> {
+        if !self.require_node(node) {
+            return Ok(());
+        }
+        match control {
+            InspectorControl::MockTrigger => {
+                if !self.mock_enabled {
+                    self.status = "MOCK OFF: activa MOCK para probar".into();
+                    return Ok(());
+                }
+                if self.publish_next_mock_event() {
+                    if let Some(params) = self.node_params_entry(node) {
+                        params.mock_trigger = params.mock_trigger.saturating_add(1);
+                    }
+                    let value = self
+                        .node_params
+                        .get(&node)
+                        .map(|params| params.mock_trigger.to_string())
+                        .unwrap_or_default();
+                    let _ = self.commit_node_param(node, control, &value);
+                    self.refresh_node_status(node, "evento mock publicado");
+                } else {
+                    self.refresh_node_status(node, "sin eventos mock");
+                }
+            }
+            InspectorControl::Preflight => {
+                let Some(NodeKind::Output(kind)) = self.graph.node(node).map(|item| item.kind)
+                else {
+                    return Ok(());
+                };
+                let availability = node_availability(NodeKind::Output(kind));
+                let estado = match kind {
+                    OutputNodeKind::Mkv | OutputNodeKind::Fmp4 => "LOCAL",
+                    _ => availability.label_es(),
+                };
+                let ingest = self
+                    .node_params
+                    .get(&node)
+                    .map(|params| params.ingest.clone())
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| Self::default_ingest_for(kind));
+                let dest_ok = !ingest.trim().is_empty();
+                let ready = matches!(kind, OutputNodeKind::Mkv | OutputNodeKind::Fmp4)
+                    || (availability == NodeAvailability::Live && dest_ok);
+                if let Some(params) = self.node_params_entry(node) {
+                    params.preflight = ready;
+                }
+                let value = ready.to_string();
+                let _ = self.commit_node_param(node, control, &value);
+                self.status = format!(
+                    "PREFLIGHT {estado}: {} | destino {}",
+                    if ready { "OK" } else { "SIN SESION" },
+                    if dest_ok { "OK" } else { "FALTA CLAVE" }
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    // --- Scene CRUD (modular left panel) -------------------------------
+
+    pub fn create_scene(&mut self) -> Result<SceneId, UiCoreError> {
+        let next = self
+            .controller
+            .profile()
+            .scenes
+            .iter()
+            .map(|scene| scene.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let name = format!("ESCENA {next}");
+        let id = self.controller.create_scene(&name)?;
+        self.status = format!("escena {id} {name} creada");
+        Ok(id)
+    }
+
+    pub fn duplicate_scene(&mut self, id: SceneId) -> Result<SceneId, UiCoreError> {
+        let new_id = self.controller.duplicate_scene(id)?;
+        let name = self
+            .controller
+            .profile()
+            .scenes
+            .iter()
+            .find(|scene| scene.id == new_id)
+            .map(|scene| scene.name.clone())
+            .unwrap_or_default();
+        self.status = format!("escena {new_id} {name} duplicada");
+        Ok(new_id)
+    }
+
+    pub fn begin_rename_scene(&mut self, id: SceneId) {
+        let Some(scene) = self
+            .controller
+            .profile()
+            .scenes
+            .iter()
+            .find(|scene| scene.id == id)
+        else {
+            self.status = format!("escena {id} no encontrada");
+            return;
+        };
+        self.scene_rename = Some((id, scene.name.clone()));
+        self.status = format!("escena {id}: edita el nombre y pulsa ENTER");
+    }
+
+    pub fn scene_rename_char(&mut self, ch: char) {
+        if let Some((_, text)) = &mut self.scene_rename {
+            if text.chars().count() < 40 && !ch.is_control() {
+                text.push(ch);
+            }
+        }
+    }
+
+    pub fn scene_rename_backspace(&mut self) {
+        if let Some((_, text)) = &mut self.scene_rename {
+            text.pop();
+        }
+    }
+
+    pub fn scene_rename_commit(&mut self) {
+        let Some((id, text)) = self.scene_rename.take() else {
+            return;
+        };
+        match self.controller.rename_scene(id, &text) {
+            Ok(()) => {
+                let name = self
+                    .controller
+                    .profile()
+                    .scenes
+                    .iter()
+                    .find(|scene| scene.id == id)
+                    .map(|scene| scene.name.clone())
+                    .unwrap_or(text);
+                self.status = format!("escena {id}: {name}");
+            }
+            Err(error) => {
+                self.status = format!("escena rechazada: {error}");
+            }
+        }
+    }
+
+    // --- Layer <-> node binding ----------------------------------------
+
+    pub fn link_layer_node(&mut self, widget: u64, node: u64) -> Result<(), UiCoreError> {
+        if self.canvas.layout().widget(widget).is_none() {
+            return Err(UiCoreError::InvalidState("widget no encontrado".into()));
+        }
+        if self.graph.node(node).is_none() {
+            self.status = "nodo no encontrado".into();
+            return Ok(());
+        }
+        if let Some(target) = self.canvas.layout_mut().widget_mut(widget) {
+            target
+                .config
+                .settings
+                .insert("node".into(), node.to_string());
+        }
+        self.status = format!("capa {widget} -> nodo {node}");
+        Ok(())
+    }
+
+    pub fn unlink_layer_node(&mut self, widget: u64) -> Result<(), UiCoreError> {
+        if self.canvas.layout().widget(widget).is_none() {
+            return Err(UiCoreError::InvalidState("widget no encontrado".into()));
+        }
+        if let Some(target) = self.canvas.layout_mut().widget_mut(widget) {
+            target.config.settings.remove("node");
+        }
+        self.status = format!("capa {widget} sin nodo");
+        Ok(())
     }
 
     fn module_for_output(kind: OutputNodeKind) -> Option<UiModuleKind> {
@@ -1588,7 +3019,17 @@ impl UiCore {
     fn build_inspector(&self) -> Option<NodeInspector> {
         let node = self.graph.node(self.selected_node?)?;
         let controls = inspector_controls(node.kind);
-        let mut params = self.node_params.get(&node.id).cloned().unwrap_or_default();
+        let rows = inspector_rows(node.kind);
+        let mut params = match self.node_params.get(&node.id) {
+            Some(existing) => existing.clone(),
+            None => {
+                let mut seeded = NodeParams::default();
+                for published in &node.params {
+                    seeded.set_value(&published.key, &published.value);
+                }
+                seeded
+            }
+        };
         if let NodeKind::Output(kind) = node.kind {
             if params.ingest.is_empty() {
                 params.ingest = Self::default_ingest_for(kind);
@@ -1600,10 +3041,12 @@ impl UiCore {
         };
         Some(NodeInspector {
             node: node.id,
+            kind: node.kind,
             title: node.title.clone(),
             kind_label: node.kind.label_es(),
             availability: node.availability(),
             controls,
+            rows,
             params,
             state_label,
         })
@@ -2275,6 +3718,35 @@ impl UiCore {
             UiCoreEvent::InspectorChar(ch) => self.inspector_char(ch)?,
             UiCoreEvent::InspectorBackspace => self.inspector_backspace()?,
             UiCoreEvent::BlurInspector => self.blur_inspector(),
+            UiCoreEvent::CreateScene => {
+                self.create_scene()?;
+            }
+            UiCoreEvent::DuplicateScene(id) => {
+                self.duplicate_scene(id)?;
+            }
+            UiCoreEvent::BeginRenameScene(id) => self.begin_rename_scene(id),
+            UiCoreEvent::SceneRenameChar(ch) => self.scene_rename_char(ch),
+            UiCoreEvent::SceneRenameBackspace => self.scene_rename_backspace(),
+            UiCoreEvent::SceneRenameCommit => self.scene_rename_commit(),
+            UiCoreEvent::NodeParamStep {
+                node,
+                control,
+                delta,
+            } => self.node_param_step(node, control, delta)?,
+            UiCoreEvent::NodeParamToggle { node, control } => {
+                self.node_param_toggle(node, control)?
+            }
+            UiCoreEvent::NodeParamCycle { node, control } => {
+                self.node_param_cycle(node, control)?
+            }
+            UiCoreEvent::NodeParamTextFocus { node, control } => {
+                self.node_param_text_focus(node, control)?
+            }
+            UiCoreEvent::NodeParamTrigger { node, control } => {
+                self.node_param_trigger(node, control)?
+            }
+            UiCoreEvent::LinkLayerNode { widget, node } => self.link_layer_node(widget, node)?,
+            UiCoreEvent::UnlinkLayerNode(widget) => self.unlink_layer_node(widget)?,
         }
         Ok(None)
     }
@@ -3454,5 +4926,455 @@ mod tests {
             .graph
             .node(4)
             .is_some_and(|node| node.kind == NodeKind::Output(OutputNodeKind::Mkv)));
+    }
+
+    #[test]
+    fn inspector_rows_cover_every_node_kind() {
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::SetViewMode(ViewMode::Nodos))
+            .unwrap();
+        for category in PaletteCategory::ALL {
+            for kind in category.kinds() {
+                let id = core.palette_add(kind).unwrap();
+                let inspector = core.snapshot().node_inspector.expect("inspector");
+                assert_eq!(inspector.node, id);
+                assert_eq!(inspector.kind, kind);
+                assert_eq!(inspector.rows, inspector_rows(kind));
+                assert!(!inspector.rows.is_empty(), "{kind:?} exposes rows");
+                // Legacy compact controls stay a prefix of the full rows.
+                let legacy = inspector_controls(kind);
+                assert_eq!(&inspector.rows[..legacy.len()], &legacy[..]);
+                for row in &inspector.rows {
+                    assert!(
+                        row.param_key().is_some() || *row == InspectorControl::Bypass,
+                        "{row:?} must be backed by a real parameter"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn node_param_edit_is_atomic_and_keeps_frame_seq_or_metrics() {
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::SetViewMode(ViewMode::Nodos))
+            .unwrap();
+        core.apply(UiCoreEvent::SelectNode(4)).unwrap();
+        let frames_before = core.controller().frame_seq();
+        let steps_before = core.controller().graph_plan().clone();
+        core.apply(UiCoreEvent::NodeParamStep {
+            node: 4,
+            control: InspectorControl::Bitrate,
+            delta: 500,
+        })
+        .unwrap();
+        core.apply(UiCoreEvent::NodeParamCycle {
+            node: 4,
+            control: InspectorControl::Codec,
+        })
+        .unwrap();
+        let snapshot = core.snapshot();
+        assert_eq!(
+            snapshot.graph.node(4).unwrap().param("bitrate_kbps"),
+            Some("6500")
+        );
+        assert_eq!(snapshot.graph.node(4).unwrap().param("codec"), Some("1"));
+        assert!(snapshot.graph_valid);
+        assert!(snapshot.graph_status.starts_with("GRAFO OK"));
+        assert_eq!(core.controller().frame_seq(), frames_before);
+        assert_eq!(core.controller().graph(), &snapshot.graph);
+        // The hot-swapped plan still carries the same branch layout.
+        assert_eq!(
+            core.controller().graph_plan().active_order,
+            steps_before.active_order
+        );
+
+        // Cutting a required wire leaves the local graph invalid; edits stay
+        // local (mirrored) and report the failure honestly instead of lying.
+        core.apply(UiCoreEvent::DisconnectPort {
+            node: 1,
+            port: 0,
+            out: true,
+        })
+        .unwrap();
+        assert!(!core.snapshot().graph_valid);
+        core.apply(UiCoreEvent::NodeParamStep {
+            node: 4,
+            control: InspectorControl::Bitrate,
+            delta: 500,
+        })
+        .unwrap();
+        let broken = core.snapshot();
+        assert_eq!(
+            broken.graph.node(4).unwrap().param("bitrate_kbps"),
+            Some("7000")
+        );
+        assert!(!broken.graph_valid);
+        assert!(broken.graph_status.starts_with("GRAFO:"));
+    }
+
+    #[test]
+    fn invalid_node_param_edit_rolls_back() {
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::NodeParamStep {
+            node: 999,
+            control: InspectorControl::Bitrate,
+            delta: 500,
+        })
+        .unwrap();
+        assert_eq!(core.snapshot().status, "nodo no encontrado");
+        assert!(!core.node_params.contains_key(&999));
+        core.apply(UiCoreEvent::NodeParamToggle {
+            node: 999,
+            control: InspectorControl::Noise,
+        })
+        .unwrap();
+        assert_eq!(core.snapshot().status, "nodo no encontrado");
+        core.apply(UiCoreEvent::NodeParamTrigger {
+            node: 999,
+            control: InspectorControl::Preflight,
+        })
+        .unwrap();
+        assert!(core.snapshot().graph_valid);
+    }
+
+    #[test]
+    fn scene_crud_create_duplicate_rename_select() {
+        let mut core = UiCore::default();
+        assert_eq!(core.controller().profile().scenes.len(), 1);
+        assert_eq!(core.controller().profile().scenes[0].name, "Main");
+        core.apply(UiCoreEvent::CreateScene).unwrap();
+        assert_eq!(core.controller().profile().scenes.len(), 2);
+        let created = core.controller().profile().scenes[1].clone();
+        assert_eq!(created.id, 2);
+        assert_eq!(created.name, "ESCENA 2");
+        core.apply(UiCoreEvent::DuplicateScene(1)).unwrap();
+        let scenes = core.controller().profile().scenes.clone();
+        assert_eq!(scenes.len(), 3);
+        assert_eq!(scenes[2].id, 3);
+        assert_eq!(scenes[2].name, "Main 2");
+        core.apply(UiCoreEvent::BeginRenameScene(2)).unwrap();
+        assert_eq!(
+            core.snapshot().scene_rename.as_ref().map(|(id, _)| *id),
+            Some(2)
+        );
+        for _ in 0.."ESCENA 2".len() {
+            core.apply(UiCoreEvent::SceneRenameBackspace).unwrap();
+        }
+        for ch in "INTRO".chars() {
+            core.apply(UiCoreEvent::SceneRenameChar(ch)).unwrap();
+        }
+        assert_eq!(
+            core.snapshot()
+                .scene_rename
+                .as_ref()
+                .map(|(_, text)| text.clone()),
+            Some("INTRO".into())
+        );
+        core.apply(UiCoreEvent::SceneRenameCommit).unwrap();
+        assert!(core.snapshot().scene_rename.is_none());
+        assert_eq!(core.controller().profile().scenes[1].name, "INTRO");
+        assert!(core.snapshot().status.contains("INTRO"));
+        core.apply(UiCoreEvent::SelectScene(1)).unwrap();
+        assert_eq!(core.controller().profile().active_scene, 1);
+        // Renaming to blank is rejected honestly.
+        core.apply(UiCoreEvent::BeginRenameScene(2)).unwrap();
+        for _ in 0..8 {
+            core.apply(UiCoreEvent::SceneRenameBackspace).unwrap();
+        }
+        core.apply(UiCoreEvent::SceneRenameCommit).unwrap();
+        assert!(core.snapshot().scene_rename.is_none());
+        assert!(core.snapshot().status.starts_with("escena rechazada"));
+        assert_eq!(core.controller().profile().scenes[1].name, "INTRO");
+    }
+
+    #[test]
+    fn layer_links_to_node_and_persists_in_layout_json() {
+        let mut core = UiCore::default();
+        let widget = core.add_widget(WidgetKind::Camera).unwrap();
+        core.apply(UiCoreEvent::LinkLayerNode { widget, node: 4 })
+            .unwrap();
+        assert_eq!(core.snapshot().status, format!("capa {widget} -> nodo 4"));
+        let saved = core.save_layout().unwrap();
+        assert!(saved.contains("\"node\""));
+        assert!(saved.contains("\"4\""));
+        let mut reloaded = UiCore::default();
+        reloaded.load_layout(&saved).unwrap();
+        assert_eq!(
+            reloaded
+                .snapshot()
+                .layout
+                .widget(widget)
+                .and_then(|item| item.config.settings.get("node"))
+                .map(String::as_str),
+            Some("4")
+        );
+        // Unknown nodes never bind; unknown widgets are rejected.
+        core.apply(UiCoreEvent::LinkLayerNode { widget, node: 999 })
+            .unwrap();
+        assert_eq!(core.snapshot().status, "nodo no encontrado");
+        assert_eq!(
+            core.snapshot()
+                .layout
+                .widget(widget)
+                .and_then(|item| item.config.settings.get("node"))
+                .map(String::as_str),
+            Some("4")
+        );
+        assert!(core
+            .apply(UiCoreEvent::LinkLayerNode {
+                widget: 999,
+                node: 4
+            })
+            .is_err());
+        core.apply(UiCoreEvent::UnlinkLayerNode(widget)).unwrap();
+        assert!(core
+            .snapshot()
+            .layout
+            .widget(widget)
+            .is_some_and(|item| !item.config.settings.contains_key("node")));
+        let unlinked = core.save_layout().unwrap();
+        assert!(!unlinked.contains("\"node\""));
+    }
+
+    #[test]
+    fn palette_add_input_filter_output_kinds() {
+        let mut core = UiCore::default();
+        let base = core.snapshot().graph.nodes.len();
+        assert!(core.snapshot().graph_valid);
+        // Self-contained kinds keep the DAG valid when added loose.
+        let no_input = [
+            NodeKind::Capture(CaptureNodeKind::WaylandPortal),
+            NodeKind::Capture(CaptureNodeKind::AlsaAudio),
+            NodeKind::Widget(WidgetNodeKind::Alert),
+        ];
+        for (index, kind) in no_input.into_iter().enumerate() {
+            let id = core.palette_add(kind).unwrap();
+            assert!(core.snapshot().graph.node(id).is_some(), "{kind:?} added");
+            assert_eq!(core.snapshot().selected_node, Some(id));
+            assert_eq!(core.snapshot().graph.nodes.len(), base + index + 1);
+            assert!(core.snapshot().node_inspector.is_some());
+            assert!(core.snapshot().graph_valid, "{kind:?} stays valid");
+        }
+        // Kinds with required inputs are added and selected; the honest DAG
+        // status reports the missing wire until the user connects it.
+        let wired = [
+            NodeKind::Filter(FilterKind::ColorDitherNoise),
+            NodeKind::Filter(FilterKind::AudioMix),
+            NodeKind::Output(OutputNodeKind::Fmp4),
+        ];
+        for kind in wired {
+            let id = core.palette_add(kind).unwrap();
+            assert!(core.snapshot().graph.node(id).is_some(), "{kind:?} added");
+            assert_eq!(core.snapshot().selected_node, Some(id));
+            assert!(!core.snapshot().graph_valid);
+            assert!(core.snapshot().graph_status.starts_with("GRAFO:"));
+            assert!(core.snapshot().graph_status.contains("falta entrada"));
+        }
+    }
+
+    #[test]
+    fn node_param_cycle_toggle_and_trigger_routes() {
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::SelectNode(4)).unwrap();
+        for expected in [1u8, 2, 3, 4, 0] {
+            core.apply(UiCoreEvent::NodeParamCycle {
+                node: 4,
+                control: InspectorControl::Codec,
+            })
+            .unwrap();
+            let params = core.snapshot().node_inspector.unwrap().params;
+            assert_eq!(params.codec, expected);
+            assert_eq!(
+                core.snapshot().graph.node(4).unwrap().param("codec"),
+                Some(expected.to_string().as_str())
+            );
+        }
+        // Bypass lives on the node flag, not on a parameter key.
+        assert_eq!(InspectorControl::Bypass.param_key(), None);
+        let filter = core.snapshot().graph.nodes.iter().find_map(|node| {
+            matches!(node.kind, NodeKind::Filter(FilterKind::ColorDitherNoise)).then_some(node.id)
+        });
+        let filter = filter.expect("color filter in local preset");
+        core.apply(UiCoreEvent::SelectNode(filter)).unwrap();
+        assert!(!core.snapshot().graph.node(filter).unwrap().bypass);
+        core.apply(UiCoreEvent::NodeParamToggle {
+            node: filter,
+            control: InspectorControl::Bypass,
+        })
+        .unwrap();
+        assert!(core.snapshot().graph.node(filter).unwrap().bypass);
+        assert!(core.snapshot().status.contains("BYPASS"));
+        core.apply(UiCoreEvent::NodeParamToggle {
+            node: filter,
+            control: InspectorControl::Bypass,
+        })
+        .unwrap();
+        assert!(!core.snapshot().graph.node(filter).unwrap().bypass);
+        // Color filter toggles/cycles are backed by graph parameters.
+        core.apply(UiCoreEvent::NodeParamCycle {
+            node: filter,
+            control: InspectorControl::Colorspace,
+        })
+        .unwrap();
+        core.apply(UiCoreEvent::NodeParamToggle {
+            node: filter,
+            control: InspectorControl::Noise,
+        })
+        .unwrap();
+        core.apply(UiCoreEvent::NodeParamStep {
+            node: filter,
+            control: InspectorControl::NoiseIntensity,
+            delta: 10,
+        })
+        .unwrap();
+        let params = core.snapshot().node_inspector.unwrap().params;
+        assert_eq!(params.colorspace, 1);
+        assert!(!params.noise);
+        assert_eq!(params.noise_intensity, 40);
+        assert_eq!(
+            core.snapshot()
+                .graph
+                .node(filter)
+                .unwrap()
+                .param("colorspace"),
+            Some("1")
+        );
+        // Mock trigger: off -> honest status, on -> publishes + counts.
+        let widget_node = core
+            .palette_add(NodeKind::Widget(WidgetNodeKind::Alert))
+            .unwrap();
+        core.apply(UiCoreEvent::NodeParamTrigger {
+            node: widget_node,
+            control: InspectorControl::MockTrigger,
+        })
+        .unwrap();
+        assert!(core.snapshot().status.contains("MOCK OFF"));
+        assert_eq!(
+            core.snapshot().node_inspector.unwrap().params.mock_trigger,
+            0
+        );
+        core.apply(UiCoreEvent::SetMock(true)).unwrap();
+        core.apply(UiCoreEvent::NodeParamTrigger {
+            node: widget_node,
+            control: InspectorControl::MockTrigger,
+        })
+        .unwrap();
+        let params = core.snapshot().node_inspector.unwrap().params;
+        assert_eq!(params.mock_trigger, 1);
+        assert!(core.snapshot().status.contains("evento mock publicado"));
+        assert!(!core.snapshot().recent_events.is_empty());
+        // Preflight never opens a network session.
+        core.apply(UiCoreEvent::SelectNode(4)).unwrap();
+        core.apply(UiCoreEvent::NodeParamTrigger {
+            node: 4,
+            control: InspectorControl::Preflight,
+        })
+        .unwrap();
+        let status = core.snapshot().status;
+        assert!(status.starts_with("PREFLIGHT LOCAL"));
+        assert!(status.contains("destino OK"));
+        assert!(core.snapshot().node_inspector.unwrap().params.preflight);
+    }
+
+    #[test]
+    fn video_source_and_device_inspector_text_edits() {
+        let mut core = UiCore::default();
+        // Node 1 is the PANTALLA capture in the local preset.
+        core.apply(UiCoreEvent::SelectNode(1)).unwrap();
+        assert!(core
+            .snapshot()
+            .node_inspector
+            .unwrap()
+            .rows
+            .contains(&InspectorControl::VideoSource));
+        assert_eq!(
+            core.snapshot().node_inspector.unwrap().controls,
+            inspector_controls(NodeKind::Capture(CaptureNodeKind::WaylandPortal))
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        core.apply(UiCoreEvent::NodeParamTextFocus {
+            node: 1,
+            control: InspectorControl::VideoSource,
+        })
+        .unwrap();
+        assert!(core.snapshot().inspector_text_focus);
+        assert_eq!(
+            core.snapshot().inspector_focus_control,
+            Some(InspectorControl::VideoSource)
+        );
+        // Non-text node kinds used to ignore chars; the focused row now owns them.
+        for ch in "DP-2".chars() {
+            core.apply(UiCoreEvent::InspectorChar(ch)).unwrap();
+        }
+        assert_eq!(
+            core.snapshot().node_inspector.unwrap().params.source,
+            "DP-2"
+        );
+        core.apply(UiCoreEvent::InspectorBackspace).unwrap();
+        assert_eq!(core.snapshot().node_inspector.unwrap().params.source, "DP-");
+        assert_eq!(
+            core.snapshot().graph.node(1).unwrap().param("source"),
+            Some("DP-")
+        );
+        core.apply(UiCoreEvent::BlurInspector).unwrap();
+        assert!(!core.snapshot().inspector_text_focus);
+        assert!(core.snapshot().inspector_focus_control.is_none());
+        core.apply(UiCoreEvent::InspectorChar('X')).unwrap();
+        assert_eq!(core.snapshot().node_inspector.unwrap().params.source, "DP-");
+
+        // Audio device row on the MIC node (2).
+        core.apply(UiCoreEvent::SelectNode(2)).unwrap();
+        core.apply(UiCoreEvent::NodeParamTextFocus {
+            node: 2,
+            control: InspectorControl::Device,
+        })
+        .unwrap();
+        for ch in "hw:1".chars() {
+            core.apply(UiCoreEvent::InspectorChar(ch)).unwrap();
+        }
+        assert_eq!(
+            core.snapshot().node_inspector.unwrap().params.device,
+            "hw:1"
+        );
+        assert_eq!(
+            core.snapshot().graph.node(2).unwrap().param("device"),
+            Some("hw:1")
+        );
+        // Video width/height/fps/crop/scale/rotation rows all edit real params.
+        core.apply(UiCoreEvent::SelectNode(1)).unwrap();
+        core.apply(UiCoreEvent::NodeParamStep {
+            node: 1,
+            control: InspectorControl::Width,
+            delta: 160,
+        })
+        .unwrap();
+        core.apply(UiCoreEvent::NodeParamStep {
+            node: 1,
+            control: InspectorControl::Height,
+            delta: 120,
+        })
+        .unwrap();
+        core.apply(UiCoreEvent::NodeParamCycle {
+            node: 1,
+            control: InspectorControl::Rotation,
+        })
+        .unwrap();
+        core.apply(UiCoreEvent::NodeParamStep {
+            node: 1,
+            control: InspectorControl::CropLeft,
+            delta: 5,
+        })
+        .unwrap();
+        let params = core.snapshot().node_inspector.unwrap().params;
+        assert_eq!((params.width, params.height), (2080, 1200));
+        assert_eq!(params.rotation, 90);
+        assert_eq!(params.crop_left, 5);
+        let node = core.snapshot().graph.node(1).unwrap().clone();
+        assert_eq!(node.param("width"), Some("2080"));
+        assert_eq!(node.param("height"), Some("1200"));
+        assert_eq!(node.param("rotation"), Some("90"));
+        assert_eq!(node.param("crop_left"), Some("5"));
     }
 }

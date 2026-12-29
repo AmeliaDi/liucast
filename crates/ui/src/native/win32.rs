@@ -431,8 +431,11 @@ impl Win32Backend {
                 .unwrap_or(false),
             snapshot.view_mode,
         );
-        self.interaction
-            .sync_flags(snapshot.palette_open, snapshot.inspector_text_focus);
+        self.interaction.sync_flags(
+            snapshot.palette_open,
+            snapshot.inspector_text_focus,
+            snapshot.scene_rename.is_some(),
+        );
         let title = format!(
             "LiuCast | {} | MODO {} | RUIDO {} | TRAMA {} | MOCK {}",
             snapshot.status,

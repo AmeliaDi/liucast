@@ -1,12 +1,13 @@
 use liucast_core::{Point, Rect};
 use liucast_graph::{
-    CaptureNodeKind, FilterKind, GraphNode, NodeAvailability, NodeKind, NodeThumbnail, PortKind,
-    WidgetNodeKind, NODE_HEIGHT, NODE_WIDTH,
+    CaptureNodeKind, FilterKind, GraphNode, NodeAvailability, NodeKind, NodeThumbnail,
+    OutputNodeKind, PortKind, WidgetNodeKind, NODE_HEIGHT, NODE_WIDTH,
 };
 use liucast_ui_core::{
-    ChromeState, ConfigState, ConfigTarget, InspectorControl, LeftTab, NodeInspector,
-    PaletteCategory, PreviewSlot, PreviewSource, RecentTopic, UiModuleKind, UiModuleState,
-    ViewMode, CANVAS_LANDSCAPE, CANVAS_PORTRAIT,
+    bayer_label, codec_label, color_label, colorspace_label, format_label, range_label,
+    scale_label, ChromeState, ConfigState, ConfigTarget, InspectorControl, InspectorControlKind,
+    LeftTab, NodeInspector, NodeParams, PaletteCategory, PreviewSlot, PreviewSource, RecentTopic,
+    UiModuleKind, UiModuleState, ViewMode, CANVAS_LANDSCAPE, CANVAS_PORTRAIT,
 };
 use liucast_widget::{CanvasSpec, Widget, WidgetKind};
 
@@ -231,6 +232,34 @@ const PALETTE: [WidgetKind; 7] = [
     WidgetKind::Camera,
 ];
 
+/// Compact metrics of the AGREGAR palette in the 960x540 layout: the seven
+/// widget buttons plus a `NODOS:` grid of typed graph nodes below.
+const PALETTE_H_COMPACT: i32 = 26;
+const PALETTE_STEP_COMPACT: i32 = 30;
+
+/// Short labels of the `NODOS:` grid (capture, filter and output kinds).
+const NODE_PALETTE: [(NodeKind, &str); 16] = [
+    (NodeKind::Capture(CaptureNodeKind::WaylandPortal), "WAYLAND"),
+    (NodeKind::Capture(CaptureNodeKind::PipeWire), "PIPEWIRE"),
+    (NodeKind::Capture(CaptureNodeKind::DrmKms), "DRM"),
+    (
+        NodeKind::Capture(CaptureNodeKind::SyntheticVideo),
+        "SINTET.",
+    ),
+    (NodeKind::Capture(CaptureNodeKind::AlsaAudio), "ALSA"),
+    (NodeKind::Filter(FilterKind::ColorDitherNoise), "COLOR"),
+    (NodeKind::Filter(FilterKind::AudioMix), "MEZCLA"),
+    (NodeKind::Output(OutputNodeKind::Mkv), "MKV"),
+    (NodeKind::Output(OutputNodeKind::Fmp4), "FMP4"),
+    (NodeKind::Output(OutputNodeKind::Twitch), "TWITCH"),
+    (NodeKind::Output(OutputNodeKind::YouTube), "YOUTUBE"),
+    (NodeKind::Output(OutputNodeKind::TikTok), "TIKTOK"),
+    (NodeKind::Output(OutputNodeKind::Rtmp), "RTMP"),
+    (NodeKind::Output(OutputNodeKind::Rtmps), "RTMPS"),
+    (NodeKind::Output(OutputNodeKind::Srt), "SRT"),
+    (NodeKind::Output(OutputNodeKind::Whip), "WHIP"),
+];
+
 /// Semantic actions attached to screen rectangles of the last rendered
 /// frame. Native backends hit-test pointer events against this map, so the
 /// renderer and the input handling share one geometry definition.
@@ -253,8 +282,12 @@ pub(crate) enum UiHit {
     LayerDown(u64),
     LayerVisible(u64),
     LayerLock(u64),
-    Widget { id: u64 },
-    Grip { id: u64 },
+    Widget {
+        id: u64,
+    },
+    Grip {
+        id: u64,
+    },
     MuteMic,
     MuteSystem,
     ConfigClose,
@@ -267,8 +300,14 @@ pub(crate) enum UiHit {
     ViewMode(ViewMode),
     GraphPreset,
     GraphNode(u64),
-    GraphPortOut { node: u64, port: u8 },
-    GraphPortIn { node: u64, port: u8 },
+    GraphPortOut {
+        node: u64,
+        port: u8,
+    },
+    GraphPortIn {
+        node: u64,
+        port: u8,
+    },
     GraphSubgraph(u32),
     NodeBypass(u64),
     NodeMute(u64),
@@ -281,6 +320,27 @@ pub(crate) enum UiHit {
     InspectorInc(InspectorControl),
     InspectorToggle(InspectorControl),
     InspectorFocus(InspectorControl),
+    /// Extended inspector row widget (`-`/`+`, toggle, cycle, focus, trigger).
+    InspectorRow(InspectorControl, InspectorRowAction),
+    /// Palette entry from the `NODOS:` grid in the AGREGAR tab.
+    AddNode(NodeKind),
+    /// Scenes tab CRUD controls.
+    SceneAdd,
+    SceneDup(u64),
+    SceneRename(u64),
+    /// Layers tab link-to-node button.
+    LayerLink(u64),
+}
+
+/// Action owned by one extended inspector row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InspectorRowAction {
+    Dec,
+    Inc,
+    Toggle,
+    Cycle,
+    Focus,
+    Trigger,
 }
 
 impl UiHit {
@@ -322,6 +382,8 @@ pub(crate) struct HitMap {
     pub graph_nodes: Vec<(u64, i32, i32)>,
     /// Node whose contextual inspector is drawn in the right panel.
     pub inspector_node: Option<u64>,
+    /// Primary selected node (used to bind a layer to the inspected node).
+    pub selected_node: Option<u64>,
     /// Window size in pixels the renderer used; interaction clamps pointer
     /// coordinates against it so the drag/resize mapping matches the layout.
     pub window: (i32, i32),
@@ -338,6 +400,7 @@ impl Default for HitMap {
             selected_nodes: Vec::new(),
             graph_nodes: Vec::new(),
             inspector_node: None,
+            selected_node: None,
             window: (NATIVE_WIDTH as i32, NATIVE_HEIGHT as i32),
         }
     }
@@ -760,8 +823,8 @@ fn layout_for(width: usize, height: usize) -> Layout {
             graph_cats: GRAPH_CAT_BUTTONS,
             graph_search: GRAPH_SEARCH_RECT,
             graph_snap: GRAPH_SNAP_BUTTON,
-            palette: (PALETTE_X, PALETTE_Y, PALETTE_W, PALETTE_H),
-            palette_step: PALETTE_STEP,
+            palette: (PALETTE_X, PALETTE_Y, PALETTE_W, PALETTE_H_COMPACT),
+            palette_step: PALETTE_STEP_COMPACT,
             layers_top: 122,
             layers_row_h: 30,
             scenes_top: 122,
@@ -857,8 +920,13 @@ fn layout_for(width: usize, height: usize) -> Layout {
         graph_cats,
         graph_search,
         graph_snap,
-        palette: (left_panel.0 + 8, left_panel.1 + 28, left_panel.2 - 16, 34),
-        palette_step: 44,
+        palette: (
+            left_panel.0 + 8,
+            left_panel.1 + 28,
+            left_panel.2 - 16,
+            PALETTE_H,
+        ),
+        palette_step: PALETTE_STEP,
         layers_top: left_panel.1 + 30,
         layers_row_h: 32,
         scenes_top: left_panel.1 + 30,
@@ -1192,24 +1260,94 @@ pub(crate) fn render_ui_sized(
     }
     match snapshot.left_tab {
         LeftTab::Add => {
+            // Compact layout: two columns of widget buttons so the `NODOS:`
+            // grid (capture/filter/output node kinds) also fits in the panel.
+            let columns = if layout.wide { 1 } else { 2 };
+            let col_gap = 4;
+            let col_w = (layout.palette.2 - col_gap * (columns - 1)) / columns;
+            let mut rows = 0;
             for (index, kind) in PALETTE.iter().enumerate() {
-                let rect = (
-                    layout.palette.0,
-                    layout.palette.1 + index as i32 * layout.palette_step,
-                    layout.palette.2,
+                let column = index % columns as usize;
+                let row = index / columns as usize;
+                rows = row + 1;
+                let (x, y, w, h) = (
+                    layout.palette.0 + column as i32 * (col_w + col_gap),
+                    layout.palette.1 + row as i32 * layout.palette_step,
+                    col_w,
                     layout.palette.3,
                 );
-                button(
+                // The 2-column compact palette uses 1x bitmap buttons so no
+                // Spanish label is ever clipped; wide keeps the big button.
+                if layout.wide {
+                    button(
+                        &mut pixels,
+                        width,
+                        height,
+                        (x, y, w, h),
+                        widget_label(*kind),
+                        false,
+                        SOFT,
+                        DARK,
+                        &mut regions,
+                        UiHit::AddWidget(*kind),
+                    );
+                } else {
+                    small_button(
+                        &mut pixels,
+                        width,
+                        height,
+                        (x, y, w, h),
+                        widget_label(*kind),
+                        false,
+                        SOFT,
+                        DARK,
+                        &mut regions,
+                        UiHit::AddWidget(*kind),
+                    );
+                }
+            }
+            // Typed graph nodes below the widget buttons.
+            let nodes_top = layout.palette.1 + rows as i32 * layout.palette_step + 4;
+            let panel_bottom = layout.left_panel.1 + layout.left_panel.3 - 4;
+            draw_text(
+                &mut pixels,
+                width,
+                height,
+                layout.palette.0,
+                nodes_top,
+                1,
+                NAVY,
+                "NODOS:",
+                layout.left_panel.0 + layout.left_panel.2 - 6,
+            );
+            let grid_top = nodes_top + 12;
+            let cell_h = if layout.wide { 14 } else { 12 };
+            let cell_step = cell_h + 4;
+            let cell_w = (layout.palette.2 - col_gap) / 2;
+            for (index, (kind, label)) in NODE_PALETTE.iter().enumerate() {
+                let column = index % 2;
+                let row = index / 2;
+                let y = grid_top + row as i32 * cell_step;
+                if y + cell_h > panel_bottom {
+                    break;
+                }
+                let rect = (
+                    layout.palette.0 + column as i32 * (cell_w + col_gap),
+                    y,
+                    cell_w,
+                    cell_h,
+                );
+                small_button(
                     &mut pixels,
                     width,
                     height,
                     rect,
-                    widget_label(*kind),
+                    label,
                     false,
-                    SOFT,
+                    FACE,
                     DARK,
                     &mut regions,
-                    UiHit::AddWidget(*kind),
+                    UiHit::AddNode(*kind),
                 );
             }
         }
@@ -1268,6 +1406,41 @@ pub(crate) fn render_ui_sized(
                     rect: Rect::new(f64::from(row_x), f64::from(y), f64::from(row_w), 28.0),
                     hit: UiHit::Widget { id: *id },
                 });
+                // Linked graph node line and compact `N` link button. The
+                // button sits left of the z/visibility/lock cluster so those
+                // fixed targets never move.
+                let linked = widget
+                    .config
+                    .settings
+                    .get("node")
+                    .and_then(|value| value.parse::<u64>().ok());
+                let link_label = match linked {
+                    Some(node) => format!("N{node}"),
+                    None => "N-".to_string(),
+                };
+                draw_text(
+                    &mut pixels,
+                    width,
+                    height,
+                    row_x + 4,
+                    y + 16,
+                    1,
+                    SHADOW,
+                    &link_label,
+                    row_x + 22,
+                );
+                small_button(
+                    &mut pixels,
+                    width,
+                    height,
+                    (row_x + 22, y + 14, 16, 12),
+                    "N",
+                    linked.is_some(),
+                    if linked.is_some() { GREEN } else { FACE },
+                    if linked.is_some() { LIGHT } else { DARK },
+                    &mut regions,
+                    UiHit::LayerLink(*id),
+                );
                 small_button(
                     &mut pixels,
                     width,
@@ -1319,6 +1492,22 @@ pub(crate) fn render_ui_sized(
             }
         }
         LeftTab::Scenes => {
+            let panel_right = layout.left_panel.0 + layout.left_panel.2 - 4;
+            // Header row: `[+]` creates a scene; per-row `[D]` duplicates and
+            // `[R]` renames the scene.
+            let add_rect = (panel_right - 16, layout.left_panel.1 + 3, 16, 10);
+            small_button(
+                &mut pixels,
+                width,
+                height,
+                add_rect,
+                "+",
+                false,
+                FACE,
+                DARK,
+                &mut regions,
+                UiHit::SceneAdd,
+            );
             if snapshot.scenes.is_empty() {
                 draw_text(
                     &mut pixels,
@@ -1363,21 +1552,98 @@ pub(crate) fn render_ui_sized(
                         NAVY,
                     );
                 }
-                draw_text(
-                    &mut pixels,
-                    width,
-                    height,
-                    row_x + 6,
-                    y + 7,
-                    1,
-                    if active { NAVY } else { DARK },
-                    &label,
-                    row_x + row_w - 6,
-                );
+                let dup_rect = (row_x + row_w - 32, y + 5, 14, 12);
+                let rename_rect = (row_x + row_w - 16, y + 5, 14, 12);
+                let renaming_here = snapshot
+                    .scene_rename
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == scene.id);
+                if renaming_here {
+                    // Editable rename field replaces the label while renaming.
+                    let field = (row_x + 4, y + 4, row_w - 40, 14);
+                    bevel(
+                        &mut pixels,
+                        width,
+                        height,
+                        field.0,
+                        field.1,
+                        field.2,
+                        field.3,
+                        SOFT,
+                    );
+                    outline(
+                        &mut pixels,
+                        width,
+                        height,
+                        field.0 - 1,
+                        field.1 - 1,
+                        field.2 + 2,
+                        field.3 + 2,
+                        LIGHT,
+                    );
+                    let text = snapshot
+                        .scene_rename
+                        .as_ref()
+                        .map(|(_, text)| text.as_str())
+                        .unwrap_or("");
+                    let shown = if text.is_empty() {
+                        "(vacio)".to_string()
+                    } else {
+                        clip_line(&text.to_uppercase(), ((field.2 - 6) / 6) as usize)
+                    };
+                    draw_text(
+                        &mut pixels,
+                        width,
+                        height,
+                        field.0 + 3,
+                        field.1 + 3,
+                        1,
+                        if text.is_empty() { SHADOW } else { NAVY },
+                        &shown,
+                        field.0 + field.2 - 2,
+                    );
+                } else {
+                    draw_text(
+                        &mut pixels,
+                        width,
+                        height,
+                        row_x + 6,
+                        y + 7,
+                        1,
+                        if active { NAVY } else { DARK },
+                        &clip_line(&label, ((row_w - 40) / 6) as usize),
+                        row_x + row_w - 36,
+                    );
+                }
+                // Row selection region first so the compact buttons win hits.
                 regions.push(HotRegion {
                     rect: Rect::new(f64::from(row_x), f64::from(y), f64::from(row_w), 22.0),
                     hit: UiHit::Scene(scene.id),
                 });
+                small_button(
+                    &mut pixels,
+                    width,
+                    height,
+                    dup_rect,
+                    "D",
+                    false,
+                    FACE,
+                    DARK,
+                    &mut regions,
+                    UiHit::SceneDup(scene.id),
+                );
+                small_button(
+                    &mut pixels,
+                    width,
+                    height,
+                    rename_rect,
+                    "R",
+                    renaming_here,
+                    if renaming_here { GREEN } else { FACE },
+                    if renaming_here { LIGHT } else { DARK },
+                    &mut regions,
+                    UiHit::SceneRename(scene.id),
+                );
             }
         }
     }
@@ -1683,6 +1949,7 @@ pub(crate) fn render_ui_sized(
             .node_inspector
             .as_ref()
             .map(|inspector| inspector.node),
+        selected_node: snapshot.selected_node,
         window: (width as i32, height as i32),
     };
     RenderedUi { pixels, hitmap }
@@ -1972,6 +2239,59 @@ fn draw_modules_panel(
     }
 }
 
+/// Value text shown by an extended inspector row: Spanish label, unit or
+/// enum name already formatted for the 1x bitmap font.
+fn inspector_row_value(params: &NodeParams, control: InspectorControl) -> String {
+    use InspectorControl as C;
+    let onoff = |value: bool| -> String { if value { "SI" } else { "NO" }.into() };
+    match control {
+        C::Crop => format!("{}%", params.crop_percent),
+        C::Scale => format!("{}.{}x", params.scale_tenths / 10, params.scale_tenths % 10),
+        C::Gain => format!("{}dB", params.gain_db),
+        C::Mute => onoff(params.mute),
+        C::Mock => onoff(params.mock),
+        C::Text => params.text.clone(),
+        C::Ingest => params.ingest.clone(),
+        C::VideoSource => params.source.clone(),
+        C::Width => params.width.to_string(),
+        C::Height => params.height.to_string(),
+        C::Fps => params.fps.to_string(),
+        C::Format => format_label(params.format).into(),
+        C::CropLeft => format!("{}%", params.crop_left),
+        C::CropRight => format!("{}%", params.crop_right),
+        C::CropTop => format!("{}%", params.crop_top),
+        C::CropBottom => format!("{}%", params.crop_bottom),
+        C::ScaleMode => scale_label(params.scale_mode).into(),
+        C::Rotation => format!("{} deg", params.rotation),
+        C::Device => params.device.clone(),
+        C::NoiseGate => onoff(params.noise_gate),
+        C::GateThreshold => format!("{}dB", params.gate_threshold_db),
+        C::SoftLimiter => onoff(params.soft_limiter),
+        C::Ducking => onoff(params.ducking),
+        C::DuckAmount => format!("{}dB", params.duck_db),
+        C::Colorspace => colorspace_label(params.colorspace).into(),
+        C::Range => range_label(params.range).into(),
+        C::Bayer => bayer_label(params.bayer).into(),
+        C::Noise => onoff(params.noise),
+        C::NoiseIntensity => format!("{}%", params.noise_intensity),
+        C::PosX => format!("{}%", params.pos_x),
+        C::PosY => format!("{}%", params.pos_y),
+        C::SizeW => format!("{}%", params.size_w),
+        C::SizeH => format!("{}%", params.size_h),
+        C::Opacity => format!("{}%", params.opacity),
+        C::Color => color_label(params.color).into(),
+        C::Border => onoff(params.border),
+        C::SafeSnap => onoff(params.safe_snap),
+        C::MockTrigger => format!("x{}", params.mock_trigger),
+        C::Codec => codec_label(params.codec).into(),
+        C::Bitrate => format!("{}k", params.bitrate_kbps),
+        C::OutputFps => format!("{}", params.out_fps),
+        C::Idr => format!("{}f", params.idr_interval),
+        C::Preflight => if params.preflight { "OK" } else { "PEND" }.into(),
+        C::Bypass => String::new(),
+    }
+}
+
 /// Contextual inspector shown in the right panel of the node view: only the
 /// controls relevant to the selected node kind are drawn.
 fn draw_node_inspector(
@@ -2194,6 +2514,223 @@ fn draw_node_inspector(
                     hit: UiHit::InspectorFocus(*control),
                 });
                 y += 28;
+            }
+            // Extended controls are drawn by the later `inspector.rows` pass.
+            _ => {}
+        }
+    }
+    // Extended per-kind rows: every remaining control of `inspector.rows`
+    // renders a real, hit-testable widget backed by a graph parameter.
+    for control in &inspector.rows {
+        if inspector.controls.contains(control) {
+            continue;
+        }
+        let focused =
+            snapshot.inspector_text_focus && snapshot.inspector_focus_control == Some(*control);
+        match control.kind() {
+            InspectorControlKind::Step => {
+                if y + 16 > panel_bottom {
+                    break;
+                }
+                let label = format!(
+                    "{} {}",
+                    control.label_es(),
+                    inspector_row_value(params, *control)
+                );
+                draw_text(
+                    pixels,
+                    width,
+                    height,
+                    x,
+                    y + 3,
+                    1,
+                    DARK,
+                    &clip_line(&label, ((w - 46) / 6) as usize),
+                    x + w - 44,
+                );
+                small_button(
+                    pixels,
+                    width,
+                    height,
+                    (x + w - 42, y, 20, 14),
+                    "-",
+                    false,
+                    FACE,
+                    DARK,
+                    regions,
+                    UiHit::InspectorRow(*control, InspectorRowAction::Dec),
+                );
+                small_button(
+                    pixels,
+                    width,
+                    height,
+                    (x + w - 20, y, 20, 14),
+                    "+",
+                    false,
+                    FACE,
+                    DARK,
+                    regions,
+                    UiHit::InspectorRow(*control, InspectorRowAction::Inc),
+                );
+                y += 18;
+            }
+            InspectorControlKind::Toggle => {
+                if y + 16 > panel_bottom {
+                    break;
+                }
+                let on = match control {
+                    InspectorControl::Bypass => snapshot
+                        .graph
+                        .node(inspector.node)
+                        .map(|node| node.bypass)
+                        .unwrap_or(false),
+                    _ => inspector_row_value(params, *control) == "SI",
+                };
+                let label = format!("{} {}", control.label_es(), if on { "SI" } else { "NO" });
+                small_button(
+                    pixels,
+                    width,
+                    height,
+                    (x, y, w, 14),
+                    &clip_line(&label, ((w - 6) / 6) as usize),
+                    on,
+                    if on { GREEN } else { FACE },
+                    if on { LIGHT } else { DARK },
+                    regions,
+                    UiHit::InspectorRow(*control, InspectorRowAction::Toggle),
+                );
+                y += 18;
+            }
+            InspectorControlKind::Cycle => {
+                if y + 16 > panel_bottom {
+                    break;
+                }
+                let label = format!(
+                    "{}: {} >",
+                    control.label_es(),
+                    inspector_row_value(params, *control)
+                );
+                small_button(
+                    pixels,
+                    width,
+                    height,
+                    (x, y, w, 14),
+                    &clip_line(&label, ((w - 6) / 6) as usize),
+                    false,
+                    FACE,
+                    DARK,
+                    regions,
+                    UiHit::InspectorRow(*control, InspectorRowAction::Cycle),
+                );
+                y += 18;
+            }
+            InspectorControlKind::Text => {
+                if y + 28 > panel_bottom {
+                    break;
+                }
+                let value = inspector_row_value(params, *control);
+                draw_text(
+                    pixels,
+                    width,
+                    height,
+                    x,
+                    y,
+                    1,
+                    DARK,
+                    &format!("{}:", control.label_es()),
+                    panel_right,
+                );
+                let field = (x, y + 10, w, 14);
+                bevel(
+                    pixels, width, height, field.0, field.1, field.2, field.3, SOFT,
+                );
+                if focused {
+                    outline(
+                        pixels,
+                        width,
+                        height,
+                        field.0 - 1,
+                        field.1 - 1,
+                        field.2 + 2,
+                        field.3 + 2,
+                        LIGHT,
+                    );
+                }
+                let shown = if value.is_empty() {
+                    "(vacio)".to_string()
+                } else {
+                    clip_line(&value, ((w - 6) / 6) as usize)
+                };
+                let color = if value.is_empty() { SHADOW } else { DARK };
+                draw_text(
+                    pixels,
+                    width,
+                    height,
+                    field.0 + 3,
+                    field.1 + 3,
+                    1,
+                    color,
+                    &shown,
+                    field.0 + field.2 - 2,
+                );
+                regions.push(HotRegion {
+                    rect: Rect::new(
+                        f64::from(field.0),
+                        f64::from(field.1),
+                        f64::from(field.2),
+                        f64::from(field.3),
+                    ),
+                    hit: UiHit::InspectorRow(*control, InspectorRowAction::Focus),
+                });
+                y += 28;
+            }
+            InspectorControlKind::Trigger => {
+                if y + 16 > panel_bottom {
+                    break;
+                }
+                let label = match control {
+                    InspectorControl::Preflight => "PREFLIGHT",
+                    _ => "PROBAR",
+                };
+                small_button(
+                    pixels,
+                    width,
+                    height,
+                    (x, y, 96, 14),
+                    label,
+                    false,
+                    SOFT,
+                    DARK,
+                    regions,
+                    UiHit::InspectorRow(*control, InspectorRowAction::Trigger),
+                );
+                let value = format!("x{}", params.mock_trigger);
+                if *control == InspectorControl::MockTrigger {
+                    draw_text(
+                        pixels,
+                        width,
+                        height,
+                        x + 102,
+                        y + 3,
+                        1,
+                        SHADOW,
+                        &value,
+                        panel_right,
+                    );
+                } else if *control == InspectorControl::Preflight {
+                    draw_text(
+                        pixels,
+                        width,
+                        height,
+                        x + 102,
+                        y + 3,
+                        1,
+                        if params.preflight { GREEN } else { SHADOW },
+                        if params.preflight { "OK" } else { "PEND" },
+                        panel_right,
+                    );
+                }
+                y += 18;
             }
         }
     }
@@ -4976,5 +5513,308 @@ mod tests {
         dither.apply(UiCoreEvent::SetNoise(true)).unwrap();
         let two = render_ui_sized(&UiSnapshot::from_core(&dither), WIDE_WIDTH, WIDE_HEIGHT);
         assert_ne!(one.pixels, two.pixels, "noise toggle did not repaint");
+    }
+
+    /// Writes 24-bit BMP dumps of the main studio states to `/tmp` for manual
+    /// visual review (`cargo test -p liucast-ui -- --ignored dump_ui_bmps`).
+    #[test]
+    #[ignore]
+    fn dump_ui_bmps_for_visual_review() {
+        fn write_bmp(path: &str, width: usize, height: usize, pixels: &[u32]) {
+            let row_bytes = width * 3;
+            let pad = (4 - row_bytes % 4) % 4;
+            let data_size = (row_bytes + pad) * height;
+            let mut out = Vec::with_capacity(54 + data_size);
+            out.extend_from_slice(b"BM");
+            out.extend_from_slice(&((54 + data_size) as u32).to_le_bytes());
+            out.extend_from_slice(&[0u8; 4]);
+            out.extend_from_slice(&54u32.to_le_bytes());
+            out.extend_from_slice(&40u32.to_le_bytes());
+            out.extend_from_slice(&(width as i32).to_le_bytes());
+            out.extend_from_slice(&(height as i32).to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&24u16.to_le_bytes());
+            out.extend_from_slice(&[0u8; 24]);
+            for y in (0..height).rev() {
+                for x in 0..width {
+                    let p = pixels[y * width + x];
+                    out.push((p & 0xff) as u8);
+                    out.push(((p >> 8) & 0xff) as u8);
+                    out.push(((p >> 16) & 0xff) as u8);
+                }
+                out.extend(std::iter::repeat_n(0u8, pad));
+            }
+            std::fs::write(path, out).unwrap();
+        }
+        let mut core = UiCore::default();
+        let _ = core.add_widget(WidgetKind::Chat).unwrap();
+        let rendered = render_ui(&UiSnapshot::from_core(&core));
+        write_bmp(
+            "/tmp/ui_compact_add.bmp",
+            NATIVE_WIDTH,
+            NATIVE_HEIGHT,
+            &rendered.pixels,
+        );
+        let wide = render_ui_sized(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT);
+        write_bmp(
+            "/tmp/ui_wide_add.bmp",
+            WIDE_WIDTH,
+            WIDE_HEIGHT,
+            &wide.pixels,
+        );
+        core.apply(UiCoreEvent::SelectLeftTab(LeftTab::Scenes))
+            .unwrap();
+        let rendered = render_ui(&UiSnapshot::from_core(&core));
+        write_bmp(
+            "/tmp/ui_compact_scenes.bmp",
+            NATIVE_WIDTH,
+            NATIVE_HEIGHT,
+            &rendered.pixels,
+        );
+        core.apply(UiCoreEvent::SelectLeftTab(LeftTab::Layers))
+            .unwrap();
+        let rendered = render_ui(&UiSnapshot::from_core(&core));
+        write_bmp(
+            "/tmp/ui_compact_layers.bmp",
+            NATIVE_WIDTH,
+            NATIVE_HEIGHT,
+            &rendered.pixels,
+        );
+        core.apply(UiCoreEvent::SetViewMode(ViewMode::Nodos))
+            .unwrap();
+        core.apply(UiCoreEvent::SelectNode(1)).unwrap();
+        let rendered = render_ui(&UiSnapshot::from_core(&core));
+        write_bmp(
+            "/tmp/ui_compact_node1.bmp",
+            NATIVE_WIDTH,
+            NATIVE_HEIGHT,
+            &rendered.pixels,
+        );
+        let wide = render_ui_sized(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT);
+        write_bmp(
+            "/tmp/ui_wide_node1.bmp",
+            WIDE_WIDTH,
+            WIDE_HEIGHT,
+            &wide.pixels,
+        );
+    }
+
+    fn center_of_hit(rendered: &RenderedUi, hit: UiHit) -> Option<(i32, i32)> {
+        rendered
+            .hitmap
+            .regions
+            .iter()
+            .find(|region| region.hit == hit)
+            .map(|region| {
+                (
+                    (region.rect.x + region.rect.width / 2.0) as i32,
+                    (region.rect.y + region.rect.height / 2.0) as i32,
+                )
+            })
+    }
+
+    #[test]
+    fn scene_crud_controls_are_hittable_and_rename_shows_text() {
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::SelectLeftTab(LeftTab::Scenes))
+            .unwrap();
+        let rendered = render_ui(&UiSnapshot::from_core(&core));
+        // `[+]`, `[D]` and `[R]` are exposed besides the scene row.
+        for hit in [UiHit::SceneAdd, UiHit::SceneDup(1), UiHit::SceneRename(1)] {
+            let (x, y) = center_of_hit(&rendered, hit).unwrap_or_else(|| panic!("missing {hit:?}"));
+            assert_eq!(rendered.hitmap.hit(x, y), Some(hit));
+        }
+        assert_eq!(rendered.hitmap.hit(40, 130), Some(UiHit::Scene(1)));
+        // Adding and renaming a scene updates the snapshot and paints the edit
+        // field in place of the label.
+        core.apply(UiCoreEvent::CreateScene).unwrap();
+        core.apply(UiCoreEvent::BeginRenameScene(2)).unwrap();
+        for ch in "solo".chars() {
+            core.apply(UiCoreEvent::SceneRenameChar(ch)).unwrap();
+        }
+        let snapshot = UiSnapshot::from_core(&core);
+        assert_eq!(snapshot.scene_rename.as_ref().map(|(id, _)| *id), Some(2));
+        let rendered = render_ui(&snapshot);
+        // The rename button of scene 2 is highlighted while renaming.
+        let rename = rendered
+            .hitmap
+            .regions
+            .iter()
+            .find(|region| region.hit == UiHit::SceneRename(2))
+            .expect("rename button");
+        let inner = (
+            (rename.rect.x + 2.0) as usize,
+            (rename.rect.y + 2.0) as usize,
+        );
+        assert_eq!(rendered.pixels[inner.1 * NATIVE_WIDTH + inner.0], GREEN);
+        core.apply(UiCoreEvent::SceneRenameCommit).unwrap();
+        assert!(core.snapshot().scene_rename.is_none());
+    }
+
+    #[test]
+    fn add_node_grid_after_palette_emits_palette_add() {
+        // Wide layout: every `NODOS:` entry is hittable and emits its kind.
+        let core = UiCore::default();
+        let rendered = render_ui_sized(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT);
+        for (kind, _) in NODE_PALETTE {
+            let hit = UiHit::AddNode(kind);
+            let (x, y) = center_of_hit(&rendered, hit).unwrap_or_else(|| panic!("missing {hit:?}"));
+            assert_eq!(rendered.hitmap.hit(x, y), Some(hit));
+        }
+        // Compact layout still shows the first rows of the grid.
+        let rendered = render_ui(&UiSnapshot::from_core(&core));
+        let first = UiHit::AddNode(NODE_PALETTE[0].0);
+        let (x, y) = center_of_hit(&rendered, first).expect("compact node grid");
+        assert_eq!(rendered.hitmap.hit(x, y), Some(first));
+        // Widget buttons stay hittable after the two-column compaction.
+        let chat = UiHit::AddWidget(WidgetKind::Chat);
+        let (x, y) = center_of_hit(&rendered, chat).expect("chat button");
+        assert_eq!(rendered.hitmap.hit(x, y), Some(chat));
+        for kind in PALETTE {
+            assert!(
+                center_of_hit(&rendered, UiHit::AddWidget(kind)).is_some(),
+                "missing widget button {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn layer_row_shows_linked_node_and_link_button_is_hittable() {
+        let mut core = UiCore::default();
+        let widget = core.add_widget(WidgetKind::Camera).unwrap();
+        core.apply(UiCoreEvent::SelectLeftTab(LeftTab::Layers))
+            .unwrap();
+        let rendered = render_ui(&UiSnapshot::from_core(&core));
+        let hit = UiHit::LayerLink(widget);
+        let (x, y) = center_of_hit(&rendered, hit).expect("layer link button");
+        assert_eq!(rendered.hitmap.hit(x, y), Some(hit));
+        // Fixed layer targets never move.
+        assert_eq!(rendered.hitmap.hit(88, 140), Some(UiHit::LayerUp(widget)));
+        assert_eq!(
+            rendered.hitmap.hit(106, 140),
+            Some(UiHit::LayerDown(widget))
+        );
+        assert_eq!(
+            rendered.hitmap.hit(126, 140),
+            Some(UiHit::LayerVisible(widget))
+        );
+        assert_eq!(
+            rendered.hitmap.hit(144, 140),
+            Some(UiHit::LayerLock(widget))
+        );
+        // Linking reflects the stored node id.
+        core.apply(UiCoreEvent::LinkLayerNode { widget, node: 4 })
+            .unwrap();
+        let rendered = render_ui(&UiSnapshot::from_core(&core));
+        assert!(center_of_hit(&rendered, UiHit::LayerLink(widget)).is_some());
+        let linked = UiSnapshot::from_core(&core)
+            .layout
+            .widgets
+            .iter()
+            .find(|w| w.id == widget)
+            .and_then(|w| w.config.settings.get("node").cloned());
+        assert_eq!(linked.as_deref(), Some("4"));
+        assert_eq!(
+            rendered.hitmap.hit(40, 130),
+            Some(UiHit::Widget { id: widget })
+        );
+    }
+
+    #[test]
+    fn inspector_rows_render_real_controls_outside_the_legacy_set() {
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::SetViewMode(ViewMode::Nodos))
+            .unwrap();
+        core.apply(UiCoreEvent::SelectNode(1)).unwrap();
+        let rendered = render_ui(&UiSnapshot::from_core(&core));
+        // PANTALLA (1): full video capture inspector (source, size, fps,
+        // format, crop, scale and rotation).
+        for control in [
+            InspectorControl::VideoSource,
+            InspectorControl::Width,
+            InspectorControl::Height,
+            InspectorControl::Fps,
+            InspectorControl::Format,
+            InspectorControl::CropLeft,
+            InspectorControl::ScaleMode,
+            InspectorControl::Rotation,
+        ] {
+            let any = rendered
+                .hitmap
+                .regions
+                .iter()
+                .any(|region| matches!(region.hit, UiHit::InspectorRow(c, _) if c == control));
+            assert!(any, "missing video inspector row {control:?}");
+        }
+        // No extended row spills outside the right panel.
+        let right = layout_for(NATIVE_WIDTH, NATIVE_HEIGHT).right_panel;
+        for region in &rendered.hitmap.regions {
+            if matches!(region.hit, UiHit::InspectorRow(_, _)) {
+                assert!(region.rect.x >= f64::from(right.0));
+                assert!(region.rect.x + region.rect.width <= f64::from(right.0 + right.2));
+                assert!(region.rect.y >= f64::from(right.1));
+                assert!(region.rect.y + region.rect.height <= f64::from(right.1 + right.3));
+            }
+        }
+        // Every node kind exposes at least its own extended rows.
+        for node in 2u64..=6 {
+            core.apply(UiCoreEvent::SelectNode(node)).unwrap();
+            let snapshot = UiSnapshot::from_core(&core);
+            let inspector = snapshot.node_inspector.as_ref().expect("inspector");
+            assert!(!inspector.rows.is_empty(), "node {node} has no rows");
+        }
+    }
+
+    #[test]
+    fn inspector_row_actions_map_to_node_param_events() {
+        use super::interaction::{Interaction, Key};
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::SetViewMode(ViewMode::Nodos))
+            .unwrap();
+        core.apply(UiCoreEvent::SelectNode(1)).unwrap();
+        let rendered = render_ui(&UiSnapshot::from_core(&core));
+        let hitmap = rendered.hitmap.clone();
+        let mut interaction = Interaction::new();
+        let mut events = std::collections::VecDeque::new();
+        // Width `-` steps by the control step (160).
+        let hit = UiHit::InspectorRow(InspectorControl::Width, InspectorRowAction::Dec);
+        let (x, y) = center_of_hit(&rendered, hit).expect("width dec");
+        interaction.pointer_down(&hitmap, x, y, &mut events);
+        assert_eq!(
+            events.pop_front(),
+            Some(UiEvent::NodeParamStep {
+                node: 1,
+                control: InspectorControl::Width,
+                delta: -160,
+            })
+        );
+        // Rotation cycle maps to NodeParamCycle.
+        let hit = UiHit::InspectorRow(InspectorControl::Rotation, InspectorRowAction::Cycle);
+        let (x, y) = center_of_hit(&rendered, hit).expect("rotation cycle");
+        interaction.pointer_down(&hitmap, x, y, &mut events);
+        assert_eq!(
+            events.pop_front(),
+            Some(UiEvent::NodeParamCycle {
+                node: 1,
+                control: InspectorControl::Rotation,
+            })
+        );
+        // Device text row focuses through NodeParamTextFocus and Enter is a
+        // no-op outside rename fields.
+        core.apply(UiCoreEvent::SelectNode(2)).unwrap();
+        let rendered = render_ui(&UiSnapshot::from_core(&core));
+        let hitmap = rendered.hitmap.clone();
+        let hit = UiHit::InspectorRow(InspectorControl::Device, InspectorRowAction::Focus);
+        let (x, y) = center_of_hit(&rendered, hit).expect("device focus");
+        interaction.pointer_down(&hitmap, x, y, &mut events);
+        assert_eq!(
+            events.pop_front(),
+            Some(UiEvent::NodeParamTextFocus {
+                node: 2,
+                control: InspectorControl::Device,
+            })
+        );
+        interaction.key(Key::Enter, &mut events);
+        assert!(events.is_empty());
     }
 }

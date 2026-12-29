@@ -917,7 +917,15 @@ pub struct GraphNode {
     /// `[S]` solo: when any node is soloed, only the solo branches (solo
     /// nodes plus their ancestors and descendants) stay in the active plan.
     pub solo: bool,
+    /// Node parameters persisted with the graph and edited from the
+    /// contextual inspector (crop, gain, opacity, bitrate, ...). Sorted by
+    /// key on serialization; an empty list keeps the legacy JSON shape.
+    pub params: Vec<PublishedParam>,
 }
+
+/// Maximum accepted parameter key/value lengths (deterministic validation).
+pub const MAX_PARAM_KEY_LEN: usize = 40;
+pub const MAX_PARAM_VALUE_LEN: usize = 128;
 
 impl GraphNode {
     pub fn new(id: u64, kind: NodeKind, x: i32, y: i32, subgraph: Option<u32>) -> Self {
@@ -931,7 +939,30 @@ impl GraphNode {
             bypass: false,
             muted: false,
             solo: false,
+            params: Vec::new(),
         }
+    }
+
+    pub fn param(&self, key: &str) -> Option<&str> {
+        self.params
+            .iter()
+            .find(|param| param.key == key)
+            .map(|param| param.value.as_str())
+    }
+
+    /// Upserts a node parameter and returns the previous value, if any.
+    pub fn set_param(&mut self, key: &str, value: &str) -> Option<String> {
+        if let Some(param) = self.params.iter_mut().find(|param| param.key == key) {
+            let previous = std::mem::replace(&mut param.value, value.to_string());
+            return Some(previous);
+        }
+        self.params.push(PublishedParam::new(key, value));
+        None
+    }
+
+    pub fn remove_param(&mut self, key: &str) -> Option<String> {
+        let index = self.params.iter().position(|param| param.key == key)?;
+        Some(self.params.remove(index).value)
     }
 
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
@@ -1616,6 +1647,44 @@ impl Graph {
 
     pub fn node(&self, id: u64) -> Option<&GraphNode> {
         self.nodes.iter().find(|node| node.id == id)
+    }
+
+    pub fn node_mut(&mut self, id: u64) -> Option<&mut GraphNode> {
+        self.nodes.iter_mut().find(|node| node.id == id)
+    }
+
+    pub fn node_param(&self, id: u64, key: &str) -> Option<&str> {
+        self.node(id).and_then(|node| node.param(key))
+    }
+
+    /// Upserts a parameter on an existing node. Deterministic validation:
+    /// empty keys, over-long keys/values and unknown nodes are rejected without
+    /// touching the graph, so callers can apply it inside a hot-swap edit.
+    pub fn set_node_param(&mut self, id: u64, key: &str, value: &str) -> Result<(), GraphError> {
+        if key.is_empty() || key.len() > MAX_PARAM_KEY_LEN {
+            return Err(GraphError::Json(format!("param invalido: clave {key:?}")));
+        }
+        if value.len() > MAX_PARAM_VALUE_LEN {
+            return Err(GraphError::Json(format!(
+                "param invalido: valor de {key} demasiado largo"
+            )));
+        }
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == id)
+            .ok_or(GraphError::UnknownNode(id))?;
+        node.set_param(key, value);
+        Ok(())
+    }
+
+    pub fn remove_node_param(&mut self, id: u64, key: &str) -> Result<Option<String>, GraphError> {
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == id)
+            .ok_or(GraphError::UnknownNode(id))?;
+        Ok(node.remove_param(key))
     }
 
     pub fn subgraph(&self, id: u32) -> Option<&Subgraph> {
@@ -2697,7 +2766,7 @@ impl Graph {
         let node_values: Vec<JsonValue> = nodes
             .iter()
             .map(|node| {
-                JsonValue::Object(vec![
+                let mut fields = vec![
                     ("id".into(), JsonValue::Number(node.id as f64)),
                     (
                         "type".into(),
@@ -2716,7 +2785,24 @@ impl Graph {
                     ("bypass".into(), JsonValue::Bool(node.bypass)),
                     ("muted".into(), JsonValue::Bool(node.muted)),
                     ("solo".into(), JsonValue::Bool(node.solo)),
-                ])
+                ];
+                // Additive field: legacy v1 JSON without `params` stays
+                // byte-identical for graphs that never published one.
+                if !node.params.is_empty() {
+                    let mut params = node.params.clone();
+                    params.sort_by(|left, right| left.key.cmp(&right.key));
+                    let param_values: Vec<JsonValue> = params
+                        .iter()
+                        .map(|param| {
+                            JsonValue::Object(vec![
+                                ("key".into(), JsonValue::String(param.key.clone())),
+                                ("value".into(), JsonValue::String(param.value.clone())),
+                            ])
+                        })
+                        .collect();
+                    fields.push(("params".into(), JsonValue::Array(param_values)));
+                }
+                JsonValue::Object(fields)
             })
             .collect();
         let edge_values: Vec<JsonValue> = edges
@@ -2930,6 +3016,24 @@ impl Graph {
                     .get("solo")
                     .and_then(JsonValue::as_bool)
                     .unwrap_or(false);
+                // Additive params: absent in legacy v1 JSON means empty.
+                if let Some(JsonValue::Array(values)) = value.get("params") {
+                    for param in values {
+                        let key = param
+                            .get("key")
+                            .and_then(JsonValue::as_str)
+                            .ok_or_else(|| GraphError::Json("param de nodo sin key".into()))?;
+                        if key.is_empty() || key.len() > MAX_PARAM_KEY_LEN {
+                            return Err(GraphError::Json("param de nodo clave invalida".into()));
+                        }
+                        let param_value =
+                            param.get("value").and_then(JsonValue::as_str).unwrap_or("");
+                        if param_value.len() > MAX_PARAM_VALUE_LEN {
+                            return Err(GraphError::Json("param de nodo valor invalido".into()));
+                        }
+                        node.set_param(key, param_value);
+                    }
+                }
                 nodes.push(node);
             }
         }
@@ -4752,5 +4856,118 @@ mod tests {
         }
         // The carried cache stays bounded by the surviving plan size.
         assert!(carried.thumbnails().len() <= survived.len());
+    }
+
+    #[test]
+    fn node_params_round_trip_are_sorted_and_legacy_json_stays_unchanged() {
+        let graph = Graph::preset_local_mkv_1min();
+        // No params published: legacy shape (no node-level `params` field; the
+        // single subgraph still publishes its own empty list).
+        let legacy = graph.to_json().unwrap();
+        assert!(!legacy.contains("\"solo\":false,\"params\""));
+        assert_eq!(legacy.matches("\"params\"").count(), graph.subgraphs.len());
+        let decoded = Graph::from_json(&legacy).unwrap();
+        assert_eq!(decoded.to_json().unwrap(), legacy);
+        assert!(decoded.node(4).unwrap().params.is_empty());
+
+        let mut edited = graph.clone();
+        edited.set_node_param(4, "bitrate_kbps", "6000").unwrap();
+        edited.set_node_param(4, "codec", "h264").unwrap();
+        edited.set_node_param(4, "crop_left", "4").unwrap();
+        assert_eq!(edited.node_param(4, "codec"), Some("h264"));
+        assert_eq!(edited.node_param(4, "bitrate_kbps"), Some("6000"));
+        assert_eq!(edited.node_param(1, "codec"), None);
+        // Upsert replaces instead of appending.
+        edited.set_node_param(4, "codec", "hevc").unwrap();
+        assert_eq!(edited.node(4).unwrap().params.len(), 3);
+        assert_eq!(edited.node_param(4, "codec"), Some("hevc"));
+
+        let text = edited.to_json().unwrap();
+        let decoded = Graph::from_json(&text).unwrap();
+        assert_eq!(decoded.to_json().unwrap(), text);
+        assert_eq!(decoded.node_param(4, "codec"), Some("hevc"));
+        assert_eq!(decoded.node_param(4, "crop_left"), Some("4"));
+        // Deterministic order: keys sorted in the emitted JSON (look only at
+        // node 4's block, the subgraph publishes its own params earlier).
+        let node4 = &text[text.find("\"id\":4,").unwrap()..];
+        let codec_at = node4.find("\"key\":\"codec\"").unwrap();
+        let crop_at = node4.find("\"key\":\"crop_left\"").unwrap();
+        let bitrate_at = node4.find("\"key\":\"bitrate_kbps\"").unwrap();
+        assert!(bitrate_at < codec_at && codec_at < crop_at);
+        // `.lcg` round-trip carries params too.
+        let lcg = edited.to_lcg().unwrap();
+        let from_lcg = Graph::from_lcg(&lcg).unwrap();
+        assert_eq!(from_lcg.node_param(4, "codec"), Some("hevc"));
+    }
+
+    #[test]
+    fn node_param_validation_rejects_unknown_nodes_and_bad_keys_without_mutating() {
+        let mut graph = Graph::preset_local_mkv_1min();
+        let before = graph.to_json().unwrap();
+        assert_eq!(
+            graph.set_node_param(99, "codec", "h264"),
+            Err(GraphError::UnknownNode(99))
+        );
+        assert!(matches!(
+            graph.set_node_param(4, "", "h264"),
+            Err(GraphError::Json(_))
+        ));
+        let long_key = "k".repeat(MAX_PARAM_KEY_LEN + 1);
+        assert!(matches!(
+            graph.set_node_param(4, &long_key, "v"),
+            Err(GraphError::Json(_))
+        ));
+        let long_value = "v".repeat(MAX_PARAM_VALUE_LEN + 1);
+        assert!(matches!(
+            graph.set_node_param(4, "codec", &long_value),
+            Err(GraphError::Json(_))
+        ));
+        assert_eq!(graph.to_json().unwrap(), before);
+        // remove_node_param drops only the requested key.
+        graph.set_node_param(4, "codec", "h264").unwrap();
+        assert_eq!(
+            graph.remove_node_param(4, "codec").unwrap(),
+            Some("h264".into())
+        );
+        assert_eq!(graph.node_param(4, "codec"), None);
+        assert_eq!(
+            graph.remove_node_param(99, "codec"),
+            Err(GraphError::UnknownNode(99))
+        );
+    }
+
+    #[test]
+    fn from_json_rejects_malformed_node_params() {
+        let graph = Graph::preset_local_mkv_1min();
+        let text = graph.to_json().unwrap();
+        let malformed = text.replace(
+            "\"solo\":false",
+            "\"solo\":false,\"params\":[{\"value\":\"h264\"}]",
+        );
+        assert!(matches!(
+            Graph::from_json(&malformed),
+            Err(GraphError::Json(_))
+        ));
+        let empty_key = text.replace(
+            "\"solo\":false",
+            "\"solo\":false,\"params\":[{\"key\":\"\",\"value\":\"x\"}]",
+        );
+        assert!(matches!(
+            Graph::from_json(&empty_key),
+            Err(GraphError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn legacy_v1_json_without_node_params_decodes_as_empty() {
+        let graph = Graph::preset_local_mkv_1min();
+        let text = graph.to_json().unwrap();
+        assert!(!text.contains("\"solo\":false,\"params\""));
+        assert_eq!(text.matches("\"params\"").count(), graph.subgraphs.len());
+        let decoded = Graph::from_json(&text).unwrap();
+        for node in &decoded.nodes {
+            assert!(node.params.is_empty());
+        }
+        assert_eq!(decoded.to_json().unwrap(), text);
     }
 }

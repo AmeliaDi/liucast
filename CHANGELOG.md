@@ -42,6 +42,49 @@ Todos los cambios relevantes de LiuCast. El workspace sigue una sola versión
   `resize_keeps_hitmap_coherent` (`liucast-ui`),
   `preview_sink_downscales_all_pixel_formats_and_swaps_buffers` y
   `preview_sink_publishes_audio_bars_for_the_microphone_node` (`liucast-app`).
+- **Panel izquierdo modular (ESCENAS / CAPAS / AGREGAR):** `liucast-ui-core`
+  gana CRUD de escenas (`create_scene`, `duplicate_scene`, `begin_rename_scene`,
+  `scene_rename_char`/`backspace`/`commit`), vínculo capa↔nodo
+  (`link_layer_node`/`unlink_layer_node`, `[N]` en cada capa) y la paleta de
+  nodos `NODE_PALETTE` (16 entradas: capturas, filtros, widgets y salidas) en
+  dos columnas compactas y en rejilla `NODOS:`; los eventos nuevos son
+  `CreateScene`, `DuplicateScene`, `BeginRenameScene`, `SceneRenameChar`,
+  `SceneRenameBackspace`, `SceneRenameCommit`, `LinkLayerNode` y
+  `UnlinkLayerNode`.
+- **Inspector contextual completo por tipo de nodo:** `NodeParams`
+  (`value_for`/`set_value`/`step_control`/`toggle_control`/`cycle_control` con
+  clamps) + labels en español (`format_label`, `scale_label`,
+  `colorspace_label`, `range_label`, `bayer_label`, `color_label`,
+  `codec_label`) y `inspector_rows(kind)` con las filas reales de cada tipo:
+  entradas de vídeo (`PANTALLA`/`PIPEWIRE`/`CAMARA`/`DRM`: fuente, resolución,
+  FPS, formato, `crop`, escala, rotación), audio (`ALSA`/`MIC`/`SISTEMA`:
+  dispositivo, ganancia, mute, noise gate, soft limiter, sidechain ducking),
+  filtros (`COLOR`/`TRAMA`: BT.709/BT.2020, rango limitado/completo, Bayer
+  4x4/8x8, ruido ON/OFF + intensidad, bypass), widgets (`CHAT`/`ALERTA`/
+  `DONAC`/`METRIC`/`TEXTO`/`IMAGEN`/`CAMARA`: texto, X/Y, ancho/alto,
+  opacidad, color/borde, snap a zonas seguras, `PROBAR` mock) y salidas (`MKV`,
+  `TWITCH`, `YOUTUBE`, `TIKTOK`, `RTMP`, `SRT`: códec, bitrate, FPS, IDR,
+  estado honesto `Live`/`Contract`/`Unavailable` y `PREFLIGHT`). Cada cambio se
+  enruta por `StudioController::set_node_param` (camino atómico
+  `apply_graph_edit`→`hot_swap_graph` con rollback) y nunca interrumpe la
+  grabación activa.
+- **Controles reales en la UI:** `UiHit::InspectorRow(control, action)` +
+  `InspectorRowAction::{Dec,Inc,Toggle,Cycle,Focus,Trigger}` pintan Step
+  (`-`/`+`), Toggle, Cycle (`LABEL: VAL >`), Text (campo con outline de foco)
+  y Trigger (`PROBAR`/`PREFLIGHT`) con valores formateados (`%`, `dB`,
+  `{w}x{h}`, `fps`, `deg`, `SI/NO`, `x{n}`, `{}k`, `{}f`, `OK/PEND`);
+  `interaction.rs` añade `Key::Enter`, el modo de renombrado de escena
+  (`sync_flags` pasa a 3 argumentos) y los brazos de todos los hits nuevos.
+- **Tests:** `ui-core` 7 nuevos (params/clamps, labels, `inspector_rows`,
+  `commit_node_param`, escenas, vínculo capa-nodo), `ui` 5 nuevos
+  (`scene_crud_controls_are_hittable_and_rename_shows_text`,
+  `add_node_grid_after_palette_emits_palette_add`,
+  `layer_row_shows_linked_node_and_link_button_is_hittable`,
+  `inspector_rows_render_real_controls_outside_the_legacy_set`,
+  `inspector_row_actions_map_to_node_param_events`) +
+  `dump_ui_bmps_for_visual_review` (`#[ignore]`), `interaction` 1 nuevo
+  (`scene_renaming_owns_characters_and_enter_commits`); 546 passed / 0 failed /
+  12 ignored en CI simulada.
 
 ### Corregido
 
