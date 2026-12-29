@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use liucast_core::Point;
 use liucast_ui_core::{AudioChannel, ConfigAction, InspectorControl, ViewMode};
 
-use super::{HitMap, UiHit, NATIVE_HEIGHT, NATIVE_WIDTH};
+use super::{HitMap, UiHit};
 use crate::UiEvent;
 
 /// Physical key identifiers normalized across window servers. X11 loads real
@@ -107,11 +107,10 @@ enum PointerAction {
     Marquee,
 }
 
-fn clamp_window(x: i32, y: i32) -> (i32, i32) {
-    (
-        x.clamp(0, NATIVE_WIDTH as i32 - 1),
-        y.clamp(0, NATIVE_HEIGHT as i32 - 1),
-    )
+fn clamp_window(hitmap: &HitMap, x: i32, y: i32) -> (i32, i32) {
+    let max_x = hitmap.window.0.max(1) - 1;
+    let max_y = hitmap.window.1.max(1) - 1;
+    (x.clamp(0, max_x), y.clamp(0, max_y))
 }
 
 pub(crate) struct Interaction {
@@ -191,7 +190,7 @@ impl Interaction {
         mods: Modifiers,
         out: &mut VecDeque<UiEvent>,
     ) {
-        let (x, y) = clamp_window(x, y);
+        let (x, y) = clamp_window(hitmap, x, y);
         let Some(hit) = hitmap.hit(x, y) else {
             // Clicking empty graph canvas cancels a pending link and starts a
             // marquee box that selects intersecting nodes on release.
@@ -462,7 +461,7 @@ impl Interaction {
         let Some(action) = &self.pointer else {
             return;
         };
-        let (x, y) = clamp_window(x, y);
+        let (x, y) = clamp_window(hitmap, x, y);
         if let PointerAction::DragNode { node, off_x, off_y } = action {
             let gx = x - hitmap.graph_panel.x.round() as i32 - off_x;
             let gy = y - hitmap.graph_panel.y.round() as i32 - off_y;
@@ -616,8 +615,9 @@ impl Interaction {
         self.redraw = true;
     }
 
-    /// A window-server repaint request (expose/configure on X11).
-    #[cfg(target_os = "linux")]
+    /// A window-server repaint request (expose/configure on X11, WM_SIZE on
+    /// Win32).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) fn request_redraw(&mut self) {
         self.redraw = true;
     }

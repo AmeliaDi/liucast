@@ -2,7 +2,9 @@ use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 
 use super::interaction::{Interaction, Key, Modifiers};
-use super::{render_ui, HitMap, NATIVE_HEIGHT, NATIVE_WIDTH};
+use super::{
+    render_ui_sized, HitMap, MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH, WIDE_HEIGHT, WIDE_WIDTH,
+};
 use crate::{UiError, UiEvent, UiSnapshot};
 
 #[cfg_attr(not(target_env = "musl"), link(name = "dl"))]
@@ -217,11 +219,31 @@ struct InputEvent {
     state: c_uint,
 }
 
+/// Shared prefix of `XConfigureEvent` (kind/serial/display/event/window).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ConfigureEvent {
+    kind: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    event: Window,
+    window: Window,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    border_width: c_int,
+    above: Window,
+    override_redirect: c_int,
+}
+
 #[repr(C)]
 union XEvent {
     kind: c_int,
     client: ClientMessage,
     input: InputEvent,
+    configure: ConfigureEvent,
     padding: [c_long; 24],
 }
 
@@ -252,6 +274,8 @@ pub(super) struct X11Backend {
     interaction: Interaction,
     events: VecDeque<UiEvent>,
     last_title: String,
+    width: usize,
+    height: usize,
 }
 
 impl X11Backend {
@@ -282,6 +306,8 @@ impl X11Backend {
             interaction: Interaction::new(),
             events: VecDeque::new(),
             last_title: String::new(),
+            width: WIDE_WIDTH,
+            height: WIDE_HEIGHT,
         };
         // SAFETY: all calls use the opened display and valid dimensions.
         unsafe {
@@ -292,8 +318,8 @@ impl X11Backend {
                 root,
                 0,
                 0,
-                NATIVE_WIDTH as c_uint,
-                NATIVE_HEIGHT as c_uint,
+                WIDE_WIDTH as c_uint,
+                WIDE_HEIGHT as c_uint,
                 0,
                 0,
                 0x0000_8080,
@@ -317,21 +343,21 @@ impl X11Backend {
                 "window created: display={:p} screen={screen} root=0x{root:x} window=0x{:x} {}x{}",
                 display,
                 backend.window,
-                NATIVE_WIDTH,
-                NATIVE_HEIGHT
+                WIDE_WIDTH,
+                WIDE_HEIGHT
             );
-            // A fixed-size window keeps the software framebuffer 1:1 with the
-            // client area; without hints a window manager could resize it.
+            // The adaptive layout accepts any size between MIN and MAX; the
+            // software framebuffer is reallocated on ConfigureNotify.
             let mut hints = SizeHints {
-                flags: (1 << 4) | (1 << 5), // PMinSize | PMaxSize
+                flags: 1 << 4, // PMinSize
                 x: 0,
                 y: 0,
                 width: 0,
                 height: 0,
-                min_width: NATIVE_WIDTH as c_int,
-                min_height: NATIVE_HEIGHT as c_int,
-                max_width: NATIVE_WIDTH as c_int,
-                max_height: NATIVE_HEIGHT as c_int,
+                min_width: MIN_WIDTH as c_int,
+                min_height: MIN_HEIGHT as c_int,
+                max_width: 0,
+                max_height: 0,
                 width_inc: 0,
                 height_inc: 0,
                 min_aspect_x: 0,
@@ -356,7 +382,7 @@ impl X11Backend {
                 liucast_log::error!("ui::x11", "XCreateGC returned null");
                 return Err(UiError::Unsupported("X11 graphics context creation failed"));
             }
-            let bytes = NATIVE_WIDTH * NATIVE_HEIGHT * std::mem::size_of::<u32>();
+            let bytes = WIDE_WIDTH * WIDE_HEIGHT * std::mem::size_of::<u32>();
             let data = malloc(bytes).cast::<u32>();
             if data.is_null() {
                 liucast_log::error!("ui::x11", "framebuffer malloc({bytes}) failed");
@@ -369,8 +395,8 @@ impl X11Backend {
                 2,
                 0,
                 data.cast(),
-                NATIVE_WIDTH as c_uint,
-                NATIVE_HEIGHT as c_uint,
+                WIDE_WIDTH as c_uint,
+                WIDE_HEIGHT as c_uint,
                 32,
                 0,
             );
@@ -460,9 +486,13 @@ impl X11Backend {
                             &mut self.events,
                         );
                     }
-                    EXPOSE | CONFIGURE_NOTIFY => {
-                        liucast_log::trace!("ui::x11", "event redraw kind={}", event.kind);
+                    EXPOSE => {
+                        liucast_log::trace!("ui::x11", "event Expose -> redraw");
                         self.interaction.request_redraw();
+                    }
+                    CONFIGURE_NOTIFY => {
+                        let configure = event.configure;
+                        self.resize(configure.width, configure.height);
                     }
                     CLIENT_MESSAGE => {
                         let client = event.client;
@@ -482,14 +512,76 @@ impl X11Backend {
         Ok(event)
     }
 
+    /// Reallocates the software framebuffer when the window manager resizes
+    /// the window. A failed allocation keeps the previous framebuffer intact.
+    fn resize(&mut self, requested_width: c_int, requested_height: c_int) {
+        if requested_width <= 0 || requested_height <= 0 {
+            return;
+        }
+        let new_width = (requested_width as usize).clamp(MIN_WIDTH, MAX_WIDTH);
+        let new_height = (requested_height as usize).clamp(MIN_HEIGHT, MAX_HEIGHT);
+        if new_width == self.width && new_height == self.height {
+            return;
+        }
+        let bytes = new_width * new_height * std::mem::size_of::<u32>();
+        // SAFETY: malloc size matches the requested image dimensions; the new
+        // XImage takes ownership only when creation succeeds.
+        unsafe {
+            let data = malloc(bytes).cast::<u32>();
+            if data.is_null() {
+                liucast_log::warn!(
+                    "ui::x11",
+                    "resize malloc({bytes}) failed; keeping framebuffer"
+                );
+                return;
+            }
+            let screen = (self.api.default_screen)(self.display);
+            let image = (self.api.create_image)(
+                self.display,
+                (self.api.default_visual)(self.display, screen),
+                (self.api.default_depth)(self.display, screen) as c_uint,
+                2,
+                0,
+                data.cast(),
+                new_width as c_uint,
+                new_height as c_uint,
+                32,
+                0,
+            );
+            if image.is_null() {
+                liucast_log::warn!("ui::x11", "resize XCreateImage failed; keeping framebuffer");
+                free(data.cast());
+                return;
+            }
+            if !self.image.is_null() {
+                (self.api.destroy_image)(self.image);
+            }
+            self.pixels = data;
+            self.image = image;
+            self.width = new_width;
+            self.height = new_height;
+            liucast_log::info!(
+                "ui::x11",
+                "window resized to {}x{} ({} bytes)",
+                self.width,
+                self.height,
+                bytes
+            );
+            self.interaction.request_redraw();
+        }
+    }
+
     pub(super) fn present(&mut self, snapshot: &UiSnapshot) -> Result<(), UiError> {
         static PRESENT_LOGGED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
-        let rendered = render_ui(snapshot);
+        let rendered = render_ui_sized(snapshot, self.width, self.height);
+        debug_assert_eq!(rendered.pixels.len(), self.width * self.height);
         if !PRESENT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             liucast_log::info!(
                 "ui::x11",
-                "first present: {} pixels ({} bytes) src_align64={} dst_align64={} widgets={} recording={} status={:?}",
+                "first present: {}x{} {} pixels ({} bytes) src_align64={} dst_align64={} widgets={} recording={} status={:?}",
+                self.width,
+                self.height,
                 rendered.pixels.len(),
                 rendered.pixels.len() * std::mem::size_of::<u32>(),
                 (rendered.pixels.as_ptr() as usize) % 64,
@@ -534,7 +626,7 @@ impl X11Backend {
             std::ptr::copy_nonoverlapping(
                 rendered.pixels.as_ptr(),
                 self.pixels,
-                rendered.pixels.len(),
+                self.width * self.height,
             );
             if title != self.last_title {
                 if let Ok(c_string) = CString::new(title.as_str()) {
@@ -552,8 +644,8 @@ impl X11Backend {
                 0,
                 0,
                 0,
-                NATIVE_WIDTH as c_uint,
-                NATIVE_HEIGHT as c_uint,
+                self.width as c_uint,
+                self.height as c_uint,
             );
             (self.api.flush)(self.display);
         }

@@ -1,11 +1,12 @@
 use liucast_core::{Point, Rect};
 use liucast_graph::{
-    CaptureNodeKind, FilterKind, GraphNode, NodeAvailability, NodeKind, PortKind, WidgetNodeKind,
-    NODE_HEIGHT, NODE_WIDTH,
+    CaptureNodeKind, FilterKind, GraphNode, NodeAvailability, NodeKind, NodeThumbnail, PortKind,
+    WidgetNodeKind, NODE_HEIGHT, NODE_WIDTH,
 };
 use liucast_ui_core::{
     ChromeState, ConfigState, ConfigTarget, InspectorControl, LeftTab, NodeInspector,
-    PaletteCategory, RecentTopic, UiModuleKind, UiModuleState, ViewMode,
+    PaletteCategory, PreviewSlot, PreviewSource, RecentTopic, UiModuleKind, UiModuleState,
+    ViewMode, CANVAS_LANDSCAPE, CANVAS_PORTRAIT,
 };
 use liucast_widget::{CanvasSpec, Widget, WidgetKind};
 
@@ -21,6 +22,14 @@ mod interaction;
 
 pub const NATIVE_WIDTH: usize = 960;
 pub const NATIVE_HEIGHT: usize = 540;
+/// Default size of the adaptive studio window (16:9, base of the wide layout).
+pub const WIDE_WIDTH: usize = 1280;
+pub const WIDE_HEIGHT: usize = 720;
+/// Smallest and largest window accepted by the adaptive layout.
+pub const MIN_WIDTH: usize = 960;
+pub const MIN_HEIGHT: usize = 540;
+pub const MAX_WIDTH: usize = 3840;
+pub const MAX_HEIGHT: usize = 2160;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeBackendKind {
@@ -297,7 +306,7 @@ pub(crate) struct HotRegion {
     pub hit: UiHit,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct HitMap {
     pub regions: Vec<HotRegion>,
     pub canvas_screen: Rect,
@@ -313,6 +322,25 @@ pub(crate) struct HitMap {
     pub graph_nodes: Vec<(u64, i32, i32)>,
     /// Node whose contextual inspector is drawn in the right panel.
     pub inspector_node: Option<u64>,
+    /// Window size in pixels the renderer used; interaction clamps pointer
+    /// coordinates against it so the drag/resize mapping matches the layout.
+    pub window: (i32, i32),
+}
+
+impl Default for HitMap {
+    fn default() -> Self {
+        Self {
+            regions: Vec::new(),
+            canvas_screen: Rect::default(),
+            canvas_width: 0.0,
+            canvas_height: 0.0,
+            graph_panel: Rect::default(),
+            selected_nodes: Vec::new(),
+            graph_nodes: Vec::new(),
+            inspector_node: None,
+            window: (NATIVE_WIDTH as i32, NATIVE_HEIGHT as i32),
+        }
+    }
 }
 
 impl HitMap {
@@ -647,28 +675,255 @@ fn widget_title(widget: &Widget) -> &str {
     }
 }
 
+/// Window-size-derived geometry of the retro studio.
+///
+/// `layout_for(960, 540)` reproduces the historical pixel-exact compact
+/// layout; any larger size expands the left/right panels and the center
+/// canvas (and enables the dual 16:9 + 9:16 monitor in the Rapido view).
+struct Layout {
+    width: i32,
+    height: i32,
+    wide: bool,
+    frame: (i32, i32, i32, i32),
+    title_bar: (i32, i32, i32, i32),
+    menu_bar: (i32, i32, i32, i32),
+    left_panel: (i32, i32, i32, i32),
+    center_panel: (i32, i32, i32, i32),
+    right_panel: (i32, i32, i32, i32),
+    bottom_panel: (i32, i32, i32, i32),
+    dither_button: (i32, i32, i32, i32),
+    noise_button: (i32, i32, i32, i32),
+    mock_button: (i32, i32, i32, i32),
+    emit_button: (i32, i32, i32, i32),
+    mode_rapido_button: (i32, i32, i32, i32),
+    mode_nodos_button: (i32, i32, i32, i32),
+    save_button: (i32, i32, i32, i32),
+    graph_origin: (i32, i32),
+    graph_panel_w: i32,
+    graph_panel_h: i32,
+    graph_preset: (i32, i32, i32, i32),
+    graph_cats: [(PaletteCategory, (i32, i32, i32, i32)); 4],
+    graph_search: (i32, i32, i32, i32),
+    graph_snap: (i32, i32, i32, i32),
+    palette: (i32, i32, i32, i32),
+    palette_step: i32,
+    layers_top: i32,
+    layers_row_h: i32,
+    scenes_top: i32,
+    scenes_step: i32,
+    module: (i32, i32, i32, i32),
+    module_step: i32,
+    mixer_label_x: i32,
+    mixer_bars_x: i32,
+    mixer_mute_x: i32,
+    mixer_mute_w: i32,
+    mixer_separator_x: i32,
+    telemetry_x: i32,
+    telemetry_right: i32,
+    mixed_rows_y: i32,
+    modal: (i32, i32, i32, i32),
+    chrome_hint_y: i32,
+}
+
+impl Layout {
+    fn right(&self) -> i32 {
+        self.frame.0 + self.frame.2
+    }
+}
+
+fn layout_for(width: usize, height: usize) -> Layout {
+    let width = width.clamp(MIN_WIDTH, MAX_WIDTH) as i32;
+    let height = height.clamp(MIN_HEIGHT, MAX_HEIGHT) as i32;
+    if width == NATIVE_WIDTH as i32 && height == NATIVE_HEIGHT as i32 {
+        return Layout {
+            width,
+            height,
+            wide: false,
+            frame: (8, 8, 944, 524),
+            title_bar: TITLE_BAR,
+            menu_bar: MENU_BAR,
+            left_panel: LEFT_PANEL,
+            center_panel: CENTER_PANEL,
+            right_panel: RIGHT_PANEL,
+            bottom_panel: BOTTOM_PANEL,
+            dither_button: DITHER_BUTTON,
+            noise_button: NOISE_BUTTON,
+            mock_button: MOCK_BUTTON,
+            emit_button: EMIT_BUTTON,
+            mode_rapido_button: MODE_RAPIDO_BUTTON,
+            mode_nodos_button: MODE_NODOS_BUTTON,
+            save_button: SAVE_BUTTON,
+            graph_origin: GRAPH_ORIGIN,
+            graph_panel_w: GRAPH_PANEL_W,
+            graph_panel_h: GRAPH_PANEL_H,
+            graph_preset: GRAPH_PRESET_BUTTON,
+            graph_cats: GRAPH_CAT_BUTTONS,
+            graph_search: GRAPH_SEARCH_RECT,
+            graph_snap: GRAPH_SNAP_BUTTON,
+            palette: (PALETTE_X, PALETTE_Y, PALETTE_W, PALETTE_H),
+            palette_step: PALETTE_STEP,
+            layers_top: 122,
+            layers_row_h: 30,
+            scenes_top: 122,
+            scenes_step: 26,
+            module: (MODULE_X, MODULE_Y, MODULE_W, MODULE_H),
+            module_step: MODULE_STEP,
+            mixer_label_x: MIXER_LABEL_X,
+            mixer_bars_x: MIXER_BARS_X,
+            mixer_mute_x: MIXER_MUTE_X,
+            mixer_mute_w: MIXER_MUTE_W,
+            mixer_separator_x: 226,
+            telemetry_x: TELEMETRY_X,
+            telemetry_right: TELEMETRY_RIGHT,
+            mixed_rows_y: 456,
+            modal: MODAL_RECT,
+            chrome_hint_y: 88,
+        };
+    }
+    let frame = (8, 8, width - 16, height - 16);
+    let right = width - 8;
+    let title_bar = (12, 12, width - 24, 26);
+    let menu_bar = (12, 44, width - 24, 40);
+    let bottom_panel = (16, height - 16 - 72, width - 32, 72);
+    let panel_y = 92;
+    let panel_bottom = bottom_panel.1 - 8;
+    let panel_h = (panel_bottom - panel_y).max(120);
+    let left_w = 176;
+    let right_w = 196;
+    let left_panel = (16, panel_y, left_w, panel_h);
+    let right_panel = (right - 8 - right_w, panel_y, right_w, panel_h);
+    let center_x = left_panel.0 + left_w + 8;
+    let center_w = (right_panel.0 - 8 - center_x).max(380);
+    let center_panel = (center_x, panel_y, center_w, panel_h);
+    let save_button = (right - 20 - 104, 51, 104, 26);
+    let mode_nodos_button = (save_button.0 - 8 - 56, 51, 56, 26);
+    let mode_rapido_button = (mode_nodos_button.0 - 4 - 58, 51, 58, 26);
+    let graph_origin = (center_panel.0 + 8, center_panel.1 + 34);
+    let graph_panel_w = center_panel.2 - 16;
+    let graph_panel_h = center_panel.3 - 42;
+    let graph_preset = (center_panel.0 + 8, panel_y + 6, 112, 14);
+    let cat_x = graph_preset.0 + 124;
+    let graph_cats = [
+        (PaletteCategory::Entrada, (cat_x, graph_preset.1, 50, 14)),
+        (
+            PaletteCategory::Filtro,
+            (cat_x + 52, graph_preset.1, 50, 14),
+        ),
+        (
+            PaletteCategory::Widget,
+            (cat_x + 104, graph_preset.1, 50, 14),
+        ),
+        (
+            PaletteCategory::Salida,
+            (cat_x + 156, graph_preset.1, 50, 14),
+        ),
+    ];
+    let search_x = cat_x + 210;
+    let graph_search = (
+        search_x,
+        graph_preset.1,
+        (center_panel.0 + center_panel.2 - 10 - search_x).max(80),
+        14,
+    );
+    let graph_snap = (
+        graph_origin.0 + graph_panel_w - 52,
+        graph_origin.1 + 3,
+        48,
+        12,
+    );
+    let modal = ((width - 480) / 2, (height - 340) / 2, 480, 340);
+    Layout {
+        width,
+        height,
+        wide: true,
+        frame,
+        title_bar,
+        menu_bar,
+        left_panel,
+        center_panel,
+        right_panel,
+        bottom_panel,
+        dither_button: DITHER_BUTTON,
+        noise_button: NOISE_BUTTON,
+        mock_button: MOCK_BUTTON,
+        emit_button: EMIT_BUTTON,
+        mode_rapido_button,
+        mode_nodos_button,
+        save_button,
+        graph_origin,
+        graph_panel_w,
+        graph_panel_h,
+        graph_preset,
+        graph_cats,
+        graph_search,
+        graph_snap,
+        palette: (left_panel.0 + 8, left_panel.1 + 28, left_panel.2 - 16, 34),
+        palette_step: 44,
+        layers_top: left_panel.1 + 30,
+        layers_row_h: 32,
+        scenes_top: left_panel.1 + 30,
+        scenes_step: 28,
+        module: (
+            right_panel.0 + 8,
+            right_panel.1 + 24,
+            right_panel.2 - 16,
+            56,
+        ),
+        module_step: 61,
+        mixer_label_x: bottom_panel.0 + 18,
+        mixer_bars_x: bottom_panel.0 + 66,
+        mixer_mute_x: bottom_panel.0 + 142,
+        mixer_mute_w: 62,
+        mixer_separator_x: bottom_panel.0 + 210,
+        telemetry_x: bottom_panel.0 + 216,
+        telemetry_right: bottom_panel.0 + bottom_panel.2 - 8,
+        mixed_rows_y: bottom_panel.1 + 20,
+        modal,
+        chrome_hint_y: menu_bar.1 + 44,
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn render_snapshot(snapshot: &UiSnapshot) -> Vec<u32> {
     render_ui(snapshot).pixels
 }
 
+#[cfg(test)]
 pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
-    let width = NATIVE_WIDTH;
-    let height = NATIVE_HEIGHT;
+    render_ui_sized(snapshot, NATIVE_WIDTH, NATIVE_HEIGHT)
+}
+
+pub(crate) fn render_ui_sized(
+    snapshot: &UiSnapshot,
+    window_width: usize,
+    window_height: usize,
+) -> RenderedUi {
+    let layout = layout_for(window_width, window_height);
+    let width = layout.width as usize;
+    let height = layout.height as usize;
     let mut pixels = vec![0_u32; width * height];
     let mut regions: Vec<HotRegion> = Vec::new();
     fill(&mut pixels, DESKTOP);
 
     // Outer window frame and title bar.
-    bevel(&mut pixels, width, height, 8, 8, 944, 524, FACE);
+    bevel(
+        &mut pixels,
+        width,
+        height,
+        layout.frame.0,
+        layout.frame.1,
+        layout.frame.2,
+        layout.frame.3,
+        FACE,
+    );
     rectangle(
         &mut pixels,
         width,
         height,
-        TITLE_BAR.0,
-        TITLE_BAR.1,
-        TITLE_BAR.2,
-        TITLE_BAR.3,
+        layout.title_bar.0,
+        layout.title_bar.1,
+        layout.title_bar.2,
+        layout.title_bar.3,
         NAVY,
     );
     draw_text(&mut pixels, width, height, 22, 17, 2, LIGHT, "LIUCAST", 300);
@@ -684,7 +939,8 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
         300,
     );
     let title_right = format!("{} {}", snapshot.target_os, snapshot.target_arch);
-    let title_right_end = 944 - 10 - text_width(&title_right, 1);
+    let title_right_end =
+        layout.title_bar.0 + layout.title_bar.2 - 10 - text_width(&title_right, 1);
     draw_text(
         &mut pixels,
         width,
@@ -694,7 +950,7 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
         1,
         0x00c8_d8ff,
         &title_right,
-        944,
+        layout.title_bar.0 + layout.title_bar.2,
     );
 
     // Menu bar: record, canvas selection, chrome toggles, save, shortcuts.
@@ -702,10 +958,10 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
         &mut pixels,
         width,
         height,
-        MENU_BAR.0,
-        MENU_BAR.1,
-        MENU_BAR.2,
-        MENU_BAR.3,
+        layout.menu_bar.0,
+        layout.menu_bar.1,
+        layout.menu_bar.2,
+        layout.menu_bar.3,
         FACE,
     );
     button(
@@ -768,7 +1024,7 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
         &mut pixels,
         width,
         height,
-        DITHER_BUTTON,
+        layout.dither_button,
         if snapshot.chrome.dither_enabled {
             "TRAMA SI"
         } else {
@@ -788,7 +1044,7 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
         &mut pixels,
         width,
         height,
-        NOISE_BUTTON,
+        layout.noise_button,
         if snapshot.chrome.noise_enabled {
             "RUIDO SI"
         } else {
@@ -808,7 +1064,7 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
         &mut pixels,
         width,
         height,
-        MOCK_BUTTON,
+        layout.mock_button,
         if snapshot.mock_enabled {
             "MOCK SI"
         } else {
@@ -826,12 +1082,12 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
             .iter()
             .any(|module| module.kind == *kind && module.state == UiModuleState::Live)
     });
-    let emit_enabled = snapshot.streaming || (!snapshot.recording && has_live_output);
+    let emit_enabled = snapshot.streaming || has_live_output;
     button(
         &mut pixels,
         width,
         height,
-        EMIT_BUTTON,
+        layout.emit_button,
         if snapshot.streaming {
             "DETENER"
         } else {
@@ -856,24 +1112,8 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
         UiHit::Emit,
     );
     for (mode, rect) in [
-        (
-            ViewMode::Rapido,
-            (
-                MODE_RAPIDO_BUTTON.0,
-                MODE_RAPIDO_BUTTON.1,
-                MODE_RAPIDO_BUTTON.2,
-                MODE_RAPIDO_BUTTON.3,
-            ),
-        ),
-        (
-            ViewMode::Nodos,
-            (
-                MODE_NODOS_BUTTON.0,
-                MODE_NODOS_BUTTON.1,
-                MODE_NODOS_BUTTON.2,
-                MODE_NODOS_BUTTON.3,
-            ),
-        ),
+        (ViewMode::Rapido, layout.mode_rapido_button),
+        (ViewMode::Nodos, layout.mode_nodos_button),
     ] {
         let active = snapshot.view_mode == mode;
         small_button(
@@ -893,7 +1133,7 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
         &mut pixels,
         width,
         height,
-        SAVE_BUTTON,
+        layout.save_button,
         "GUARDAR",
         false,
         FACE,
@@ -907,17 +1147,29 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
         &mut pixels,
         width,
         height,
-        LEFT_PANEL.0,
-        LEFT_PANEL.1,
-        LEFT_PANEL.2,
-        LEFT_PANEL.3,
+        layout.left_panel.0,
+        layout.left_panel.1,
+        layout.left_panel.2,
+        layout.left_panel.3,
         FACE,
     );
-    draw_text(&mut pixels, width, height, 24, 96, 1, NAVY, "PANEL", 160);
+    draw_text(
+        &mut pixels,
+        width,
+        height,
+        layout.left_panel.0 + 8,
+        layout.left_panel.1 + 4,
+        1,
+        NAVY,
+        "PANEL",
+        160,
+    );
+    let tab_x = layout.left_panel.0 + 4;
+    let tab_y = layout.left_panel.1 + 14;
     let tab_rects: [(LeftTab, (i32, i32, i32, i32)); 3] = [
-        (LeftTab::Scenes, (20, 106, 46, 12)),
-        (LeftTab::Layers, (67, 106, 46, 12)),
-        (LeftTab::Add, (114, 106, 46, 12)),
+        (LeftTab::Scenes, (tab_x, tab_y, 46, 12)),
+        (LeftTab::Layers, (tab_x + 47, tab_y, 46, 12)),
+        (LeftTab::Add, (tab_x + 94, tab_y, 46, 12)),
     ];
     for (tab, rect) in tab_rects {
         let active = snapshot.left_tab == tab;
@@ -942,10 +1194,10 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
         LeftTab::Add => {
             for (index, kind) in PALETTE.iter().enumerate() {
                 let rect = (
-                    PALETTE_X,
-                    PALETTE_Y + index as i32 * PALETTE_STEP,
-                    PALETTE_W,
-                    PALETTE_H,
+                    layout.palette.0,
+                    layout.palette.1 + index as i32 * layout.palette_step,
+                    layout.palette.2,
+                    layout.palette.3,
                 );
                 button(
                     &mut pixels,
@@ -978,47 +1230,49 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
                     &mut pixels,
                     width,
                     height,
-                    24,
-                    124,
+                    layout.left_panel.0 + 8,
+                    layout.layers_top + 2,
                     1,
                     SHADOW,
                     "sin capas",
-                    156,
+                    layout.left_panel.0 + 140,
                 );
             }
+            let row_x = layout.left_panel.0 + 4;
+            let row_w = layout.left_panel.2 - 8;
             for (row, (_, id, widget)) in layers.iter().rev().enumerate() {
-                let y = 122 + row as i32 * 30;
-                if y + 28 > LEFT_PANEL.1 + LEFT_PANEL.3 - 4 {
+                let y = layout.layers_top + row as i32 * layout.layers_row_h;
+                if y + 28 > layout.left_panel.1 + layout.left_panel.3 - 4 {
                     break;
                 }
                 let Some(placement) = widget.placement(snapshot.active_canvas) else {
                     continue;
                 };
-                bevel(&mut pixels, width, height, 20, y, 140, 28, SOFT);
+                bevel(&mut pixels, width, height, row_x, y, row_w, 28, SOFT);
                 let label = format!("{} {}", widget_label(widget.kind), id);
                 let selected = snapshot.selected_widget == Some(*id);
                 draw_text(
                     &mut pixels,
                     width,
                     height,
-                    24,
+                    row_x + 4,
                     y + 4,
                     1,
                     if selected { NAVY } else { DARK },
                     &label,
-                    78,
+                    row_x + 58,
                 );
                 // Row-level region first so the z/visibility/lock buttons
                 // pushed afterwards take priority on hit testing.
                 regions.push(HotRegion {
-                    rect: Rect::new(20.0, f64::from(y), 140.0, 28.0),
+                    rect: Rect::new(f64::from(row_x), f64::from(y), f64::from(row_w), 28.0),
                     hit: UiHit::Widget { id: *id },
                 });
                 small_button(
                     &mut pixels,
                     width,
                     height,
-                    (80, y + 14, 16, 12),
+                    (row_x + 60, y + 14, 16, 12),
                     "^",
                     false,
                     FACE,
@@ -1030,7 +1284,7 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
                     &mut pixels,
                     width,
                     height,
-                    (98, y + 14, 16, 12),
+                    (row_x + 78, y + 14, 16, 12),
                     "v",
                     false,
                     FACE,
@@ -1042,7 +1296,7 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
                     &mut pixels,
                     width,
                     height,
-                    (118, y + 14, 16, 12),
+                    (row_x + 98, y + 14, 16, 12),
                     "O",
                     placement.visible,
                     if placement.visible { GREEN } else { FACE },
@@ -1054,7 +1308,7 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
                     &mut pixels,
                     width,
                     height,
-                    (136, y + 14, 16, 12),
+                    (row_x + 116, y + 14, 16, 12),
                     "L",
                     placement.locked,
                     if placement.locked { RED } else { FACE },
@@ -1070,17 +1324,19 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
                     &mut pixels,
                     width,
                     height,
-                    24,
-                    124,
+                    layout.left_panel.0 + 8,
+                    layout.scenes_top + 2,
                     1,
                     SHADOW,
                     "sin escenas",
-                    156,
+                    layout.left_panel.0 + 140,
                 );
             }
+            let row_x = layout.left_panel.0 + 4;
+            let row_w = layout.left_panel.2 - 8;
             for (index, scene) in snapshot.scenes.iter().enumerate() {
-                let y = 122 + index as i32 * 26;
-                if y + 22 > LEFT_PANEL.1 + LEFT_PANEL.3 - 4 {
+                let y = layout.scenes_top + index as i32 * layout.scenes_step;
+                if y + 22 > layout.left_panel.1 + layout.left_panel.3 - 4 {
                     break;
                 }
                 let active = scene.id == snapshot.active_scene;
@@ -1089,28 +1345,37 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
                     &mut pixels,
                     width,
                     height,
-                    20,
+                    row_x,
                     y,
-                    140,
+                    row_w,
                     22,
                     if active { SOFT } else { FACE },
                 );
                 if active {
-                    outline(&mut pixels, width, height, 19, y - 1, 142, 24, NAVY);
+                    outline(
+                        &mut pixels,
+                        width,
+                        height,
+                        row_x - 1,
+                        y - 1,
+                        row_w + 2,
+                        24,
+                        NAVY,
+                    );
                 }
                 draw_text(
                     &mut pixels,
                     width,
                     height,
-                    26,
+                    row_x + 6,
                     y + 7,
                     1,
                     if active { NAVY } else { DARK },
                     &label,
-                    154,
+                    row_x + row_w - 6,
                 );
                 regions.push(HotRegion {
-                    rect: Rect::new(20.0, f64::from(y), 140.0, 22.0),
+                    rect: Rect::new(f64::from(row_x), f64::from(y), f64::from(row_w), 22.0),
                     hit: UiHit::Scene(scene.id),
                 });
             }
@@ -1125,12 +1390,13 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
                 &mut pixels,
                 width,
                 height,
+                &layout,
                 snapshot,
                 inspector,
                 &mut regions,
             );
         }
-        _ => draw_modules_panel(&mut pixels, width, height, snapshot, &mut regions),
+        _ => draw_modules_panel(&mut pixels, width, height, &layout, snapshot, &mut regions),
     }
 
     // Center panel: preview canvas (Rapido) or node graph (Nodos).
@@ -1140,170 +1406,29 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
         .find(|canvas| canvas.id == snapshot.active_canvas)
         .cloned()
         .unwrap_or_else(|| CanvasSpec::landscape_1080p(snapshot.active_canvas));
-    let canvas_screen;
     let mut graph_nodes: Vec<(u64, i32, i32)> = Vec::new();
-    if snapshot.view_mode == ViewMode::Nodos {
+    let canvas_screen = if snapshot.view_mode == ViewMode::Nodos {
         draw_graph_panel(
             &mut pixels,
             width,
             height,
+            &layout,
             snapshot,
             &mut regions,
             &mut graph_nodes,
         );
-        canvas_screen = Rect::default();
+        Rect::default()
     } else {
-        bevel(
+        draw_rapido_center(
             &mut pixels,
             width,
             height,
-            CENTER_PANEL.0,
-            CENTER_PANEL.1,
-            CENTER_PANEL.2,
-            CENTER_PANEL.3,
-            DARK,
-        );
-        let available = Rect::new(180.0, 100.0, 600.0, 320.0);
-        canvas_screen = fit_canvas(spec.width, spec.height, available);
-        let cx = canvas_screen.x.round() as i32;
-        let cy = canvas_screen.y.round() as i32;
-        let cw = canvas_screen.width.round() as i32;
-        let ch = canvas_screen.height.round() as i32;
-        rectangle(&mut pixels, width, height, cx, cy, cw, ch, CANVAS_BG);
-        outline(&mut pixels, width, height, cx, cy, cw, ch, SHADOW);
-
-        let scale_x = canvas_screen.width / f64::from(spec.width.max(1));
-        let scale_y = canvas_screen.height / f64::from(spec.height.max(1));
-        let safe = spec.safe_rect();
-        let safe_x = cx + (safe.x * scale_x).round() as i32;
-        let safe_y = cy + (safe.y * scale_y).round() as i32;
-        let safe_w = (safe.width * scale_x).round() as i32;
-        let safe_h = (safe.height * scale_y).round() as i32;
-        for (x, y) in dotted_rect(safe_x, safe_y, safe_w, safe_h) {
-            rectangle(&mut pixels, width, height, x, y, 1, 1, SHADOW);
-        }
-
-        let mut ordered: Vec<(i32, u64, &Widget)> = snapshot
-            .layout
-            .widgets
-            .iter()
-            .filter(|widget| widget.enabled)
-            .filter_map(|widget| {
-                widget
-                    .placement(snapshot.active_canvas)
-                    .map(|placement| (placement.z_index, widget.id, widget))
-            })
-            .collect();
-        ordered.sort_by_key(|(z_index, id, _)| (*z_index, *id));
-        let mut drawn_widgets = 0usize;
-        for (_, _, widget) in &ordered {
-            let Some(placement) = widget.placement(snapshot.active_canvas) else {
-                continue;
-            };
-            if !placement.visible {
-                continue;
-            }
-            drawn_widgets += 1;
-            let wx = cx as f64 + placement.rect.x * f64::from(spec.width) * scale_x;
-            let wy = cy as f64 + placement.rect.y * f64::from(spec.height) * scale_y;
-            let ww = (placement.rect.width * f64::from(spec.width) * scale_x).round() as i32;
-            let wh = (placement.rect.height * f64::from(spec.height) * scale_y).round() as i32;
-            let wx = wx.round() as i32;
-            let wy = wy.round() as i32;
-            let ww = ww.max(10);
-            let wh = wh.max(10);
-            let face = if widget_opacity(widget) < 50 {
-                SOFT
-            } else {
-                FACE
-            };
-            bevel(&mut pixels, width, height, wx, wy, ww, wh, face);
-            if !snapshot.recent_events.is_empty()
-                && matches!(
-                    widget.kind,
-                    WidgetKind::Chat | WidgetKind::Alert | WidgetKind::Donation
-                )
-                && draw_live_preview(
-                    &mut pixels,
-                    width,
-                    height,
-                    widget,
-                    wx,
-                    wy,
-                    ww,
-                    wh,
-                    &snapshot.recent_events,
-                )
-            {
-                // Real live events were painted.
-            } else if snapshot.mock_enabled {
-                draw_mock_preview(&mut pixels, width, height, widget, wx, wy, ww, wh);
-            }
-            let label = format!("{} {}", widget_label(widget.kind), widget.id);
-            draw_text(
-                &mut pixels,
-                width,
-                height,
-                wx + 4,
-                wy + 4,
-                1,
-                DARK,
-                &label,
-                wx + ww - 3,
-            );
-            if placement.locked {
-                rectangle(&mut pixels, width, height, wx + ww - 10, wy + 4, 6, 8, RED);
-                rectangle(&mut pixels, width, height, wx + ww - 9, wy + 5, 4, 2, LIGHT);
-            } else if !placement.visible {
-                outline(&mut pixels, width, height, wx, wy, ww, wh, SHADOW);
-            }
-            regions.push(HotRegion {
-                rect: Rect::new(f64::from(wx), f64::from(wy), f64::from(ww), f64::from(wh)),
-                hit: UiHit::Widget { id: widget.id },
-            });
-            if snapshot.selected_widget == Some(widget.id) {
-                outline(&mut pixels, width, height, wx, wy, ww, wh, NAVY);
-                if ww >= 22 && wh >= 22 {
-                    let gx = wx + ww - 12;
-                    let gy = wy + wh - 12;
-                    rectangle(&mut pixels, width, height, gx, gy, 10, 10, NAVY);
-                    rectangle(&mut pixels, width, height, gx, gy, 10, 1, LIGHT);
-                    rectangle(&mut pixels, width, height, gx, gy, 1, 10, LIGHT);
-                    rectangle(&mut pixels, width, height, gx, gy + 9, 10, 1, DARK);
-                    rectangle(&mut pixels, width, height, gx + 9, gy, 1, 10, DARK);
-                    regions.push(HotRegion {
-                        rect: Rect::new(f64::from(gx - 2), f64::from(gy - 2), 14.0, 14.0),
-                        hit: UiHit::Grip { id: widget.id },
-                    });
-                }
-            }
-        }
-        if snapshot.layout.widgets.is_empty() {
-            draw_text(
-                &mut pixels,
-                width,
-                height,
-                cx + 8,
-                cy + 8,
-                1,
-                0x00a0_a8b0,
-                "ANADE WIDGETS DESDE LA IZQUIERDA",
-                cx + cw - 8,
-            );
-        } else if drawn_widgets == 0 {
-            draw_text(
-                &mut pixels,
-                width,
-                height,
-                cx + 8,
-                cy + 8,
-                1,
-                0x00a0_a8b0,
-                "CAPAS OCULTAS EN ESTE LIENZO",
-                cx + cw - 8,
-            );
-        }
-    }
+            &layout,
+            snapshot,
+            &spec,
+            &mut regions,
+        )
+    };
 
     // Bottom bar: recorder LED, split audio mixer (left) and compact
     // telemetry (right).
@@ -1311,18 +1436,18 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
         &mut pixels,
         width,
         height,
-        BOTTOM_PANEL.0,
-        BOTTOM_PANEL.1,
-        BOTTOM_PANEL.2,
-        BOTTOM_PANEL.3,
+        layout.bottom_panel.0,
+        layout.bottom_panel.1,
+        layout.bottom_panel.2,
+        layout.bottom_panel.3,
         FACE,
     );
     rectangle(
         &mut pixels,
         width,
         height,
-        20,
-        444,
+        layout.bottom_panel.0 + 4,
+        layout.bottom_panel.1 + 8,
         8,
         56,
         if snapshot.recording { RED } else { GREEN },
@@ -1333,12 +1458,12 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
         &mut pixels,
         width,
         height,
-        MIXER_LABEL_X,
-        444,
+        layout.mixer_label_x,
+        layout.bottom_panel.1 + 8,
         1,
         NAVY,
         "MEZCLADOR",
-        MIXER_MUTE_X + MIXER_MUTE_W,
+        layout.mixer_mute_x + layout.mixer_mute_w,
     );
     for (row, (name, muted, hit)) in [
         ("MIC", snapshot.mic_muted, UiHit::MuteMic),
@@ -1347,17 +1472,17 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
     .into_iter()
     .enumerate()
     {
-        let y = 456 + row as i32 * 20;
+        let y = layout.mixed_rows_y + row as i32 * 20;
         draw_text(
             &mut pixels,
             width,
             height,
-            MIXER_LABEL_X,
+            layout.mixer_label_x,
             y + 3,
             1,
             DARK,
             name,
-            MIXER_BARS_X,
+            layout.mixer_bars_x,
         );
         let seed = if muted { 0 } else { row as u32 + 1 };
         for segment in 0..8u32 {
@@ -1381,7 +1506,7 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
                 &mut pixels,
                 width,
                 height,
-                MIXER_BARS_X + segment as i32 * 9,
+                layout.mixer_bars_x + segment as i32 * 9,
                 y + 1,
                 6,
                 11,
@@ -1392,7 +1517,7 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
             &mut pixels,
             width,
             height,
-            (MIXER_MUTE_X, y, MIXER_MUTE_W, 14),
+            (layout.mixer_mute_x, y, layout.mixer_mute_w, 14),
             if muted { "MUTE SI" } else { "MUTE NO" },
             muted,
             if muted { RED } else { FACE },
@@ -1401,7 +1526,16 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
             hit,
         );
     }
-    rectangle(&mut pixels, width, height, 226, 444, 1, 58, SHADOW);
+    rectangle(
+        &mut pixels,
+        width,
+        height,
+        layout.mixer_separator_x,
+        layout.bottom_panel.1 + 8,
+        1,
+        58,
+        SHADOW,
+    );
 
     // Telemetry (right): status, live metrics, hardware, canvas and shortcuts.
     let status: String = snapshot.status.chars().take(110).collect();
@@ -1409,36 +1543,36 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
         &mut pixels,
         width,
         height,
-        TELEMETRY_X,
-        444,
+        layout.telemetry_x,
+        layout.bottom_panel.1 + 8,
         1,
         DARK,
         &status,
-        TELEMETRY_RIGHT,
+        layout.telemetry_right,
     );
     let telemetry = telemetry_line(snapshot);
     draw_text(
         &mut pixels,
         width,
         height,
-        TELEMETRY_X,
-        457,
+        layout.telemetry_x,
+        layout.bottom_panel.1 + 21,
         1,
         DARK,
         &telemetry,
-        TELEMETRY_RIGHT,
+        layout.telemetry_right,
     );
     let hw_text: String = snapshot.hardware_status.chars().take(110).collect();
     draw_text(
         &mut pixels,
         width,
         height,
-        TELEMETRY_X,
-        470,
+        layout.telemetry_x,
+        layout.bottom_panel.1 + 34,
         1,
         NAVY,
         &hw_text,
-        TELEMETRY_RIGHT,
+        layout.telemetry_right,
     );
     let canvas_info = match snapshot.view_mode {
         ViewMode::Nodos => format!(
@@ -1468,23 +1602,23 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
         &mut pixels,
         width,
         height,
-        TELEMETRY_X,
-        483,
+        layout.telemetry_x,
+        layout.bottom_panel.1 + 47,
         1,
         DARK,
         &canvas_info,
-        TELEMETRY_RIGHT,
+        layout.telemetry_right,
     );
     draw_text(
         &mut pixels,
         width,
         height,
-        TELEMETRY_X,
-        496,
+        layout.telemetry_x,
+        layout.bottom_panel.1 + 60,
         1,
         SHADOW,
         "F1 GUARDAR F2 TRAMA F3 RUIDO F4 MOCK F5 GRABAR TAB/F6 VISTA 1/2 LIENZO ESC SALIR",
-        TELEMETRY_RIGHT,
+        layout.telemetry_right,
     );
 
     // Classic Bayer 4x4 dither and noise pass over flat panel faces. The
@@ -1492,11 +1626,15 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
     // matrix so both toggles stay visible independently.
     if snapshot.chrome.dither_enabled || snapshot.chrome.noise_enabled {
         let chrome: ChromeState = snapshot.chrome;
-        for (x, y) in (16..944)
+        let x_start = layout.frame.0 + 8;
+        let x_end = layout.right() - 8;
+        let y_start = layout.chrome_hint_y;
+        let y_end = (layout.bottom_panel.1 - 8).min(height as i32);
+        for (x, y) in (x_start..x_end)
             .step_by(4)
-            .flat_map(|x| (88..508).step_by(4).map(move |y| (x, y)))
+            .flat_map(|x| (y_start..y_end).step_by(4).map(move |y| (x, y)))
         {
-            let offset = y * width + x;
+            let offset = y as usize * width + x as usize;
             if pixels[offset] != FACE {
                 continue;
             }
@@ -1512,15 +1650,23 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
 
     // Config modal is drawn last so its hit regions win over the base UI.
     if let Some(config) = snapshot.config {
-        draw_config_modal(&mut pixels, width, height, snapshot, &config, &mut regions);
+        draw_config_modal(
+            &mut pixels,
+            width,
+            height,
+            &layout,
+            snapshot,
+            &config,
+            &mut regions,
+        );
     }
 
     let graph_panel = if snapshot.view_mode == ViewMode::Nodos {
         Rect::new(
-            f64::from(GRAPH_ORIGIN.0),
-            f64::from(GRAPH_ORIGIN.1),
-            f64::from(GRAPH_PANEL_W),
-            f64::from(GRAPH_PANEL_H),
+            f64::from(layout.graph_origin.0),
+            f64::from(layout.graph_origin.1),
+            f64::from(layout.graph_panel_w),
+            f64::from(layout.graph_panel_h),
         )
     } else {
         Rect::default()
@@ -1537,6 +1683,7 @@ pub(crate) fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
             .node_inspector
             .as_ref()
             .map(|inspector| inspector.node),
+        window: (width as i32, height as i32),
     };
     RenderedUi { pixels, hitmap }
 }
@@ -1612,7 +1759,12 @@ fn node_visible(node: &GraphNode, graph: &liucast_graph::Graph) -> bool {
 
 /// Screen bounds of a subgraph frame in graph-local coordinates (top padding
 /// leaves room for the title and the collapse button).
-fn subgraph_bounds(graph: &liucast_graph::Graph, id: u32) -> Option<(i32, i32, i32, i32)> {
+fn subgraph_bounds(
+    graph: &liucast_graph::Graph,
+    id: u32,
+    panel_w: i32,
+    panel_h: i32,
+) -> Option<(i32, i32, i32, i32)> {
     let mut min_x = i32::MAX;
     let mut min_y = i32::MAX;
     let mut max_x = i32::MIN;
@@ -1633,8 +1785,8 @@ fn subgraph_bounds(graph: &liucast_graph::Graph, id: u32) -> Option<(i32, i32, i
     let top = 16;
     let x = (min_x - pad).max(0);
     let y = (min_y - top).max(0);
-    let right = (max_x + pad).min(GRAPH_PANEL_W);
-    let bottom = (max_y + pad).min(GRAPH_PANEL_H);
+    let right = (max_x + pad).min(panel_w);
+    let bottom = (max_y + pad).min(panel_h);
     Some((x, y, (right - x).max(24), (bottom - y).max(24)))
 }
 
@@ -1689,6 +1841,7 @@ fn draw_modules_panel(
     pixels: &mut [u32],
     width: usize,
     height: usize,
+    layout: &Layout,
     snapshot: &UiSnapshot,
     regions: &mut Vec<HotRegion>,
 ) {
@@ -1696,26 +1849,36 @@ fn draw_modules_panel(
         pixels,
         width,
         height,
-        RIGHT_PANEL.0,
-        RIGHT_PANEL.1,
-        RIGHT_PANEL.2,
-        RIGHT_PANEL.3,
+        layout.right_panel.0,
+        layout.right_panel.1,
+        layout.right_panel.2,
+        layout.right_panel.3,
         FACE,
     );
-    draw_text(pixels, width, height, 804, 97, 1, NAVY, "SALIDAS", 944);
+    let (mx, my, mw, mh) = layout.module;
+    let panel_right = layout.right_panel.0 + layout.right_panel.2 - 8;
+    draw_text(
+        pixels,
+        width,
+        height,
+        mx,
+        layout.right_panel.1 + 5,
+        1,
+        NAVY,
+        "SALIDAS",
+        panel_right,
+    );
     for (index, module) in snapshot.modules.iter().enumerate() {
-        let x = MODULE_X;
-        let y = MODULE_Y + index as i32 * MODULE_STEP;
-        bevel(pixels, width, height, x, y, MODULE_W, MODULE_H, SOFT);
+        let x = mx;
+        let y = my + index as i32 * layout.module_step;
+        if y + mh > layout.right_panel.1 + layout.right_panel.3 - 4 {
+            break;
+        }
+        bevel(pixels, width, height, x, y, mw, mh, SOFT);
         // Card-wide region first: the CFG/toggle buttons pushed afterwards win
         // hit testing because `HitMap::hit` scans regions in reverse.
         regions.push(HotRegion {
-            rect: Rect::new(
-                f64::from(x),
-                f64::from(y),
-                f64::from(MODULE_W),
-                f64::from(MODULE_H),
-            ),
+            rect: Rect::new(f64::from(x), f64::from(y), f64::from(mw), f64::from(mh)),
             hit: UiHit::SelectModule(module.kind),
         });
         let name = module_label(module.kind);
@@ -1728,13 +1891,13 @@ fn draw_modules_panel(
             2,
             DARK,
             name,
-            x + MODULE_W - 34,
+            x + mw - 34,
         );
         small_button(
             pixels,
             width,
             height,
-            (x + MODULE_W - 30, y + 4, 26, 14),
+            (x + mw - 30, y + 4, 26, 14),
             "CFG",
             false,
             FACE,
@@ -1790,7 +1953,7 @@ fn draw_modules_panel(
                 1,
                 SHADOW,
                 &detail,
-                x + MODULE_W - 6,
+                x + mw - 6,
             );
         }
     }
@@ -1799,12 +1962,12 @@ fn draw_modules_panel(
             pixels,
             width,
             height,
-            808,
-            116,
+            mx + 4,
+            my,
             1,
             SHADOW,
             "sin modulos",
-            940,
+            panel_right,
         );
     }
 }
@@ -1815,6 +1978,7 @@ fn draw_node_inspector(
     pixels: &mut [u32],
     width: usize,
     height: usize,
+    layout: &Layout,
     snapshot: &UiSnapshot,
     inspector: &NodeInspector,
     regions: &mut Vec<HotRegion>,
@@ -1823,24 +1987,39 @@ fn draw_node_inspector(
         pixels,
         width,
         height,
-        RIGHT_PANEL.0,
-        RIGHT_PANEL.1,
-        RIGHT_PANEL.2,
-        RIGHT_PANEL.3,
+        layout.right_panel.0,
+        layout.right_panel.1,
+        layout.right_panel.2,
+        layout.right_panel.3,
         FACE,
     );
-    draw_text(pixels, width, height, 804, 97, 1, NAVY, "INSPECTOR", 940);
+    let x = layout.module.0;
+    let w = layout.module.2;
+    let panel_right = layout.right_panel.0 + layout.right_panel.2 - 8;
+    let panel_bottom = layout.right_panel.1 + layout.right_panel.3 - 4;
+    let top = layout.right_panel.1;
+    draw_text(
+        pixels,
+        width,
+        height,
+        x,
+        top + 5,
+        1,
+        NAVY,
+        "INSPECTOR",
+        panel_right,
+    );
     let title = format!("{} {}", inspector.node, inspector.title);
     draw_text(
         pixels,
         width,
         height,
-        804,
-        109,
+        x,
+        top + 17,
         1,
         DARK,
-        &clip_line(&title, 21),
-        936,
+        &clip_line(&title, ((w - 6) / 6) as usize),
+        panel_right,
     );
     let (availability_text, availability_color) = match inspector.availability {
         NodeAvailability::Live => (inspector.availability.label_es(), GREEN),
@@ -1852,12 +2031,12 @@ fn draw_node_inspector(
         pixels,
         width,
         height,
-        804,
-        120,
+        x,
+        top + 28,
         1,
         availability_color,
-        &clip_line(&kind_line, 21),
-        936,
+        &clip_line(&kind_line, ((w - 6) / 6) as usize),
+        panel_right,
     );
     if let Some(state) = &inspector.state_label {
         let color = if state.contains("EN VIVO") || state.contains("LOCAL") {
@@ -1872,20 +2051,20 @@ fn draw_node_inspector(
             pixels,
             width,
             height,
-            804,
-            131,
+            x,
+            top + 39,
             1,
             color,
-            &clip_line(&line, 21),
-            936,
+            &clip_line(&line, ((w - 6) / 6) as usize),
+            panel_right,
         );
     }
     let params = &inspector.params;
-    let mut y = 150;
+    let mut y = top + 58;
     for control in &inspector.controls {
         match control {
             InspectorControl::Crop | InspectorControl::Scale | InspectorControl::Gain => {
-                if y + 16 > RIGHT_PANEL.1 + RIGHT_PANEL.3 - 4 {
+                if y + 16 > panel_bottom {
                     break;
                 }
                 let label = match control {
@@ -1898,12 +2077,12 @@ fn draw_node_inspector(
                     InspectorControl::Gain => format!("GAN {}dB", params.gain_db),
                     _ => String::new(),
                 };
-                draw_text(pixels, width, height, 804, y + 3, 1, DARK, &label, 882);
+                draw_text(pixels, width, height, x, y + 3, 1, DARK, &label, x + 78);
                 small_button(
                     pixels,
                     width,
                     height,
-                    (886, y, 20, 14),
+                    (x + 82, y, 20, 14),
                     "-",
                     false,
                     FACE,
@@ -1915,7 +2094,7 @@ fn draw_node_inspector(
                     pixels,
                     width,
                     height,
-                    (910, y, 20, 14),
+                    (x + 106, y, 20, 14),
                     "+",
                     false,
                     FACE,
@@ -1926,15 +2105,15 @@ fn draw_node_inspector(
                 y += 20;
             }
             InspectorControl::Mute => {
-                if y + 16 > RIGHT_PANEL.1 + RIGHT_PANEL.3 - 4 {
+                if y + 16 > panel_bottom {
                     break;
                 }
-                draw_text(pixels, width, height, 804, y + 3, 1, DARK, "SONIDO", 882);
+                draw_text(pixels, width, height, x, y + 3, 1, DARK, "SONIDO", x + 78);
                 small_button(
                     pixels,
                     width,
                     height,
-                    (886, y, 44, 14),
+                    (x + 82, y, 44, 14),
                     if params.mute { "MUTE SI" } else { "MUTE NO" },
                     params.mute,
                     if params.mute { RED } else { FACE },
@@ -1945,14 +2124,14 @@ fn draw_node_inspector(
                 y += 20;
             }
             InspectorControl::Mock => {
-                if y + 16 > RIGHT_PANEL.1 + RIGHT_PANEL.3 - 4 {
+                if y + 16 > panel_bottom {
                     break;
                 }
                 small_button(
                     pixels,
                     width,
                     height,
-                    (804, y, 84, 14),
+                    (x, y, 84, 14),
                     if params.mock { "MOCK SI" } else { "MOCK NO" },
                     params.mock,
                     if params.mock { GREEN } else { FACE },
@@ -1963,7 +2142,7 @@ fn draw_node_inspector(
                 y += 20;
             }
             InspectorControl::Text | InspectorControl::Ingest => {
-                if y + 28 > RIGHT_PANEL.1 + RIGHT_PANEL.3 - 4 {
+                if y + 28 > panel_bottom {
                     break;
                 }
                 let (caption, value) = if *control == InspectorControl::Text {
@@ -1971,8 +2150,8 @@ fn draw_node_inspector(
                 } else {
                     ("DESTINO:", params.ingest.as_str())
                 };
-                draw_text(pixels, width, height, 804, y, 1, DARK, caption, 936);
-                let field = (804, y + 10, 132, 14);
+                draw_text(pixels, width, height, x, y, 1, DARK, caption, panel_right);
+                let field = (x, y + 10, w, 14);
                 bevel(
                     pixels, width, height, field.0, field.1, field.2, field.3, SOFT,
                 );
@@ -1991,7 +2170,7 @@ fn draw_node_inspector(
                 let shown = if value.is_empty() {
                     "(vacio)".to_string()
                 } else {
-                    clip_line(value, 21)
+                    clip_line(value, ((w - 6) / 6) as usize)
                 };
                 let color = if value.is_empty() { SHADOW } else { DARK };
                 draw_text(
@@ -2020,6 +2199,461 @@ fn draw_node_inspector(
     }
 }
 
+/// Paints the dark canvas frame and its dotted safe-area rectangle.
+fn paint_canvas_frame(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    spec: &CanvasSpec,
+    canvas_screen: Rect,
+) {
+    let cx = canvas_screen.x.round() as i32;
+    let cy = canvas_screen.y.round() as i32;
+    let cw = canvas_screen.width.round() as i32;
+    let ch = canvas_screen.height.round() as i32;
+    rectangle(pixels, width, height, cx, cy, cw, ch, CANVAS_BG);
+    outline(pixels, width, height, cx, cy, cw, ch, SHADOW);
+    paint_canvas_safe_area(pixels, width, height, spec, canvas_screen);
+}
+
+/// Dotted border of the canvas safe area; kept separate from the background
+/// fill so the preview monitor can paint its frame first and the safe-area
+/// guide on top.
+fn paint_canvas_safe_area(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    spec: &CanvasSpec,
+    canvas_screen: Rect,
+) {
+    let cx = canvas_screen.x.round() as i32;
+    let cy = canvas_screen.y.round() as i32;
+    let scale_x = canvas_screen.width / f64::from(spec.width.max(1));
+    let scale_y = canvas_screen.height / f64::from(spec.height.max(1));
+    let safe = spec.safe_rect();
+    let safe_x = cx + (safe.x * scale_x).round() as i32;
+    let safe_y = cy + (safe.y * scale_y).round() as i32;
+    let safe_w = (safe.width * scale_x).round() as i32;
+    let safe_h = (safe.height * scale_y).round() as i32;
+    for (x, y) in dotted_rect(safe_x, safe_y, safe_w, safe_h) {
+        rectangle(pixels, width, height, x, y, 1, 1, SHADOW);
+    }
+}
+
+/// Paints every visible widget of `spec`'s canvas inside `canvas_screen`.
+/// Only the editable monitor publishes hit regions (and the selection
+/// outline + resize grip) so pointer mapping stays unambiguous in dual view.
+#[allow(clippy::too_many_arguments)]
+fn paint_canvas_widgets(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    snapshot: &UiSnapshot,
+    spec: &CanvasSpec,
+    canvas_screen: Rect,
+    editable: bool,
+    regions: &mut Vec<HotRegion>,
+) -> i32 {
+    let cx = canvas_screen.x.round() as i32;
+    let cy = canvas_screen.y.round() as i32;
+    let cw = canvas_screen.width.round() as i32;
+    let _ch = canvas_screen.height.round() as i32;
+    let scale_x = canvas_screen.width / f64::from(spec.width.max(1));
+    let scale_y = canvas_screen.height / f64::from(spec.height.max(1));
+    let mut ordered: Vec<(i32, u64, &Widget)> = snapshot
+        .layout
+        .widgets
+        .iter()
+        .filter(|widget| widget.enabled)
+        .filter_map(|widget| {
+            widget
+                .placement(spec.id)
+                .map(|placement| (placement.z_index, widget.id, widget))
+        })
+        .collect();
+    ordered.sort_by_key(|(z_index, id, _)| (*z_index, *id));
+    let mut drawn_widgets = 0i32;
+    for (_, _, widget) in &ordered {
+        let Some(placement) = widget.placement(spec.id) else {
+            continue;
+        };
+        if !placement.visible {
+            continue;
+        }
+        drawn_widgets += 1;
+        let wx = cx as f64 + placement.rect.x * f64::from(spec.width) * scale_x;
+        let wy = cy as f64 + placement.rect.y * f64::from(spec.height) * scale_y;
+        let ww = (placement.rect.width * f64::from(spec.width) * scale_x).round() as i32;
+        let wh = (placement.rect.height * f64::from(spec.height) * scale_y).round() as i32;
+        let wx = wx.round() as i32;
+        let wy = wy.round() as i32;
+        let ww = ww.max(10);
+        let wh = wh.max(10);
+        let face = if widget_opacity(widget) < 50 {
+            SOFT
+        } else {
+            FACE
+        };
+        bevel(pixels, width, height, wx, wy, ww, wh, face);
+        if !snapshot.recent_events.is_empty()
+            && matches!(
+                widget.kind,
+                WidgetKind::Chat | WidgetKind::Alert | WidgetKind::Donation
+            )
+            && draw_live_preview(
+                pixels,
+                width,
+                height,
+                widget,
+                wx,
+                wy,
+                ww,
+                wh,
+                &snapshot.recent_events,
+            )
+        {
+            // Real live events were painted.
+        } else if snapshot.mock_enabled {
+            draw_mock_preview(pixels, width, height, widget, wx, wy, ww, wh);
+        }
+        let label = format!("{} {}", widget_label(widget.kind), widget.id);
+        draw_text(
+            pixels,
+            width,
+            height,
+            wx + 4,
+            wy + 4,
+            1,
+            DARK,
+            &label,
+            wx + ww - 3,
+        );
+        if placement.locked {
+            rectangle(pixels, width, height, wx + ww - 10, wy + 4, 6, 8, RED);
+            rectangle(pixels, width, height, wx + ww - 9, wy + 5, 4, 2, LIGHT);
+        }
+        if !editable {
+            continue;
+        }
+        regions.push(HotRegion {
+            rect: Rect::new(f64::from(wx), f64::from(wy), f64::from(ww), f64::from(wh)),
+            hit: UiHit::Widget { id: widget.id },
+        });
+        if snapshot.selected_widget == Some(widget.id) {
+            outline(pixels, width, height, wx, wy, ww, wh, NAVY);
+            if ww >= 22 && wh >= 22 {
+                let gx = wx + ww - 12;
+                let gy = wy + wh - 12;
+                rectangle(pixels, width, height, gx, gy, 10, 10, NAVY);
+                rectangle(pixels, width, height, gx, gy, 10, 1, LIGHT);
+                rectangle(pixels, width, height, gx, gy, 1, 10, LIGHT);
+                rectangle(pixels, width, height, gx, gy + 9, 10, 1, DARK);
+                rectangle(pixels, width, height, gx + 9, gy, 1, 10, DARK);
+                regions.push(HotRegion {
+                    rect: Rect::new(f64::from(gx - 2), f64::from(gy - 2), 14.0, 14.0),
+                    hit: UiHit::Grip { id: widget.id },
+                });
+            }
+        }
+    }
+    if editable {
+        if snapshot.layout.widgets.is_empty() {
+            draw_text(
+                pixels,
+                width,
+                height,
+                cx + 8,
+                cy + 8,
+                1,
+                0x00a0_a8b0,
+                "ANADE WIDGETS DESDE LA IZQUIERDA",
+                cx + cw - 8,
+            );
+        } else if drawn_widgets == 0 {
+            draw_text(
+                pixels,
+                width,
+                height,
+                cx + 8,
+                cy + 8,
+                1,
+                0x00a0_a8b0,
+                "CAPAS OCULTAS EN ESTE LIENZO",
+                cx + cw - 8,
+            );
+        }
+    }
+    drawn_widgets
+}
+
+/// Live preview monitor fed by the last frame published by the pipeline (or a
+/// clearly labelled mock pattern / "SIN SENAL" placeholder).
+fn draw_preview_monitor(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    rect: Rect,
+    slot: &PreviewSlot,
+    mock_enabled: bool,
+) {
+    let rx = rect.x.round() as i32;
+    let ry = rect.y.round() as i32;
+    let rw = rect.width.round() as i32;
+    let rh = rect.height.round() as i32;
+    if rw <= 0 || rh <= 0 {
+        return;
+    }
+    // TODO(opt-hw): zero-copy DMA-BUF / VA-API surface import into the
+    // monitor, dirty-rect uploads and SIMD nearest/bilinear downscale instead
+    // of a scalar per-pixel blit.
+    if slot.is_real() && slot.width > 0 && slot.height > 0 {
+        let src_w = i64::from(slot.width);
+        let src_h = i64::from(slot.height);
+        for row in 0..rh {
+            let src_y = (i64::from(row) * src_h / i64::from(rh)).clamp(0, src_h - 1) as u32;
+            for column in 0..rw {
+                let src_x = (i64::from(column) * src_w / i64::from(rw)).clamp(0, src_w - 1) as u32;
+                if let Some(color) = slot.pixel_at(src_x, src_y) {
+                    rectangle(pixels, width, height, rx + column, ry + row, 1, 1, color);
+                }
+            }
+        }
+        return;
+    }
+    if mock_enabled {
+        let chrome = ChromeState {
+            dither_enabled: true,
+            noise_enabled: false,
+            noise_seed: 1,
+        };
+        let mut cell_y = 0u32;
+        let mut y = ry + 1;
+        while y < ry + rh - 1 {
+            let mut cell_x = 0u32;
+            let mut x = rx + 1;
+            while x < rx + rw - 1 {
+                if chrome.dither_at(cell_x, cell_y) && ((x + y) / 4) % 2 == 0 {
+                    rectangle(pixels, width, height, x, y, 4, 4, 0x0024_2c34);
+                }
+                x += 8;
+                cell_x += 1;
+            }
+            y += 4;
+            cell_y += 1;
+        }
+        return;
+    }
+    centered_text(
+        pixels,
+        width,
+        height,
+        (rx, ry - 6, rw, rh),
+        1,
+        MOCK_TEXT,
+        "SIN SENAL",
+    );
+    centered_text(
+        pixels,
+        width,
+        height,
+        (rx, ry + 6, rw, rh),
+        1,
+        SHADOW,
+        "ESPERANDO CAPTURA",
+    );
+}
+
+/// Draws the source badge of a monitor in its top-left corner.
+fn draw_preview_badge(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    rect: Rect,
+    slot: &PreviewSlot,
+    mock_enabled: bool,
+) {
+    let rx = rect.x.round() as i32;
+    let ry = rect.y.round() as i32;
+    let source = if slot.is_real() {
+        PreviewSource::Real
+    } else if mock_enabled {
+        PreviewSource::Mock
+    } else {
+        PreviewSource::None
+    };
+    let label = source.label_es();
+    let label_w = text_width(label, 1) + 8;
+    rectangle(pixels, width, height, rx + 2, ry + 2, label_w, 11, DARK);
+    draw_text(
+        pixels,
+        width,
+        height,
+        rx + 6,
+        ry + 4,
+        1,
+        MOCK_TEXT,
+        label,
+        rx + 2 + label_w - 2,
+    );
+}
+
+/// One monitor of the dual preview: background, live/mock frame, safe-area
+/// overlay, widgets (editable or read-only) and source badge.
+#[allow(clippy::too_many_arguments)]
+fn paint_monitor(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    snapshot: &UiSnapshot,
+    spec: &CanvasSpec,
+    screen: Rect,
+    editable: bool,
+    regions: &mut Vec<HotRegion>,
+) {
+    let cx = screen.x.round() as i32;
+    let cy = screen.y.round() as i32;
+    let cw = screen.width.round() as i32;
+    let ch = screen.height.round() as i32;
+    rectangle(pixels, width, height, cx, cy, cw, ch, CANVAS_BG);
+    outline(pixels, width, height, cx, cy, cw, ch, SHADOW);
+    let slot = snapshot.preview.slot(spec.id);
+    draw_preview_monitor(pixels, width, height, screen, slot, snapshot.mock_enabled);
+    paint_canvas_safe_area(pixels, width, height, spec, screen);
+    paint_canvas_widgets(
+        pixels, width, height, snapshot, spec, screen, editable, regions,
+    );
+    draw_preview_badge(pixels, width, height, screen, slot, snapshot.mock_enabled);
+}
+
+/// Center panel in Rapido: compact single canvas (960x540) or the dual
+/// `PREVIA / PROGRAMA 16:9` + auxiliary `9:16` monitors on wider windows.
+/// Returns the screen rectangle of the editable canvas.
+fn draw_rapido_center(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    layout: &Layout,
+    snapshot: &UiSnapshot,
+    spec: &CanvasSpec,
+    regions: &mut Vec<HotRegion>,
+) -> Rect {
+    let (px, py, pw, ph) = layout.center_panel;
+    bevel(pixels, width, height, px, py, pw, ph, DARK);
+    if !layout.wide {
+        let available = Rect::new(
+            f64::from(px + 8),
+            f64::from(py + 8),
+            f64::from(pw - 16),
+            f64::from(ph - 16),
+        );
+        let canvas_screen = fit_canvas(spec.width, spec.height, available);
+        paint_canvas_frame(pixels, width, height, spec, canvas_screen);
+        paint_canvas_widgets(
+            pixels,
+            width,
+            height,
+            snapshot,
+            spec,
+            canvas_screen,
+            true,
+            regions,
+        );
+        return canvas_screen;
+    }
+    let inner_x = px + 8;
+    let inner_y = py + 8;
+    let inner_w = (pw - 16).max(120);
+    let inner_h = (ph - 16).max(80);
+    let label_h = 13;
+    let gap = 8;
+    let portrait_w = ((inner_w * 30) / 100).clamp(120, 320).min(inner_w / 2);
+    let landscape_w = (inner_w - portrait_w - gap).max(80);
+    let view_y = inner_y + label_h;
+    let view_h = (inner_h - label_h).max(40);
+    let landscape_canvas = snapshot
+        .canvases
+        .iter()
+        .find(|canvas| canvas.id == CANVAS_LANDSCAPE)
+        .cloned()
+        .unwrap_or_else(|| CanvasSpec::landscape_1080p(CANVAS_LANDSCAPE));
+    let portrait_canvas = snapshot
+        .canvases
+        .iter()
+        .find(|canvas| canvas.id == CANVAS_PORTRAIT)
+        .cloned()
+        .unwrap_or_else(|| CanvasSpec::portrait_1080x1920(CANVAS_PORTRAIT));
+    let landscape_area = Rect::new(
+        f64::from(inner_x),
+        f64::from(view_y),
+        f64::from(landscape_w),
+        f64::from(view_h),
+    );
+    let portrait_area = Rect::new(
+        f64::from(inner_x + landscape_w + gap),
+        f64::from(view_y),
+        f64::from(portrait_w),
+        f64::from(view_h),
+    );
+    let landscape_screen = fit_canvas(
+        landscape_canvas.width,
+        landscape_canvas.height,
+        landscape_area,
+    );
+    let portrait_screen = fit_canvas(portrait_canvas.width, portrait_canvas.height, portrait_area);
+    draw_text(
+        pixels,
+        width,
+        height,
+        inner_x + 2,
+        inner_y,
+        1,
+        MOCK_TEXT,
+        "PREVIA 16:9",
+        inner_x + landscape_w - 2,
+    );
+    draw_text(
+        pixels,
+        width,
+        height,
+        inner_x + landscape_w + gap + 2,
+        inner_y,
+        1,
+        MOCK_TEXT,
+        if snapshot.active_canvas == CANVAS_PORTRAIT {
+            "PROGRAMA 9:16"
+        } else {
+            "PREVIA 9:16"
+        },
+        inner_x + inner_w,
+    );
+    let landscape_editable = snapshot.active_canvas != CANVAS_PORTRAIT;
+    paint_monitor(
+        pixels,
+        width,
+        height,
+        snapshot,
+        &landscape_canvas,
+        landscape_screen,
+        landscape_editable,
+        regions,
+    );
+    paint_monitor(
+        pixels,
+        width,
+        height,
+        snapshot,
+        &portrait_canvas,
+        portrait_screen,
+        !landscape_editable,
+        regions,
+    );
+    if landscape_editable {
+        landscape_screen
+    } else {
+        portrait_screen
+    }
+}
+
 /// Node-graph view (mode Nodos): dark canvas with typed ports, orthogonal
 /// wires, collapsible subgraph frames, palette/search header, grid snap and
 /// bitmap thumbnails on each node.
@@ -2027,26 +2661,30 @@ fn draw_graph_panel(
     pixels: &mut [u32],
     width: usize,
     height: usize,
+    layout: &Layout,
     snapshot: &UiSnapshot,
     regions: &mut Vec<HotRegion>,
     graph_nodes: &mut Vec<(u64, i32, i32)>,
 ) {
     let graph = &snapshot.graph;
+    let (gx, gy) = layout.graph_origin;
+    let panel_w = layout.graph_panel_w;
+    let panel_h = layout.graph_panel_h;
     bevel(
         pixels,
         width,
         height,
-        CENTER_PANEL.0,
-        CENTER_PANEL.1,
-        CENTER_PANEL.2,
-        CENTER_PANEL.3,
+        layout.center_panel.0,
+        layout.center_panel.1,
+        layout.center_panel.2,
+        layout.center_panel.3,
         FACE,
     );
     small_button(
         pixels,
         width,
         height,
-        GRAPH_PRESET_BUTTON,
+        layout.graph_preset,
         "PRESET 1 MIN",
         false,
         FACE,
@@ -2055,7 +2693,7 @@ fn draw_graph_panel(
         UiHit::GraphPreset,
     );
     // Palette category filters and search field occupy the header row.
-    for (category, rect) in GRAPH_CAT_BUTTONS {
+    for (category, rect) in layout.graph_cats {
         let active = snapshot.palette_category == category && snapshot.palette_open;
         small_button(
             pixels,
@@ -2070,7 +2708,7 @@ fn draw_graph_panel(
             UiHit::GraphPaletteCategory(category),
         );
     }
-    let search = GRAPH_SEARCH_RECT;
+    let search = layout.graph_search;
     bevel(
         pixels, width, height, search.0, search.1, search.2, search.3, SOFT,
     );
@@ -2084,6 +2722,7 @@ fn draw_graph_panel(
     } else {
         DARK
     };
+    let search_chars = ((search.2 - 10) / 6).max(4) as usize;
     draw_text(
         pixels,
         width,
@@ -2092,7 +2731,7 @@ fn draw_graph_panel(
         search.1 + 4,
         1,
         search_color,
-        &clip_line(&search_text, 43),
+        &clip_line(&search_text, search_chars),
         search.0 + search.2 - 2,
     );
     regions.push(HotRegion {
@@ -2105,29 +2744,11 @@ fn draw_graph_panel(
         hit: UiHit::GraphSearch,
     });
 
-    rectangle(
-        pixels,
-        width,
-        height,
-        GRAPH_ORIGIN.0,
-        GRAPH_ORIGIN.1,
-        GRAPH_PANEL_W,
-        GRAPH_PANEL_H,
-        CANVAS_BG,
-    );
-    outline(
-        pixels,
-        width,
-        height,
-        GRAPH_ORIGIN.0,
-        GRAPH_ORIGIN.1,
-        GRAPH_PANEL_W,
-        GRAPH_PANEL_H,
-        SHADOW,
-    );
+    rectangle(pixels, width, height, gx, gy, panel_w, panel_h, CANVAS_BG);
+    outline(pixels, width, height, gx, gy, panel_w, panel_h, SHADOW);
     // Faint 24px grid so node dragging has a visible reference.
-    for grid_y in (GRAPH_ORIGIN.1 + 12..GRAPH_ORIGIN.1 + GRAPH_PANEL_H - 2).step_by(24) {
-        for grid_x in (GRAPH_ORIGIN.0 + 12..GRAPH_ORIGIN.0 + GRAPH_PANEL_W - 2).step_by(24) {
+    for grid_y in (gy + 12..gy + panel_h - 2).step_by(24) {
+        for grid_x in (gx + 12..gx + panel_w - 2).step_by(24) {
             rectangle(pixels, width, height, grid_x, grid_y, 1, 1, 0x002a_343e);
         }
     }
@@ -2137,7 +2758,7 @@ fn draw_graph_panel(
         pixels,
         width,
         height,
-        GRAPH_SNAP_BUTTON,
+        layout.graph_snap,
         if snapshot.snap_enabled {
             "SNAP SI"
         } else {
@@ -2155,21 +2776,22 @@ fn draw_graph_panel(
             pixels,
             width,
             height,
-            GRAPH_ORIGIN.0 + 10,
-            GRAPH_ORIGIN.1 + 10,
+            gx + 10,
+            gy + 10,
             1,
             MOCK_TEXT,
             "GRAFO VACIO - PULSA PRESET 1 MIN",
-            GRAPH_ORIGIN.0 + GRAPH_PANEL_W - 10,
+            gx + panel_w - 10,
         );
     } else {
         // Subgraph frames and titles (drawn under wires and nodes).
         for subgraph in &graph.subgraphs {
-            let Some((bx, by, bw, bh)) = subgraph_bounds(graph, subgraph.id) else {
+            let Some((bx, by, bw, bh)) = subgraph_bounds(graph, subgraph.id, panel_w, panel_h)
+            else {
                 continue;
             };
-            let sx = GRAPH_ORIGIN.0 + bx;
-            let sy = GRAPH_ORIGIN.1 + by;
+            let sx = gx + bx;
+            let sy = gy + by;
             for (x, y) in dotted_rect(sx, sy, bw, bh) {
                 rectangle(pixels, width, height, x, y, 1, 1, 0x0078_8894);
             }
@@ -2211,10 +2833,10 @@ fn draw_graph_panel(
                 pixels,
                 width,
                 height,
-                GRAPH_ORIGIN.0 + ox + 2,
-                GRAPH_ORIGIN.1 + oy + 2,
-                GRAPH_ORIGIN.0 + ix + 2,
-                GRAPH_ORIGIN.1 + iy + 2,
+                gx + ox + 2,
+                gy + oy + 2,
+                gx + ix + 2,
+                gy + iy + 2,
                 port_kind_color(kind),
             );
         }
@@ -2225,8 +2847,8 @@ fn draw_graph_panel(
             if !node_visible(node, graph) {
                 continue;
             }
-            let nx = GRAPH_ORIGIN.0 + node.x;
-            let ny = GRAPH_ORIGIN.1 + node.y;
+            let nx = gx + node.x;
+            let ny = gy + node.y;
             graph_nodes.push((node.id, node.x, node.y));
             let selected = snapshot.selected_nodes.contains(&node.id)
                 || snapshot.selected_node == Some(node.id);
@@ -2266,6 +2888,11 @@ fn draw_graph_panel(
                 &clip_line(node_kind_short(node.kind), 12),
                 nx + 80,
             );
+            let cached = snapshot
+                .node_thumbnails
+                .iter()
+                .find(|(id, _)| *id == node.id)
+                .map(|(_, thumbnail)| thumbnail);
             draw_node_thumbnail(
                 pixels,
                 width,
@@ -2274,6 +2901,7 @@ fn draw_graph_panel(
                 nx + NODE_WIDTH - 22,
                 ny + 2,
                 availability,
+                cached,
             );
             let (label, color) = match availability {
                 NodeAvailability::Live => (availability.label_es(), GREEN),
@@ -2334,8 +2962,8 @@ fn draw_graph_panel(
                     .get(usize::from(port))
                     .map(|spec| spec.kind)
                     .unwrap_or(PortKind::Video);
-                let sx = GRAPH_ORIGIN.0 + px;
-                let sy = GRAPH_ORIGIN.1 + py;
+                let sx = gx + px;
+                let sy = gy + py;
                 rectangle(pixels, width, height, sx, sy, 5, 5, port_kind_color(kind));
                 if graph.input_source(node.id, port).is_some() {
                     outline(pixels, width, height, sx - 1, sy - 1, 7, 7, LIGHT);
@@ -2357,8 +2985,8 @@ fn draw_graph_panel(
                     .get(usize::from(port))
                     .map(|spec| spec.kind)
                     .unwrap_or(PortKind::Video);
-                let sx = GRAPH_ORIGIN.0 + px;
-                let sy = GRAPH_ORIGIN.1 + py;
+                let sx = gx + px;
+                let sy = gy + py;
                 rectangle(pixels, width, height, sx, sy, 5, 5, port_kind_color(kind));
                 let pending = snapshot.link_source == Some((node.id, port, true));
                 if pending {
@@ -2377,11 +3005,12 @@ fn draw_graph_panel(
         // Collapse/expand buttons sit on top so they stay clickable even if a
         // draggable node overlaps the frame corner.
         for subgraph in &graph.subgraphs {
-            let Some((bx, by, bw, _)) = subgraph_bounds(graph, subgraph.id) else {
+            let Some((bx, by, bw, _)) = subgraph_bounds(graph, subgraph.id, panel_w, panel_h)
+            else {
                 continue;
             };
             let bx = bx + bw - 20;
-            let rect = (GRAPH_ORIGIN.0 + bx, GRAPH_ORIGIN.1 + by + 2, 18, 10);
+            let rect = (gx + bx, gy + by + 2, 18, 10);
             small_button(
                 pixels,
                 width,
@@ -2405,8 +3034,8 @@ fn draw_graph_panel(
         let min_y = y0.min(y1);
         let max_y = y0.max(y1);
         for (x, y) in dotted_rect(
-            GRAPH_ORIGIN.0 + min_x,
-            GRAPH_ORIGIN.1 + min_y,
+            gx + min_x,
+            gy + min_y,
             (max_x - min_x).max(1),
             (max_y - min_y).max(1),
         ) {
@@ -2421,20 +3050,20 @@ fn draw_graph_panel(
         pixels,
         width,
         height,
-        GRAPH_ORIGIN.0 + 6,
-        GRAPH_ORIGIN.1 + GRAPH_PANEL_H - 10,
+        gx + 6,
+        gy + panel_h - 10,
         1,
         status_color,
-        &clip_line(&snapshot.graph_status, 78),
-        GRAPH_ORIGIN.0 + GRAPH_PANEL_W - 6,
+        &clip_line(&snapshot.graph_status, ((panel_w - 12) / 6).max(8) as usize),
+        gx + panel_w - 6,
     );
 
     // Palette results overlay, drawn last so its rows win hit testing.
     if snapshot.palette_open {
         let rows = snapshot.palette_results.len().min(8);
-        let overlay_x = GRAPH_SEARCH_RECT.0;
-        let overlay_y = GRAPH_SEARCH_RECT.1 + GRAPH_SEARCH_RECT.3 + 2;
-        let overlay_w = GRAPH_SEARCH_RECT.2;
+        let overlay_x = search.0;
+        let overlay_y = search.1 + search.3 + 2;
+        let overlay_w = search.2;
         let overlay_h = if rows == 0 { 16 } else { rows as i32 * 13 + 4 };
         bevel(
             pixels, width, height, overlay_x, overlay_y, overlay_w, overlay_h, SOFT,
@@ -2452,6 +3081,7 @@ fn draw_graph_panel(
                 overlay_x + overlay_w - 4,
             );
         }
+        let row_chars = ((overlay_w - 12) / 6).max(4) as usize;
         for (index, kind) in snapshot.palette_results.iter().take(rows).enumerate() {
             let row_y = overlay_y + 2 + index as i32 * 13;
             let line = format!("{} {}", kind.label_es(), kind.type_name());
@@ -2463,7 +3093,7 @@ fn draw_graph_panel(
                 row_y + 2,
                 1,
                 DARK,
-                &clip_line(&line, 43),
+                &clip_line(&line, row_chars),
                 overlay_x + overlay_w - 4,
             );
             regions.push(HotRegion {
@@ -2490,7 +3120,32 @@ fn draw_node_thumbnail(
     x: i32,
     y: i32,
     availability: NodeAvailability,
+    cached: Option<&NodeThumbnail>,
 ) {
+    if let Some(thumbnail) = cached {
+        let tw = thumbnail.width as i32;
+        let th = thumbnail.height as i32;
+        for row in 0..th {
+            for column in 0..tw {
+                rectangle(
+                    pixels,
+                    width,
+                    height,
+                    x + column,
+                    y + row,
+                    1,
+                    1,
+                    thumbnail
+                        .pixel_at(column as u32, row as u32)
+                        .unwrap_or_else(|| {
+                            thumbnail.pixels
+                                [(row as usize) * (thumbnail.width as usize) + column as usize]
+                        }),
+                );
+            }
+        }
+        return;
+    }
     match kind {
         NodeKind::Capture(CaptureNodeKind::AlsaAudio) | NodeKind::Filter(FilterKind::AudioMix) => {
             rectangle(pixels, width, height, x + 1, y + 4, 2, 5, GREEN);
@@ -2926,11 +3581,12 @@ fn draw_config_modal(
     pixels: &mut [u32],
     width: usize,
     height: usize,
+    layout: &Layout,
     snapshot: &UiSnapshot,
     config: &ConfigState,
     regions: &mut Vec<HotRegion>,
 ) {
-    let (mx, my, mw, mh) = MODAL_RECT;
+    let (mx, my, mw, mh) = layout.modal;
     bevel(pixels, width, height, mx, my, mw, mh, FACE);
     rectangle(pixels, width, height, mx + 2, my + 2, mw - 4, 18, NAVY);
     let title = match config.target {
@@ -4173,5 +4829,152 @@ mod tests {
             .filter(|y| rendered.pixels[*y as usize * NATIVE_WIDTH + 803] == LIGHT)
             .count();
         assert!(left_edge_light > 10);
+    }
+
+    #[test]
+    fn wide_layout_1280x720_paints_hits_and_monitors() {
+        let mut core = UiCore::default();
+        let rendered = render_ui_sized(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT);
+        assert_eq!(rendered.pixels.len(), WIDE_WIDTH * WIDE_HEIGHT);
+        assert_eq!(rendered.hitmap.window, (1280, 720));
+        let hit = |event: UiHit| -> bool {
+            rendered.hitmap.regions.iter().any(|region| {
+                region.hit == event && {
+                    let cx = (region.rect.x + region.rect.width / 2.0) as i32;
+                    let cy = (region.rect.y + region.rect.height / 2.0) as i32;
+                    rendered.hitmap.hit(cx, cy) == Some(event)
+                }
+            })
+        };
+        assert!(hit(UiHit::Record));
+        assert!(hit(UiHit::Emit));
+        assert!(hit(UiHit::Canvas(1)));
+        assert!(hit(UiHit::Canvas(2)));
+        assert!(hit(UiHit::AddWidget(WidgetKind::Chat)));
+        assert!(hit(UiHit::SelectModule(UiModuleKind::Twitch)));
+
+        // Dual monitors: the central panel holds two CANVAS_BG areas (16:9
+        // wide monitor plus the narrow 9:16 auxiliary view).
+        let center = rendered
+            .hitmap
+            .regions
+            .iter()
+            .find(|region| region.hit == UiHit::Record)
+            .expect("record region");
+        assert!(center.rect.x > 0.0);
+        let bg_count = rendered
+            .pixels
+            .iter()
+            .filter(|pixel| **pixel == CANVAS_BG)
+            .count();
+        assert!(bg_count > 20_000, "dual monitors missing ({bg_count})");
+        assert!(rendered.hitmap.canvas_screen.width > rendered.hitmap.canvas_screen.height);
+
+        // Node view paints the graph panel on wide windows too.
+        core.apply(UiCoreEvent::SetViewMode(ViewMode::Nodos))
+            .unwrap();
+        let rendered = render_ui_sized(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT);
+        assert!(rendered.hitmap.graph_panel.width > 0.0);
+        assert!(rendered.hitmap.graph_panel.height > 0.0);
+    }
+
+    #[test]
+    fn preview_monitor_blits_real_frame_and_labels_mock() {
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::SetDither(false)).unwrap();
+        core.apply(UiCoreEvent::SetNoise(false)).unwrap();
+        core.set_preview_frame(CANVAS_LANDSCAPE, 1, 2, 2, vec![0x00ff_0000; 4])
+            .unwrap();
+        let rendered = render_ui_sized(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT);
+        let red = rendered
+            .pixels
+            .iter()
+            .filter(|pixel| **pixel == 0x00ff_0000)
+            .count();
+        assert!(red > 10_000, "real preview frame not blitted ({red})");
+
+        // Mock and empty states never panic and still paint the monitors.
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::SetMock(true)).unwrap();
+        let rendered = render_ui_sized(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT);
+        assert!(rendered.pixels.contains(&0x0024_2c34));
+        let empty = UiCore::default();
+        let rendered = render_ui_sized(&UiSnapshot::from_core(&empty), WIDE_WIDTH, WIDE_HEIGHT);
+        assert_eq!(rendered.pixels.len(), WIDE_WIDTH * WIDE_HEIGHT);
+    }
+
+    #[test]
+    fn node_thumbnails_override_static_bitmap() {
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::SetViewMode(ViewMode::Nodos))
+            .unwrap();
+        let thumb = NodeThumbnail::new(3, 12, 10, vec![0x0012_3456; 120]).unwrap();
+        assert!(core.set_node_thumbnail(1, thumb));
+        let rendered = render_ui_sized(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT);
+        let panel = rendered.hitmap.graph_panel;
+        let gx = panel.x.round() as i32;
+        let gy = panel.y.round() as i32;
+        // Node 1 (PANTALLA) sits at graph-local (8, 24).
+        let x0 = gx + 8 + NODE_WIDTH - 22;
+        let y0 = gy + 24 + 2;
+        let mut matched = 0usize;
+        for row in 0..10 {
+            for column in 0..12 {
+                let offset = (y0 + row) as usize * WIDE_WIDTH + (x0 + column) as usize;
+                if rendered.pixels[offset] == 0x0012_3456 {
+                    matched += 1;
+                }
+            }
+        }
+        assert_eq!(matched, 120, "cached thumbnail was not blitted");
+    }
+
+    #[test]
+    fn canvas_switch_16_9_and_9_16_updates_editable_monitor() {
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::SelectCanvas(CANVAS_PORTRAIT))
+            .unwrap();
+        let rendered = render_ui_sized(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT);
+        assert!(rendered.hitmap.canvas_screen.height > rendered.hitmap.canvas_screen.width);
+        assert!((rendered.hitmap.canvas_width - 1080.0).abs() < 1.0);
+        assert!((rendered.hitmap.canvas_height - 1920.0).abs() < 1.0);
+        core.apply(UiCoreEvent::SelectCanvas(CANVAS_LANDSCAPE))
+            .unwrap();
+        let rendered = render_ui_sized(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT);
+        assert!(rendered.hitmap.canvas_screen.width > rendered.hitmap.canvas_screen.height);
+    }
+
+    #[test]
+    fn resize_keeps_hitmap_coherent() {
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::SetDither(false)).unwrap();
+        core.apply(UiCoreEvent::SetNoise(false)).unwrap();
+        let plain = UiSnapshot::from_core(&core);
+        for (width, height) in [
+            (MIN_WIDTH, MIN_HEIGHT),
+            (WIDE_WIDTH, WIDE_HEIGHT),
+            (1600, 900),
+            (1920, 1080),
+        ] {
+            let rendered = render_ui_sized(&plain, width, height);
+            assert_eq!(rendered.pixels.len(), width * height);
+            assert_eq!(rendered.hitmap.window, (width as i32, height as i32));
+            let record = rendered
+                .hitmap
+                .regions
+                .iter()
+                .find(|region| region.hit == UiHit::Record)
+                .expect("record button missing");
+            let cx = (record.rect.x + record.rect.width / 2.0) as i32;
+            let cy = (record.rect.y + record.rect.height / 2.0) as i32;
+            assert_eq!(rendered.hitmap.hit(cx, cy), Some(UiHit::Record));
+        }
+        let mut dither = UiCore::default();
+        dither.apply(UiCoreEvent::SetDither(true)).unwrap();
+        dither.apply(UiCoreEvent::SetNoise(false)).unwrap();
+        let one = render_ui_sized(&UiSnapshot::from_core(&dither), WIDE_WIDTH, WIDE_HEIGHT);
+        dither.apply(UiCoreEvent::SetNoise(true)).unwrap();
+        let two = render_ui_sized(&UiSnapshot::from_core(&dither), WIDE_WIDTH, WIDE_HEIGHT);
+        assert_ne!(one.pixels, two.pixels, "noise toggle did not repaint");
     }
 }

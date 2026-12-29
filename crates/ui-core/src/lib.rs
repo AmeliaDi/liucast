@@ -9,7 +9,8 @@ use liucast_control::{ControlError, StudioController, StudioProfile, TelemetrySn
 use liucast_core::{Rect, SceneId, Source, SourceKind};
 use liucast_graph::{
     node_availability, CaptureNodeKind, FilterKind, Graph, NodeAvailability, NodeKind,
-    OutputNodeKind, WidgetNodeKind, GRAPH_MAX_X, GRAPH_MAX_Y, NODE_HEIGHT, NODE_WIDTH,
+    NodeThumbnail, OutputNodeKind, WidgetNodeKind, GRAPH_MAX_X, GRAPH_MAX_Y, NODE_HEIGHT,
+    NODE_WIDTH,
 };
 use liucast_platform::{PlatformKind, PlatformRegistry};
 use liucast_widget::{
@@ -24,6 +25,88 @@ pub use modules::{UiModuleKind, UiModuleState, UiModuleStatus};
 
 pub const CANVAS_LANDSCAPE: CanvasId = 1;
 pub const CANVAS_PORTRAIT: CanvasId = 2;
+
+/// Origin of the bitmap painted in a preview monitor.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PreviewSource {
+    /// No capture running: the renderer paints an explicit "SIN SENAL".
+    #[default]
+    None,
+    /// Synthetic pattern drawn by the renderer (clearly labelled `MOCK`).
+    Mock,
+    /// Last real frame published by the pipeline (`CAPTURA REAL`).
+    Real,
+}
+
+impl PreviewSource {
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::None => "SIN SENAL",
+            Self::Mock => "PREVIA MOCK",
+            Self::Real => "CAPTURA REAL",
+        }
+    }
+}
+
+/// Downscaled frame buffer for one monitor, packed `0x00RRGGBB` row-major.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PreviewSlot {
+    pub source: PreviewSource,
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u32>,
+}
+
+impl PreviewSlot {
+    pub fn is_real(&self) -> bool {
+        self.source == PreviewSource::Real && !self.pixels.is_empty()
+    }
+
+    pub fn pixel_at(&self, x: u32, y: u32) -> Option<u32> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        self.pixels.get((y * self.width + x) as usize).copied()
+    }
+
+    /// Clears the buffer but keeps the allocated capacity.
+    pub fn clear(&mut self) {
+        self.source = PreviewSource::None;
+        self.seq = 0;
+        self.width = 0;
+        self.height = 0;
+        self.pixels.clear();
+    }
+}
+
+/// Dual preview state: the 16:9 program monitor and the 9:16 auxiliary view.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PreviewState {
+    pub landscape: PreviewSlot,
+    pub portrait: PreviewSlot,
+}
+
+impl PreviewState {
+    pub fn slot(&self, canvas: CanvasId) -> &PreviewSlot {
+        match canvas {
+            CANVAS_LANDSCAPE => &self.landscape,
+            CANVAS_PORTRAIT => &self.portrait,
+            _ => &self.landscape,
+        }
+    }
+
+    pub fn slot_mut(&mut self, canvas: CanvasId) -> &mut PreviewSlot {
+        match canvas {
+            CANVAS_PORTRAIT => &mut self.portrait,
+            _ => &mut self.landscape,
+        }
+    }
+}
+
+/// Upper bound on the preview bitmap side to keep snapshots cheap to clone.
+pub const PREVIEW_MAX_WIDTH: u32 = 320;
+pub const PREVIEW_MAX_HEIGHT: u32 = 320;
 
 /// Top-level studio view: the fast single-minute canvas or the node graph.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -543,6 +626,8 @@ pub struct UiCoreSnapshot {
     pub node_inspector: Option<NodeInspector>,
     pub inspector_text_focus: bool,
     pub graph_presets: Vec<&'static str>,
+    pub preview: PreviewState,
+    pub node_thumbnails: Vec<(u64, NodeThumbnail)>,
 }
 
 #[derive(Debug)]
@@ -620,6 +705,8 @@ pub struct UiCore {
     palette_query: String,
     node_params: BTreeMap<u64, NodeParams>,
     inspector_text_focus: bool,
+    preview: PreviewState,
+    node_thumbnails: BTreeMap<u64, NodeThumbnail>,
 }
 
 impl UiCore {
@@ -688,6 +775,8 @@ impl UiCore {
             palette_query: String::new(),
             node_params: BTreeMap::new(),
             inspector_text_focus: false,
+            preview: PreviewState::default(),
+            node_thumbnails: BTreeMap::new(),
         })
     }
 
@@ -750,7 +839,90 @@ impl UiCore {
             node_inspector: self.build_inspector(),
             inspector_text_focus: self.inspector_text_focus,
             graph_presets: liucast_graph::PRESETS.to_vec(),
+            preview: self.preview.clone(),
+            node_thumbnails: self
+                .node_thumbnails
+                .iter()
+                .map(|(node, thumbnail)| (*node, thumbnail.clone()))
+                .collect(),
         }
+    }
+
+    /// Publishes the last real frame for `canvas` (downscaled by the host).
+    /// Out-of-order or malformed frames are rejected; the previous good frame
+    /// stays visible so a dropped preview never black-flashes the monitor.
+    // TODO(opt-hw): snapshots clone the preview Vec on every redraw; the live
+    // UI should share it via a seqlock/double-buffer (Arc swap of a fixed
+    // buffer) so the render thread never copies pixels.
+    pub fn set_preview_frame(
+        &mut self,
+        canvas: CanvasId,
+        seq: u64,
+        width: u32,
+        height: u32,
+        pixels: Vec<u32>,
+    ) -> Result<(), UiCoreError> {
+        if !self.canvases.iter().any(|spec| spec.id == canvas) {
+            return Err(UiCoreError::InvalidState("canvas not found".into()));
+        }
+        if width == 0 || height == 0 || width > PREVIEW_MAX_WIDTH || height > PREVIEW_MAX_HEIGHT {
+            return Err(UiCoreError::InvalidState(
+                "tamano de previa fuera de rango".into(),
+            ));
+        }
+        if pixels.len() != (width as usize) * (height as usize) {
+            return Err(UiCoreError::InvalidState(
+                "buffer de previa no coincide con el tamano".into(),
+            ));
+        }
+        let slot = self.preview.slot_mut(canvas);
+        if slot.is_real() && seq <= slot.seq {
+            return Ok(());
+        }
+        let mut pixels = pixels;
+        std::mem::swap(&mut slot.pixels, &mut pixels);
+        slot.source = PreviewSource::Real;
+        slot.seq = seq;
+        slot.width = width;
+        slot.height = height;
+        Ok(())
+    }
+
+    /// Drops the real frame of `canvas`, returning the monitor to `SIN SENAL`
+    /// (or the labelled mock pattern when `MOCK` is on).
+    pub fn clear_preview(&mut self, canvas: CanvasId) {
+        self.preview.slot_mut(canvas).clear();
+    }
+
+    pub fn preview(&self) -> &PreviewState {
+        &self.preview
+    }
+
+    /// Caches the last bitmap produced by a node of the graph. Unknown nodes
+    /// and stale sequences are ignored.
+    pub fn set_node_thumbnail(&mut self, node: u64, thumbnail: NodeThumbnail) -> bool {
+        if self.graph.node(node).is_none() {
+            return false;
+        }
+        if thumbnail.width == 0
+            || thumbnail.height == 0
+            || thumbnail.width > liucast_graph::THUMBNAIL_WIDTH
+            || thumbnail.height > liucast_graph::THUMBNAIL_HEIGHT
+            || thumbnail.pixels.len() != (thumbnail.width as usize) * (thumbnail.height as usize)
+        {
+            return false;
+        }
+        if let Some(existing) = self.node_thumbnails.get(&node) {
+            if thumbnail.seq < existing.seq {
+                return false;
+            }
+        }
+        self.node_thumbnails.insert(node, thumbnail);
+        true
+    }
+
+    pub fn node_thumbnail(&self, node: u64) -> Option<&NodeThumbnail> {
+        self.node_thumbnails.get(&node)
     }
 
     /// Records the short hardware summary shown in the status bar.
@@ -1473,12 +1645,11 @@ impl UiCore {
     }
 
     /// True when at least one `Live` output is enabled so `[EMITIR]` may act.
+    /// Recording locally never blocks emitting: MKV keeps running in parallel.
     pub fn can_emit(&self) -> bool {
-        !self.recording
-            && self
-                .enabled_modules
-                .iter()
-                .any(|kind| self.module_state(*kind) == Some(UiModuleState::Live))
+        self.enabled_modules
+            .iter()
+            .any(|kind| self.module_state(*kind) == Some(UiModuleState::Live))
     }
 
     pub fn module_state(&self, kind: UiModuleKind) -> Option<UiModuleState> {
@@ -1686,11 +1857,6 @@ impl UiCore {
     /// Asks the host to start external outputs; the host reports back whether
     /// keys existed and the network connection succeeded.
     pub fn request_emit(&mut self) -> Result<UiCoreCommand, UiCoreError> {
-        if self.recording {
-            return Err(UiCoreError::InvalidState(
-                "deten la grabacion antes de emitir".into(),
-            ));
-        }
         if !self.can_emit() {
             return Err(UiCoreError::InvalidState(
                 "sin salidas EN VIVO activadas".into(),
@@ -2524,7 +2690,7 @@ mod tests {
             core.apply(UiCoreEvent::Emit).unwrap(),
             Some(UiCoreCommand::BeginStreaming)
         );
-        // Recording blocks emit; stop/emit state is explicit.
+        // Recording does not block emit: local MKV keeps running in parallel.
         core.apply(UiCoreEvent::ToggleModule(UiModuleKind::Twitch))
             .unwrap();
         assert!(!core.can_emit());
@@ -2534,6 +2700,123 @@ mod tests {
         core.apply(UiCoreEvent::ToggleMute(AudioChannel::Mic))
             .unwrap();
         assert!(!core.snapshot().mic_muted);
+    }
+
+    #[test]
+    fn emit_is_allowed_while_recording_and_preview_defaults_to_no_signal() {
+        let mut core = UiCore::default();
+        let snapshot = core.snapshot();
+        assert_eq!(snapshot.preview.landscape.source, PreviewSource::None);
+        assert_eq!(snapshot.preview.portrait.source, PreviewSource::None);
+        assert!(snapshot.node_thumbnails.is_empty());
+        assert_eq!(PreviewSource::None.label_es(), "SIN SENAL");
+        assert_eq!(PreviewSource::Mock.label_es(), "PREVIA MOCK");
+        assert_eq!(PreviewSource::Real.label_es(), "CAPTURA REAL");
+
+        // Start recording, enable a Live output and emit concurrently.
+        core.apply(UiCoreEvent::StartRecording).unwrap();
+        assert!(core.snapshot().recording);
+        core.apply(UiCoreEvent::ToggleModule(UiModuleKind::Twitch))
+            .unwrap();
+        assert!(core.can_emit());
+        assert_eq!(
+            core.apply(UiCoreEvent::Emit).unwrap(),
+            Some(UiCoreCommand::BeginStreaming)
+        );
+    }
+
+    #[test]
+    fn preview_frames_validate_size_canvas_and_sequence() {
+        let mut core = UiCore::default();
+        // Unknown canvas is rejected.
+        assert!(core.set_preview_frame(99, 1, 2, 2, vec![0; 4]).is_err());
+        // Shape mismatch is rejected before touching the slot.
+        assert!(core
+            .set_preview_frame(CANVAS_LANDSCAPE, 1, 2, 2, vec![0; 3])
+            .is_err());
+        assert!(core
+            .set_preview_frame(CANVAS_LANDSCAPE, 1, 0, 2, Vec::new())
+            .is_err());
+        assert!(core
+            .set_preview_frame(CANVAS_LANDSCAPE, 1, PREVIEW_MAX_WIDTH + 1, 1, vec![0; 321])
+            .is_err());
+        assert_eq!(core.preview().landscape.source, PreviewSource::None);
+
+        // First real frame is accepted on the landscape monitor.
+        core.set_preview_frame(CANVAS_LANDSCAPE, 5, 2, 2, vec![0x111111; 4])
+            .unwrap();
+        assert!(core.preview().landscape.is_real());
+        assert_eq!(core.preview().landscape.seq, 5);
+        assert_eq!(core.preview().landscape.pixel_at(1, 1), Some(0x111111));
+        assert_eq!(core.preview().landscape.pixel_at(2, 0), None);
+        // Portrait monitor stays independent until it receives its own frame.
+        assert_eq!(core.preview().portrait.source, PreviewSource::None);
+        core.set_preview_frame(CANVAS_PORTRAIT, 1, 1, 2, vec![0x222222; 2])
+            .unwrap();
+        assert!(core.preview().portrait.is_real());
+
+        // Older sequences never regress the visible frame.
+        core.set_preview_frame(CANVAS_LANDSCAPE, 4, 2, 2, vec![0x333333; 4])
+            .unwrap();
+        assert_eq!(core.preview().landscape.seq, 5);
+        assert_eq!(core.preview().landscape.pixel_at(0, 0), Some(0x111111));
+
+        // Clearing returns to SIN SENAL and releases the monitor for new data.
+        core.clear_preview(CANVAS_LANDSCAPE);
+        assert_eq!(core.preview().landscape.source, PreviewSource::None);
+        assert!(core.preview().landscape.pixels.is_empty());
+        core.set_preview_frame(CANVAS_LANDSCAPE, 1, 1, 1, vec![0x444444])
+            .unwrap();
+        assert_eq!(core.preview().landscape.pixel_at(0, 0), Some(0x444444));
+        let snapshot = core.snapshot();
+        assert_eq!(snapshot.preview.landscape.source, PreviewSource::Real);
+    }
+
+    #[test]
+    fn node_thumbnails_accept_only_graph_nodes_and_latest_sequence() {
+        let mut core = UiCore::default();
+        let first = NodeThumbnail::new(3, 12, 10, vec![0x00abcdef; 120]).unwrap();
+        assert!(core.set_node_thumbnail(1, first.clone()));
+        assert_eq!(core.node_thumbnail(1), Some(&first));
+        assert_eq!(core.snapshot().node_thumbnails.len(), 1);
+        // Same seq is idempotent, older seq is rejected.
+        assert!(core.set_node_thumbnail(1, first.clone()));
+        let stale = NodeThumbnail::new(2, 12, 10, vec![0; 120]).unwrap();
+        assert!(!core.set_node_thumbnail(1, stale));
+        assert_eq!(core.node_thumbnail(1), Some(&first));
+        // Newer seq updates.
+        let newer = NodeThumbnail::new(9, 12, 10, vec![0x000000ff; 120]).unwrap();
+        assert!(core.set_node_thumbnail(1, newer.clone()));
+        assert_eq!(core.node_thumbnail(1), Some(&newer));
+        // Unknown node ids and malformed bitmaps are rejected.
+        assert!(
+            !core.set_node_thumbnail(999, NodeThumbnail::new(10, 12, 10, vec![0; 120]).unwrap())
+        );
+        let bogus = NodeThumbnail {
+            seq: 11,
+            width: 12,
+            height: 10,
+            pixels: vec![0; 4],
+        };
+        assert!(!core.set_node_thumbnail(1, bogus));
+        assert_eq!(core.node_thumbnail(1), Some(&newer));
+        assert_eq!(core.snapshot().node_thumbnails.len(), 1);
+    }
+
+    #[test]
+    fn module_states_stay_live_contract_or_unavailable() {
+        let core = UiCore::default();
+        let snapshot = core.snapshot();
+        for module in &snapshot.modules {
+            assert!(matches!(
+                module.state,
+                UiModuleState::Live | UiModuleState::Contract | UiModuleState::Unavailable
+            ));
+        }
+        assert!(snapshot
+            .modules
+            .iter()
+            .all(|module| !module.state.label_es().is_empty()));
     }
 
     #[test]

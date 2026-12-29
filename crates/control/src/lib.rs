@@ -189,6 +189,8 @@ pub struct StudioController {
     last_output_drops: BTreeMap<u64, [u64; 5]>,
 }
 
+pub use liucast_graph::NodeThumbnail;
+
 impl StudioController {
     pub fn new(profile: StudioProfile) -> Self {
         Self::new_with_availability(profile, liucast_graph::node_availability)
@@ -303,6 +305,17 @@ impl StudioController {
 
     pub fn graph_runner(&self) -> &GraphRunner {
         &self.graph_runner
+    }
+
+    /// Stores the last preview bitmap produced by `node` (ui thumbnails).
+    /// Out-of-plan nodes and stale sequences are ignored by the runner cache.
+    pub fn record_node_thumbnail(&self, node: u64, thumbnail: NodeThumbnail) -> bool {
+        self.graph_runner.record_thumbnail(node, thumbnail)
+    }
+
+    /// Cached per-node thumbnails in ascending node id order.
+    pub fn graph_thumbnails(&self) -> Vec<(u64, NodeThumbnail)> {
+        self.graph_runner.thumbnails()
     }
 
     /// `[B]` toggle: skips node evaluation, wires resolve to upstream producer.
@@ -1597,5 +1610,22 @@ mod tests {
             .unwrap();
         assert!(landscape.packets_sent >= 1);
         controller.stop_outputs().unwrap();
+    }
+
+    #[test]
+    fn node_thumbnails_round_trip_through_the_controller() {
+        let controller = StudioController::new(StudioProfile::new("test"));
+        assert!(controller.graph_thumbnails().is_empty());
+        // Node 1 (capture) exists in the default plan.
+        let thumb = NodeThumbnail::new(1, 12, 10, vec![0x0012_3456; 120]).unwrap();
+        assert!(controller.record_node_thumbnail(1, thumb.clone()));
+        assert_eq!(controller.graph_thumbnails(), vec![(1, thumb)]);
+        // Stale sequence is rejected through the controller as well.
+        let stale = NodeThumbnail::new(0, 12, 10, vec![0; 120]).unwrap();
+        assert!(!controller.record_node_thumbnail(1, stale));
+        // Unknown node id is ignored.
+        let unknown = NodeThumbnail::new(9, 12, 10, vec![0; 120]).unwrap();
+        assert!(!controller.record_node_thumbnail(999, unknown));
+        assert_eq!(controller.graph_thumbnails().len(), 1);
     }
 }

@@ -273,7 +273,10 @@ TLS 1.3 y cualquier atajo que degrade a texto plano.
 | `crates/graph/src/lib.rs` — `compile_with_availability` (`TODO(opt-hw)`) | El plan por rama se recompila en cada cambio de flags y construye `Vec`/`BTreeMap` nuevos; el motor de ejecución debería reutilizar planes/índices precalculados y contadores atómicos por nodo sin locks. |
 | `crates/graph/src/lib.rs` — `node_availability` (`TODO(opt-hw)`) | Cada consulta puede tocar filesystem/sysfs para detectar disponibilidad; cachear por sesión y refrescar en `probe`/`preflight` en lugar de por frame. |
 | `crates/graph/src/lib.rs` — `GraphRunner::cache` (`TODO(opt-hw)`) | La caché de último frame/segmento por nodo está modelada como contadores `cache_hits/cache_misses`; el almacenamiento real de frames en `Arc`/pool sin copia queda para la fase de ejecución de medios. |
-| `crates/ui/src/native/mod.rs` — `draw_node_thumbnail`, `draw_graph_panel` (`TODO(opt-hw)`) | Las miniaturas de nodo y el repintado completo del inspector/grafo se recalculan en CPU cada frame software; la miniatura es un mapa de bits fijo (no una miniatura real de la captura del nodo). Cachearla por tipo/estado o sustituirla por un thumbnail del último frame del nodo con `GraphRunner::cache`. |
+| `crates/ui/src/native/mod.rs` — `draw_node_thumbnail`, `draw_graph_panel` (`TODO(opt-hw)`) | **Parcial (fase 42):** `draw_node_thumbnail` dibuja la miniatura cacheada del último frame real por nodo (`GraphRunner::record_thumbnail`/`thumbnail`, 12x10 máx., `UiCore::set_node_thumbnail`) y cae al mapa de bits estático si no hay caché. Sigue pendiente el repintado completo del inspector/grafo en CPU cada frame software y el `seqlock`/doble buffer de thumbnails (hoy `BTreeMap` bajo mutex con clones). |
+| `crates/app/src/record_live.rs` — `PreviewSink::publish_frame`, `downscale_frame_to_rgb` (`TODO(opt-hw)`) | **Nuevo (fase 42):** puente preview→UI con downscale nearest escalar (RGBA8/BGRA8/NV12/YUV420p, 160x90 / 90x160, throttle 500 ms) y swap de buffers. Optimizar en fase Sol con kernel SIMD downscale/color o importación DMA-BUF/VA-API para que el hilo de captura no toque píxeles de preview. |
+| `crates/ui/src/native/mod.rs` — `paint_monitor`, `draw_preview_monitor` (`TODO(opt-hw)`) | **Nuevo (fase 42):** monitor dual `PREVIA/PROGRAMA 16:9` + visor `9:16` con blit nearest escalar del último frame real (o patrón dither etiquetado en MOCK / `SIN SENAL`). Siguiente: import DMA-BUF/VA-API zero-copy y dirty-rect upload en lugar de repintar todos los píxeles. |
+| `crates/ui/src/native/mod.rs` — `render_ui_sized`, `layout_for` (`TODO(opt-hw)`) | **Nuevo (fase 42):** viewport adaptable con base 1280x720 (MIN 960x540, MAX 3840x2160) manteniendo el modo compacto 960x540 con coordenadas históricas. El renderer wide sigue siendo software escalar; evaluar dirty-rect y SIMD fill/dither cuando el resize esté en uso continuo. |
 | `crates/control/src/lib.rs` — mapeo `OutputConfig`→nodo (`TODO(opt-hw)`) | `StudioController` no guarda aún el id del nodo del grafo en `OutputConfig`; añadirlo para refrescar `drop_reasons`/`resyncs` reales en `GraphRunner::note_drop` en cuanto el motor ejecute el grafo. |
 | `crates/app/src/record_live.rs` — `open_portrait_setup` (`TODO(opt-hw)`) | El carril 9:16 sigue siendo CPU-only (crop/scale/NV12 + encode); compartir la subida de textura/VA-API surface entre las dos salidas o usar DMA-BUF zero-copy. |
 | `crates/app/src/record_live.rs` — `video_worker` | Ambos encodes (landscape y portrait) comparten hilo; separar carriles para aislamiento de latencia (`// TODO(opt-hw)` de scheduling). |
@@ -662,3 +665,55 @@ reproducibles de la sección 3.
     (`env -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u
     DISPLAY XDG_RUNTIME_DIR=/tmp/empty-runtime`): `cargo test --workspace --
     --test-threads=1` PASS, `xtask verify` PASS y `xtask matrix` 4/4 PASS.
+30. **Viewport adaptable y monitor de previsualización en vivo (fase 42).**
+    - **Viewport:** `liucast-ui` pasa a base `1280x720` (`WIDE_WIDTH`,
+      `WIDE_HEIGHT`) con `MIN 960x540` y `MAX 3840x2160`, `Layout`/`layout_for`
+      y `render_ui_sized`; el tamaño compacto `960x540` conserva exactamente
+      las coordenadas históricas de los tests. `native/x11.rs` crea la ventana
+      a 1280x720 con `PMinSize` 960x540 y rehace la imagen en `ConfigureEvent`;
+      `native/win32.rs` atiende `WM_SIZE`; el modo headless no cambia.
+      `[GRABAR]` (MKV/fMP4 local, 1 clic, sin login) sigue separado de
+      `[EMITIR]` (`can_emit` ya no depende de `recording`).
+    - **Monitor dual:** `draw_rapido_center` pinta en wide un monitor 16:9
+      grande y un visor 9:16 (~30 %) con `PREVIA 16:9`/`PROGRAMA 9:16`/`PREVIA
+      9:16`, zonas seguras y solo el visor editable publica `Widget`/`Grip`.
+      `draw_preview_monitor` hace blit nearest del último frame real (`Real`),
+      patrón dither etiquetado (`Mock`) o `SIN SENAL` (`None`). Se corrige el
+      orden de pintado: `paint_monitor` rellena `CANVAS_BG`+outline, dibuja el
+      preview y aplica solo la zona segura (`paint_canvas_safe_area`, separada
+      de `paint_canvas_frame`), sin que el marco borre el frame.
+    - **Preview real:** `liucast-ui-core` añade `PreviewSource`,
+      `PreviewSlot`, `PreviewState` (`PreviewSlot`/`PreviewState` reutilizados
+      por el renderer), `CANVAS_LANDSCAPE=1`/`CANVAS_PORTRAIT=2`,
+      `PREVIEW_MAX_*` y `UiCore::{set_preview_frame, clear_preview, preview,
+      set_node_thumbnail, node_thumbnail}`. `UiSnapshot` expone `preview` y
+      `node_thumbnails`.
+    - **Pipeline→UI:** `record_live::PreviewSink` (por `Arc`) con
+      `publish_frame` (downscale nearest `downscale_frame_to_rgb` para
+      `Rgba8`/`Bgra8`/`Nv12`/`Yuv420p` a 160x90 y 90x160, throttle 500 ms,
+      swap de buffers), `publish_audio` (barras en nodo 2) y
+      `take_latest() -> PreviewUpdate`; `RecordLiveHandle::preview()`; la UI
+      (`UiRecording::poll`, Linux) drena cada ~100 ms y aplica
+      `set_preview_frame`/`set_node_thumbnail`; al terminar y en `shutdown`
+      limpia `preview` y llama `clear_preview`. `run_pipeline` conserva su
+      firma delegando en `run_pipeline_with_preview`.
+    - **Thumbnails por nodo:** `liucast-graph::NodeThumbnail{seq,width,height,
+      pixels}` (máx. 12x10, `new()->Option`, `pixel_at()->Option`),
+      `GraphRunner::{record_thumbnail, thumbnail, thumbnails}`; el hot-swap
+      conserva los thumbnails de los nodos que sobreviven;
+      `StudioController::{record_node_thumbnail, graph_thumbnails}` y
+      reexportación `liucast_control::NodeThumbnail`. `draw_node_thumbnail`
+      hace blit puro de la miniatura cacheada (sin outline) o cae al bitmap
+      estático.
+    - **Verificación:** `xtask verify` PASS, `xtask matrix` 4/4 PASS (-D
+      warnings, aviso esperado de DLL Blood en Windows cross) y CI simulada
+      `cargo test --workspace -- --test-threads=1` → 526 passed, 0 failed, 11
+      ignored. Tests nuevos: `wide_layout_1280x720_paints_hits_and_monitors`,
+      `preview_monitor_blits_real_frame_and_labels_mock`,
+      `node_thumbnails_override_static_bitmap`,
+      `canvas_switch_16_9_and_9_16_updates_editable_monitor`,
+      `resize_keeps_hitmap_coherent` (ui), `preview_sink_downscales_all_pixel_formats_and_swaps_buffers`,
+      `preview_sink_publishes_audio_bars_for_the_microphone_node`
+      (record_live). Límites: el preview solo se alimenta en Linux desde
+      `record-live`/UI; en Windows el canvas wide pinta ver/mock, sin captura
+      en vivo; no se añadió prueba de fps del renderer wide.

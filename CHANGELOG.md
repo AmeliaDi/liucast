@@ -7,6 +7,42 @@ Todos los cambios relevantes de LiuCast. El workspace sigue una sola versión
 
 ## [Unreleased]
 
+### Añadido
+
+- **Viewport adaptable y monitor de previsualización en vivo en la UI:**
+  `liucast-ui` arranca con base `1280x720` (`WIDE_WIDTH`/`WIDE_HEIGHT`,
+  `MIN 960x540`, `MAX 3840x2160`, `layout_for`/`render_ui_sized`) y conserva
+  exactamente el render compacto `960x540` que fijan los tests históricos. La
+  ventana X11 crea `PMinSize` 960x540 y rehace la imagen en `ConfigureEvent`;
+  Win32 atiende `WM_SIZE`; el modo headless no cambia. `[GRABAR]` (MKV/fMP4
+  local, 1 clic, sin login) queda separado de `[EMITIR]` (`can_emit` ya no
+  depende de `recording`).
+- **Monitor dual 16:9 + 9:16:** `draw_rapido_center` pinta en wide un monitor
+  `PREVIA/PROGRAMA 16:9` y un visor `9:16` (~30 %) con zonas seguras; solo el
+  visor editable publica `Widget`/`Grip`. `draw_preview_monitor` hace blit
+  nearest del último frame real (`PreviewSource::Real`), patrón dither
+  etiquetado (`Mock`) o `SIN SENAL` (`None`). Se corrige el orden de pintado
+  de `paint_monitor` (el marco ya no borra el preview) separando
+  `paint_canvas_safe_area` de `paint_canvas_frame`.
+- **Preview real desde el pipeline:** `record_live::PreviewSink` publica
+  frames 160x90 / 90x160 (`downscale_frame_to_rgb` para
+  `Rgba8`/`Bgra8`/`Nv12`/`Yuv420p`, throttle 500 ms, swap de buffers) y
+  barras de audio en el nodo 2; `RecordLiveHandle::preview()` los expone y
+  `UiRecording::poll` drena cada ~100 ms hacia `UiCore::set_preview_frame`.
+  `run_pipeline` conserva su firma vía `run_pipeline_with_preview`.
+- **Thumbnails cacheados por nodo:** `liucast-graph::NodeThumbnail` (máx.
+  12x10), `GraphRunner::{record_thumbnail, thumbnail, thumbnails}` (el
+  hot-swap conserva los nodos supervivientes), `StudioController::{record_node_thumbnail,
+  graph_thumbnails}` y `UiCore::{set_node_thumbnail, node_thumbnail}`;
+  `draw_node_thumbnail` dibuja la caché en blit puro o cae al bitmap estático.
+- **Tests:** `wide_layout_1280x720_paints_hits_and_monitors`,
+  `preview_monitor_blits_real_frame_and_labels_mock`,
+  `node_thumbnails_override_static_bitmap`,
+  `canvas_switch_16_9_and_9_16_updates_editable_monitor`,
+  `resize_keeps_hitmap_coherent` (`liucast-ui`),
+  `preview_sink_downscales_all_pixel_formats_and_swaps_buffers` y
+  `preview_sink_publishes_audio_bars_for_the_microphone_node` (`liucast-app`).
+
 ### Corregido
 
 - **CI sin portal/ALSA/DRM:** los tests de `liucast-graph` y

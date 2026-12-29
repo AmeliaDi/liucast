@@ -1,10 +1,10 @@
 //! Real Linux local recording: Wayland portal/PipeWire video + ALSA audio,
 //! VA-API H.264 + PCM through `liucast-stream` into a local MKV.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,13 +23,17 @@ use liucast_encoder::{
     Availability, EncoderBackend as _, EncoderSession, EncoderSettings, RateControl,
     SoftwareBackend, VaapiBackend,
 };
-use liucast_graph::{BranchPlan, DegradeReason, Graph, NodeAvailability};
+use liucast_graph::{
+    BranchPlan, DegradeReason, Graph, NodeAvailability, NodeThumbnail, THUMBNAIL_HEIGHT,
+    THUMBNAIL_WIDTH,
+};
 use liucast_media::{EncodedRecordingConfig, PacketRecorder, RecordingContainer};
 use liucast_mkv::parse_mkv;
 use liucast_stream::{
     Canvas, DropPolicy, MultiStream, OutputConfig, PacketSink, SinkError, TransportKind,
 };
-use liucast_video::{CompositeConfig, Compositor};
+use liucast_ui_core::{CANVAS_LANDSCAPE, CANVAS_PORTRAIT};
+use liucast_video::{ColorSpace, CompositeConfig, Compositor};
 
 const TIMELINE_TIMEBASE_NUM: u32 = 1;
 const TIMELINE_TIMEBASE_DEN: u32 = 1_000_000_000;
@@ -466,6 +470,395 @@ fn record_error(
     stop.store(true, Ordering::Release);
 }
 
+/// Resolution of the downscaled frames published to the UI monitors. Kept
+/// small so the snapshot stays cheap; the renderer scales them
+/// nearest-neighbour into the monitor rectangle.
+const PREVIEW_LANDSCAPE_WIDTH: u32 = 160;
+const PREVIEW_LANDSCAPE_HEIGHT: u32 = 90;
+const PREVIEW_PORTRAIT_WIDTH: u32 = 90;
+const PREVIEW_PORTRAIT_HEIGHT: u32 = 160;
+/// Minimum interval between two preview frames per canvas (500 ms).
+const PREVIEW_INTERVAL_NS: u64 = 500_000_000;
+/// Graph nodes of the `local-mkv-1min` preset whose thumbnails follow the
+/// live pipeline: the screen capture (`PANTALLA`) and the microphone
+/// (`MIC ALSA`).
+const PREVIEW_SCREEN_NODE: u64 = 1;
+const PREVIEW_MIC_NODE: u64 = 2;
+
+/// One monitor's downscaled frame buffer, packed `0x00RRGGBB` row-major.
+struct PreviewSlot {
+    width: u32,
+    height: u32,
+    seq: u64,
+    last_publish_ns: u64,
+    has_frame: bool,
+    pending: bool,
+    pixels: Vec<u32>,
+    outgoing: Vec<u32>,
+}
+
+impl PreviewSlot {
+    fn new() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            seq: 0,
+            last_publish_ns: 0,
+            has_frame: false,
+            pending: false,
+            pixels: Vec::new(),
+            outgoing: Vec::new(),
+        }
+    }
+
+    /// Converts `frame` into this monitor's fixed-size RGB buffer, throttled to
+    /// [`PREVIEW_INTERVAL_NS`]. Malformed or truncated frames are ignored.
+    fn publish(
+        &mut self,
+        target_width: u32,
+        target_height: u32,
+        frame: &RawVideoFrame,
+        now_ns: u64,
+    ) -> bool {
+        if self.has_frame
+            && now_ns >= self.last_publish_ns
+            && now_ns - self.last_publish_ns < PREVIEW_INTERVAL_NS
+        {
+            return false;
+        }
+        if !downscale_frame_to_rgb(frame, target_width, target_height, &mut self.pixels) {
+            return false;
+        }
+        self.width = target_width;
+        self.height = target_height;
+        self.seq = self.seq.wrapping_add(1).max(1);
+        self.last_publish_ns = now_ns;
+        self.has_frame = true;
+        self.pending = true;
+        true
+    }
+
+    /// Hands the latest published frame to the UI, swapping buffers so the
+    /// producer keeps a preallocated destination without cloning pixels.
+    fn take(&mut self) -> Option<(u64, u32, u32, Vec<u32>)> {
+        if !self.pending {
+            return None;
+        }
+        self.pending = false;
+        std::mem::swap(&mut self.pixels, &mut self.outgoing);
+        let pixels = std::mem::take(&mut self.outgoing);
+        Some((self.seq, self.width, self.height, pixels))
+    }
+}
+
+/// Latest preview frames and node thumbnails drained by the UI thread.
+pub(crate) struct PreviewUpdate {
+    /// `(canvas, seq, width, height, pixels)` per changed monitor.
+    pub frames: Vec<(u64, u64, u32, u32, Vec<u32>)>,
+    /// `(node, thumbnail)` pairs changed since the previous drain.
+    pub thumbnails: Vec<(u64, NodeThumbnail)>,
+}
+
+/// Live-preview bridge between the recording pipeline and the UI. The video
+/// and audio workers publish throttled frames here and the UI thread drains
+/// them without touching locks the recording path depends on.
+// TODO(opt-hw): the downscale reads the CPU frame through a scalar
+// nearest-neighbour loop and converts NV12/YUV420p per pixel; replace with a
+// SIMD downscale/color kernel or a DMA-BUF/VA-API surface import so the
+// capture thread never touches preview pixels.
+pub(crate) struct PreviewSink {
+    landscape: Mutex<PreviewSlot>,
+    portrait: Mutex<PreviewSlot>,
+    thumbnails: Mutex<BTreeMap<u64, NodeThumbnail>>,
+    thumb_seq: AtomicU64,
+    thumbs_dirty: AtomicBool,
+    audio_last_ns: AtomicU64,
+}
+
+impl PreviewSink {
+    pub(crate) fn new() -> Self {
+        Self {
+            landscape: Mutex::new(PreviewSlot::new()),
+            portrait: Mutex::new(PreviewSlot::new()),
+            thumbnails: Mutex::new(BTreeMap::new()),
+            thumb_seq: AtomicU64::new(0),
+            thumbs_dirty: AtomicBool::new(false),
+            audio_last_ns: AtomicU64::new(0),
+        }
+    }
+
+    /// Publishes the last captured/composed frame for `canvas`. Never blocks
+    /// the recording workers: a poisoned mutex simply skips the preview.
+    pub(crate) fn publish_frame(&self, canvas: u64, frame: &RawVideoFrame, now_ns: u64) {
+        let (slot, target_width, target_height) = match canvas {
+            CANVAS_LANDSCAPE => (
+                &self.landscape,
+                PREVIEW_LANDSCAPE_WIDTH,
+                PREVIEW_LANDSCAPE_HEIGHT,
+            ),
+            CANVAS_PORTRAIT => (
+                &self.portrait,
+                PREVIEW_PORTRAIT_WIDTH,
+                PREVIEW_PORTRAIT_HEIGHT,
+            ),
+            _ => return,
+        };
+        let published = match slot.lock() {
+            Ok(mut guard) => guard.publish(target_width, target_height, frame, now_ns),
+            Err(_) => false,
+        };
+        if published && canvas == CANVAS_LANDSCAPE {
+            self.store_thumbnail(PREVIEW_SCREEN_NODE, frame);
+        }
+    }
+
+    fn store_thumbnail(&self, node: u64, frame: &RawVideoFrame) {
+        let mut pixels = Vec::new();
+        if !downscale_frame_to_rgb(frame, THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT, &mut pixels) {
+            return;
+        }
+        let seq = self
+            .thumb_seq
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+            .max(1);
+        let Some(thumbnail) = NodeThumbnail::new(seq, THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT, pixels)
+        else {
+            return;
+        };
+        if let Ok(mut guard) = self.thumbnails.lock() {
+            guard.insert(node, thumbnail);
+            self.thumbs_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// Publishes the microphone level as three bit bars (node `MIC ALSA`),
+    /// throttled to the preview cadence.
+    pub(crate) fn publish_audio(&self, peak: f32, now_ns: u64) {
+        let previous = self.audio_last_ns.load(Ordering::Relaxed);
+        if previous != 0 && now_ns >= previous && now_ns - previous < PREVIEW_INTERVAL_NS {
+            return;
+        }
+        self.audio_last_ns.store(now_ns, Ordering::Relaxed);
+        let peak = if peak.is_finite() {
+            peak.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let width = THUMBNAIL_WIDTH;
+        let height = THUMBNAIL_HEIGHT;
+        let mut pixels = vec![0x0018_2028; (width * height) as usize];
+        let scaled = (peak * 8.0).round() as u32;
+        for (bar, column) in [1_u32, 5, 9].into_iter().enumerate() {
+            let bar_height = scaled
+                .saturating_sub(bar as u32)
+                .clamp(1, height.saturating_sub(1));
+            for row in 0..bar_height {
+                let y = height - 1 - row;
+                pixels[(y * width + column) as usize] = 0x0000_6000;
+            }
+        }
+        let seq = self
+            .thumb_seq
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+            .max(1);
+        let Some(thumbnail) = NodeThumbnail::new(seq, width, height, pixels) else {
+            return;
+        };
+        if let Ok(mut guard) = self.thumbnails.lock() {
+            guard.insert(PREVIEW_MIC_NODE, thumbnail);
+            self.thumbs_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// Drains the frames and thumbnails changed since the previous call.
+    pub(crate) fn take_latest(&self) -> PreviewUpdate {
+        let mut frames = Vec::new();
+        for (canvas, slot) in [
+            (CANVAS_LANDSCAPE, &self.landscape),
+            (CANVAS_PORTRAIT, &self.portrait),
+        ] {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some((seq, width, height, pixels)) = guard.take() {
+                    frames.push((canvas, seq, width, height, pixels));
+                }
+            }
+        }
+        let mut thumbnails = Vec::new();
+        if self.thumbs_dirty.swap(false, Ordering::AcqRel) {
+            if let Ok(guard) = self.thumbnails.lock() {
+                thumbnails = guard
+                    .iter()
+                    .map(|(node, thumbnail)| (*node, thumbnail.clone()))
+                    .collect();
+            }
+        }
+        PreviewUpdate { frames, thumbnails }
+    }
+}
+
+/// Nearest-neighbour downscale into `0x00RRGGBB` pixels. Returns false and
+/// leaves `out` untouched when the frame is malformed or its layout is
+/// unsupported.
+fn downscale_frame_to_rgb(
+    frame: &RawVideoFrame,
+    target_width: u32,
+    target_height: u32,
+    out: &mut Vec<u32>,
+) -> bool {
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    let dst_w = target_width as usize;
+    let dst_h = target_height as usize;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return false;
+    }
+    let stride = frame.stride;
+    match frame.format {
+        PixelFormat::Rgba8 | PixelFormat::Bgra8 => {
+            let Some(row_bytes) = src_w.checked_mul(4) else {
+                return false;
+            };
+            if stride < row_bytes {
+                return false;
+            }
+            let Some(needed) = (src_h - 1)
+                .checked_mul(stride)
+                .and_then(|offset| offset.checked_add(row_bytes))
+            else {
+                return false;
+            };
+            if frame.data.len() < needed {
+                return false;
+            }
+            let bgra = frame.format == PixelFormat::Bgra8;
+            out.clear();
+            out.resize(dst_w * dst_h, 0);
+            for dy in 0..dst_h {
+                let sy = dy * src_h / dst_h;
+                let row = sy * stride;
+                for dx in 0..dst_w {
+                    let sx = dx * src_w / dst_w;
+                    let offset = row + sx * 4;
+                    let (red, green, blue) = if bgra {
+                        (
+                            frame.data[offset + 2],
+                            frame.data[offset + 1],
+                            frame.data[offset],
+                        )
+                    } else {
+                        (
+                            frame.data[offset],
+                            frame.data[offset + 1],
+                            frame.data[offset + 2],
+                        )
+                    };
+                    out[dy * dst_w + dx] =
+                        (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue);
+                }
+            }
+        }
+        PixelFormat::Nv12 => {
+            if stride < src_w
+                || src_w < 2
+                || src_h < 2
+                || !src_w.is_multiple_of(2)
+                || !src_h.is_multiple_of(2)
+            {
+                return false;
+            }
+            let Some(y_plane) = stride.checked_mul(src_h) else {
+                return false;
+            };
+            let chroma_height = src_h / 2;
+            let Some(needed) = (chroma_height - 1)
+                .checked_mul(stride)
+                .and_then(|offset| offset.checked_add(src_w))
+                .and_then(|offset| offset.checked_add(y_plane))
+            else {
+                return false;
+            };
+            if frame.data.len() < needed {
+                return false;
+            }
+            let coefficients = ColorSpace::BT709_LIMITED.coefficients();
+            out.clear();
+            out.resize(dst_w * dst_h, 0);
+            for dy in 0..dst_h {
+                let sy = dy * src_h / dst_h;
+                let y_row = sy * stride;
+                let uv_row = y_plane + (sy / 2) * stride;
+                for dx in 0..dst_w {
+                    let sx = dx * src_w / dst_w;
+                    let luma = frame.data[y_row + sx];
+                    let uv = uv_row + (sx / 2) * 2;
+                    let [red, green, blue] =
+                        coefficients.yuv_to_rgb(luma, frame.data[uv], frame.data[uv + 1]);
+                    out[dy * dst_w + dx] =
+                        (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue);
+                }
+            }
+        }
+        PixelFormat::Yuv420p => {
+            // Canonical compact layout: Y plane `stride * h` followed by U and
+            // V planes of `stride / 2` rows.
+            if stride < src_w
+                || src_w < 2
+                || src_h < 2
+                || !src_w.is_multiple_of(2)
+                || !src_h.is_multiple_of(2)
+            {
+                return false;
+            }
+            let chroma_stride = stride / 2;
+            let chroma_width = src_w / 2;
+            if chroma_stride < chroma_width {
+                return false;
+            }
+            let chroma_height = src_h / 2;
+            let Some(y_plane) = stride.checked_mul(src_h) else {
+                return false;
+            };
+            let Some(plane_size) = chroma_stride.checked_mul(chroma_height) else {
+                return false;
+            };
+            let Some(chroma_bytes) = plane_size.checked_mul(2) else {
+                return false;
+            };
+            let Some(needed) = y_plane.checked_add(chroma_bytes) else {
+                return false;
+            };
+            if frame.data.len() < needed {
+                return false;
+            }
+            let coefficients = ColorSpace::BT709_LIMITED.coefficients();
+            let u_plane = y_plane;
+            let v_plane = y_plane + plane_size;
+            out.clear();
+            out.resize(dst_w * dst_h, 0);
+            for dy in 0..dst_h {
+                let sy = dy * src_h / dst_h;
+                let y_row = sy * stride;
+                let chroma_row = (sy / 2) * chroma_stride;
+                for dx in 0..dst_w {
+                    let sx = dx * src_w / dst_w;
+                    let luma = frame.data[y_row + sx];
+                    let chroma_x = sx / 2;
+                    let [red, green, blue] = coefficients.yuv_to_rgb(
+                        luma,
+                        frame.data[u_plane + chroma_row + chroma_x],
+                        frame.data[v_plane + chroma_row + chroma_x],
+                    );
+                    out[dy * dst_w + dx] =
+                        (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue);
+                }
+            }
+        }
+    }
+    true
+}
+
 struct WorkerShared {
     stream: Arc<Mutex<MultiStream>>,
     portrait_stream: Option<Arc<Mutex<MultiStream>>>,
@@ -473,6 +866,7 @@ struct WorkerShared {
     stop: Arc<AtomicBool>,
     error_slot: Arc<Mutex<Option<String>>>,
     portrait_error: Arc<Mutex<Option<String>>>,
+    preview: Arc<PreviewSink>,
     origin: Instant,
 }
 
@@ -656,6 +1050,7 @@ fn encode_first_portrait_frame(
     setup: &mut PortraitSetup,
     source: &RawVideoFrame,
     pts_ns: i64,
+    preview: &PreviewSink,
 ) -> Result<Vec<EncodedPacket>, String> {
     setup
         .compositor
@@ -672,6 +1067,7 @@ fn encode_first_portrait_frame(
         timebase_den: TIMELINE_TIMEBASE_DEN,
         data: std::mem::take(&mut setup.nv12),
     };
+    preview.publish_frame(CANVAS_PORTRAIT, &portrait_frame, pts_ns.max(0) as u64);
     let packets = setup
         .session
         .encode_video(&portrait_frame)
@@ -727,6 +1123,13 @@ impl PortraitVideoLane {
         if let Ok(mut metrics) = self.metrics.lock() {
             metrics.register(1, pts_ns, capture_instant);
         }
+        let elapsed_ns = capture_instant
+            .saturating_duration_since(shared.origin)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        shared
+            .preview
+            .publish_frame(CANVAS_PORTRAIT, &portrait_frame, elapsed_ns);
         let result = match self.session.encode_video(&portrait_frame) {
             Ok(packets) => {
                 let mut send_error = None;
@@ -842,6 +1245,13 @@ fn video_worker(
         if let Ok(mut metrics) = shared.metrics.lock() {
             metrics.register(1, pts_ns, capture_instant);
         }
+        let elapsed_ns = capture_instant
+            .saturating_duration_since(shared.origin)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        shared
+            .preview
+            .publish_frame(CANVAS_LANDSCAPE, &frame, elapsed_ns);
         match session.encode_video(&frame) {
             Ok(packets) => {
                 if encoded_frames == 0 {
@@ -996,6 +1406,13 @@ fn audio_worker(
         if let Ok(mut metrics) = shared.metrics.lock() {
             metrics.register(2, pts_ns, capture_instant);
         }
+        let elapsed_ns = capture_instant
+            .saturating_duration_since(shared.origin)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        shared
+            .preview
+            .publish_audio(pipeline.stats().last_peak, elapsed_ns);
         emitted_frames = emitted_frames.saturating_add(due);
         match session.encode_audio(&mixed) {
             Ok(packets) => {
@@ -1292,6 +1709,7 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
 pub(crate) struct RecordLiveHandle {
     cancel: Arc<AtomicBool>,
     output: PathBuf,
+    preview: Arc<PreviewSink>,
     join: Option<JoinHandle<Result<String, String>>>,
 }
 
@@ -1300,8 +1718,10 @@ impl RecordLiveHandle {
         let options = parse_record_live_options(arguments)?;
         let output = options.output.clone().unwrap_or_else(temporary_output_path);
         let cancel = Arc::new(AtomicBool::new(false));
+        let preview = Arc::new(PreviewSink::new());
         let thread_cancel = Arc::clone(&cancel);
         let thread_output = output.clone();
+        let thread_preview = Arc::clone(&preview);
         let join = thread::Builder::new()
             .name("liucast-record-live".into())
             .spawn(move || {
@@ -1310,7 +1730,12 @@ impl RecordLiveHandle {
                     "background pipeline starting output={}",
                     thread_output.display()
                 );
-                let result = run_pipeline(&options, &thread_output, &thread_cancel);
+                let result = run_pipeline_with_preview(
+                    &options,
+                    &thread_output,
+                    &thread_cancel,
+                    thread_preview,
+                );
                 match result {
                     Err(_) if thread_cancel.load(Ordering::Acquire) => {
                         liucast_log::info!(
@@ -1342,12 +1767,18 @@ impl RecordLiveHandle {
         Ok(Self {
             cancel,
             output,
+            preview,
             join: Some(join),
         })
     }
 
     pub(crate) fn output(&self) -> &std::path::Path {
         &self.output
+    }
+
+    /// Shared live-preview bridge drained by the UI while recording.
+    pub(crate) fn preview(&self) -> Arc<PreviewSink> {
+        Arc::clone(&self.preview)
     }
 
     /// Requests an early stop. The pipeline finalizes the MKV on its own
@@ -1500,6 +1931,15 @@ fn run_pipeline(
     options: &RecordLiveOptions,
     output: &Path,
     cancel: &Arc<AtomicBool>,
+) -> Result<String, String> {
+    run_pipeline_with_preview(options, output, cancel, Arc::new(PreviewSink::new()))
+}
+
+fn run_pipeline_with_preview(
+    options: &RecordLiveOptions,
+    output: &Path,
+    cancel: &Arc<AtomicBool>,
+    preview: Arc<PreviewSink>,
 ) -> Result<String, String> {
     let started = Instant::now();
     let expected_output = output.to_path_buf();
@@ -1782,19 +2222,26 @@ fn run_pipeline(
     let first_packets = video_session
         .encode_video(&first_frame)
         .map_err(|error| format!("VA-API encode first frame: {error}"))?;
+    preview.publish_frame(
+        CANVAS_LANDSCAPE,
+        &first_frame,
+        first_video_pts_ns.max(0) as u64,
+    );
 
     let first_portrait_packets = match portrait_setup.as_mut() {
-        Some(setup) => match encode_first_portrait_frame(setup, &first_frame, first_video_pts_ns) {
-            Ok(packets) => packets,
-            Err(error) => {
-                liucast_log::warn!(
-                    "app::record_live",
-                    "9:16 lane disabled after first-frame failure: {error}"
-                );
-                portrait_setup = None;
-                Vec::new()
+        Some(setup) => {
+            match encode_first_portrait_frame(setup, &first_frame, first_video_pts_ns, &preview) {
+                Ok(packets) => packets,
+                Err(error) => {
+                    liucast_log::warn!(
+                        "app::record_live",
+                        "9:16 lane disabled after first-frame failure: {error}"
+                    );
+                    portrait_setup = None;
+                    Vec::new()
+                }
             }
-        },
+        }
         None => Vec::new(),
     };
 
@@ -2047,6 +2494,7 @@ fn run_pipeline(
             stop: Arc::clone(&stop),
             error_slot: Arc::clone(&error_slot),
             portrait_error: Arc::clone(&portrait_error),
+            preview: Arc::clone(&preview),
             origin,
         };
         let portrait_lane = match (portrait_setup.take(), &portrait_stream, &portrait_metrics) {
@@ -2092,6 +2540,7 @@ fn run_pipeline(
             stop: Arc::clone(&stop),
             error_slot: Arc::clone(&error_slot),
             portrait_error: Arc::clone(&portrait_error),
+            preview: Arc::clone(&preview),
             origin,
         };
         let sample_rate = options.sample_rate;
@@ -2691,6 +3140,7 @@ mod tests {
             stop: Arc::clone(&stop),
             error_slot: Arc::clone(&error_slot),
             portrait_error: Arc::new(Mutex::new(None)),
+            preview: Arc::new(PreviewSink::new()),
             origin,
         };
         // Feed the synthetic source through the real audio_worker on its own thread.
@@ -2956,6 +3406,7 @@ mod tests {
             stop: Arc::clone(&stop),
             error_slot: Arc::clone(&error_slot),
             portrait_error: Arc::clone(&portrait_error),
+            preview: Arc::new(PreviewSink::new()),
             origin,
         };
 
@@ -2985,5 +3436,186 @@ mod tests {
             .count();
         assert!(video_packets >= 1, "no 16:9 video packets reached the sink");
         assert!(stats[0].packets_sent >= 1);
+    }
+
+    fn preview_frame(
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        color: [u8; 4],
+    ) -> RawVideoFrame {
+        let bytes = match format {
+            PixelFormat::Rgba8 | PixelFormat::Bgra8 => (width * height * 4) as usize,
+            PixelFormat::Nv12 | PixelFormat::Yuv420p => (width * height * 3 / 2) as usize,
+        };
+        let mut data = vec![0_u8; bytes];
+        match format {
+            PixelFormat::Rgba8 | PixelFormat::Bgra8 => {
+                for pixel in data.as_chunks_mut::<4>().0 {
+                    *pixel = color;
+                }
+            }
+            PixelFormat::Nv12 => {
+                data[..(width * height) as usize].fill(color[0]);
+                for pair in data[(width * height) as usize..].as_chunks_mut::<2>().0 {
+                    pair[0] = color[1];
+                    pair[1] = color[2];
+                }
+            }
+            PixelFormat::Yuv420p => {
+                let y_plane = (width * height) as usize;
+                let chroma = (width * height / 4) as usize;
+                data[..y_plane].fill(color[0]);
+                data[y_plane..y_plane + chroma].fill(color[1]);
+                data[y_plane + chroma..].fill(color[2]);
+            }
+        }
+        RawVideoFrame {
+            width,
+            height,
+            format,
+            stride: match format {
+                PixelFormat::Rgba8 | PixelFormat::Bgra8 => (width * 4) as usize,
+                PixelFormat::Nv12 | PixelFormat::Yuv420p => width as usize,
+            },
+            pts: 0,
+            dts: 0,
+            timebase_num: 1,
+            timebase_den: 1_000_000_000,
+            data,
+        }
+    }
+
+    #[test]
+    fn preview_sink_downscales_all_pixel_formats_and_swaps_buffers() {
+        let sink = PreviewSink::new();
+        // RGBA red -> 0x00ff0000 after nearest downscale.
+        let rgba = preview_frame(4, 4, PixelFormat::Rgba8, [255, 0, 0, 255]);
+        sink.publish_frame(CANVAS_LANDSCAPE, &rgba, 1);
+        let update = sink.take_latest();
+        let (canvas, seq, width, height, pixels) = &update.frames[0];
+        assert_eq!(*canvas, CANVAS_LANDSCAPE);
+        assert_eq!(*seq, 1);
+        assert_eq!(
+            (*width, *height),
+            (PREVIEW_LANDSCAPE_WIDTH, PREVIEW_LANDSCAPE_HEIGHT)
+        );
+        assert_eq!(
+            pixels.len(),
+            (PREVIEW_LANDSCAPE_WIDTH * PREVIEW_LANDSCAPE_HEIGHT) as usize
+        );
+        assert!(pixels.iter().all(|pixel| *pixel == 0x00ff_0000));
+        // Thumbnail of the screen node was published as well.
+        assert_eq!(update.thumbnails.len(), 1);
+        assert_eq!(update.thumbnails[0].0, PREVIEW_SCREEN_NODE);
+        assert_eq!(
+            (update.thumbnails[0].1.width, update.thumbnails[0].1.height),
+            (THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)
+        );
+        // Second drain without a new frame yields nothing.
+        assert!(sink.take_latest().frames.is_empty());
+        assert!(sink.take_latest().thumbnails.is_empty());
+        // Throttle: a frame published 100 ms later is skipped, 600 ms is accepted.
+        sink.publish_frame(CANVAS_LANDSCAPE, &rgba, 100_000_000);
+        assert!(sink.take_latest().frames.is_empty());
+        sink.publish_frame(CANVAS_LANDSCAPE, &rgba, 600_000_000);
+        let update = sink.take_latest();
+        assert_eq!(update.frames[0].1, 2, "sequence did not advance");
+        assert_eq!(update.frames[0].4.len(), pixels.len());
+
+        // BGRA green and NV12 blue map to the expected RGB packing.
+        let bgra = preview_frame(4, 4, PixelFormat::Bgra8, [0, 255, 0, 255]);
+        sink.publish_frame(CANVAS_PORTRAIT, &bgra, 1_200_000_000);
+        let update = sink.take_latest();
+        let portrait = update
+            .frames
+            .iter()
+            .find(|frame| frame.0 == CANVAS_PORTRAIT)
+            .expect("portrait frame");
+        assert_eq!(
+            (portrait.2, portrait.3),
+            (PREVIEW_PORTRAIT_WIDTH, PREVIEW_PORTRAIT_HEIGHT)
+        );
+        assert_eq!(portrait.4[0], 0x0000_ff00);
+
+        // NV12: luma 16 and neutral chroma is RGB(0,0,0) in limited range.
+        let nv12 = preview_frame(4, 4, PixelFormat::Nv12, [16, 128, 128, 0]);
+        sink.publish_frame(CANVAS_PORTRAIT, &nv12, 1_800_000_000);
+        let update = sink.take_latest();
+        let portrait = update
+            .frames
+            .iter()
+            .find(|frame| frame.0 == CANVAS_PORTRAIT)
+            .expect("portrait nv12 frame");
+        assert_eq!(portrait.4[0], 0x0000_0000);
+
+        // YUV420p with white luma maps to light grey.
+        let yuv = preview_frame(4, 4, PixelFormat::Yuv420p, [235, 128, 128, 0]);
+        sink.publish_frame(CANVAS_PORTRAIT, &yuv, 2_400_000_000);
+        let update = sink.take_latest();
+        let portrait = update
+            .frames
+            .iter()
+            .find(|frame| frame.0 == CANVAS_PORTRAIT)
+            .expect("portrait yuv420p frame");
+        assert_eq!(portrait.4[0], 0x00ff_ffff);
+
+        // Malformed frames never panic nor publish.
+        let mut truncated = preview_frame(4, 4, PixelFormat::Rgba8, [0, 0, 0, 255]);
+        truncated.data.truncate(4);
+        sink.publish_frame(CANVAS_LANDSCAPE, &truncated, 3_000_000_000);
+        assert!(sink.take_latest().frames.is_empty());
+        let empty = RawVideoFrame {
+            width: 0,
+            height: 0,
+            format: PixelFormat::Rgba8,
+            stride: 0,
+            pts: 0,
+            dts: 0,
+            timebase_num: 1,
+            timebase_den: 1,
+            data: Vec::new(),
+        };
+        sink.publish_frame(CANVAS_LANDSCAPE, &empty, 3_600_000_000);
+        assert!(sink.take_latest().frames.is_empty());
+    }
+
+    #[test]
+    fn preview_sink_publishes_audio_bars_for_the_microphone_node() {
+        let sink = PreviewSink::new();
+        sink.publish_audio(0.9, 0);
+        let update = sink.take_latest();
+        let (node, thumbnail) = update
+            .thumbnails
+            .iter()
+            .find(|(node, _)| *node == PREVIEW_MIC_NODE)
+            .expect("mic thumbnail");
+        assert_eq!(*node, PREVIEW_MIC_NODE);
+        assert_eq!(
+            (thumbnail.width, thumbnail.height),
+            (THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)
+        );
+        // Peak 0.9 draws 7+6+5 = 18 green bar pixels (one column per bar).
+        let green = thumbnail
+            .pixels
+            .iter()
+            .filter(|pixel| **pixel == 0x0000_6000)
+            .count();
+        assert_eq!(green, 18, "audio bars not drawn ({green})");
+        // Zero peak draws one-pixel minimum bars.
+        sink.publish_audio(0.0, 1_000_000_000);
+        let update = sink.take_latest();
+        let thumbnail = &update
+            .thumbnails
+            .iter()
+            .find(|(node, _)| *node == PREVIEW_MIC_NODE)
+            .expect("mic thumbnail")
+            .1;
+        let green_floor = thumbnail
+            .pixels
+            .iter()
+            .filter(|pixel| **pixel == 0x0000_6000)
+            .count();
+        assert_eq!(green_floor, 3);
     }
 }

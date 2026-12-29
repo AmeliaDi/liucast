@@ -1,6 +1,8 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use liucast_auth::{OAuthClient, OAuthProvider, OAuthTokenStore, PkcePair, SystemOAuthClient};
@@ -2341,6 +2343,8 @@ struct UiRecording {
     started: Option<Instant>,
     last_tick: Option<Instant>,
     cancel_requested: bool,
+    preview: Option<Arc<record_live::PreviewSink>>,
+    last_preview_poll: Option<Instant>,
 }
 
 #[cfg(target_os = "linux")]
@@ -2374,6 +2378,8 @@ impl UiRecording {
                     "grabando -> {} | acepta el dialogo de captura si aparece",
                     handle.output().display()
                 ));
+                self.preview = Some(handle.preview());
+                self.last_preview_poll = None;
                 self.handle = Some(handle);
                 self.started = Some(Instant::now());
                 self.last_tick = Some(Instant::now());
@@ -2415,6 +2421,9 @@ impl UiRecording {
                 .map(|handle| handle.output().to_path_buf());
             self.handle = None;
             self.cancel_requested = false;
+            self.preview = None;
+            core.clear_preview(liucast_ui_core::CANVAS_LANDSCAPE);
+            core.clear_preview(liucast_ui_core::CANVAS_PORTRAIT);
             if let Some(path) = output_path {
                 if let Ok(metadata) = std::fs::metadata(&path) {
                     core.report_bytes_written(metadata.len());
@@ -2439,6 +2448,34 @@ impl UiRecording {
         if self.cancel_requested {
             return false;
         }
+        let mut changed = false;
+        // Live preview: drain throttled pipeline frames into the studio
+        // monitors. Polled at ~10 Hz so snapshots stay cheap while recording.
+        if self
+            .last_preview_poll
+            .is_some_and(|poll| poll.elapsed() >= Duration::from_millis(100))
+            || self.last_preview_poll.is_none()
+        {
+            self.last_preview_poll = Some(Instant::now());
+            if let Some(sink) = &self.preview {
+                let update = sink.take_latest();
+                for (canvas, seq, width, height, pixels) in update.frames {
+                    if let Err(error) = core.set_preview_frame(canvas, seq, width, height, pixels) {
+                        liucast_log::debug!(
+                            "app::ui",
+                            "preview frame rejected canvas={canvas}: {error}"
+                        );
+                    } else {
+                        changed = true;
+                    }
+                }
+                for (node, thumbnail) in update.thumbnails {
+                    if core.set_node_thumbnail(node, thumbnail) {
+                        changed = true;
+                    }
+                }
+            }
+        }
         if self
             .last_tick
             .is_some_and(|tick| tick.elapsed() >= Duration::from_secs(1))
@@ -2455,7 +2492,7 @@ impl UiRecording {
             ));
             return true;
         }
-        false
+        changed
     }
 
     fn shutdown(&mut self) {
@@ -2485,6 +2522,7 @@ impl UiRecording {
             );
         }
         self.handle = None;
+        self.preview = None;
     }
 }
 

@@ -9,11 +9,11 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use liucast_core::{Rect, Scene, SceneId, SourceId};
-use liucast_graph::{Graph, NodeKind};
+use liucast_graph::{Graph, NodeKind, NodeThumbnail};
 pub use liucast_ui_core::ViewMode;
 use liucast_ui_core::{
     AudioChannel, ChromeState, ConfigAction, ConfigState, LeftTab, NodeInspector, OutputDraft,
-    PaletteCategory, RecentEvent, UiCore, UiModuleKind, UiModuleStatus,
+    PaletteCategory, PreviewState, RecentEvent, UiCore, UiModuleKind, UiModuleStatus,
 };
 use liucast_widget::{CanvasSpec, WidgetKind, WidgetLayout};
 
@@ -236,6 +236,10 @@ pub struct UiSnapshot {
     pub target_fps: u32,
     /// Recent live platform events (chat/alerts/donations) for widget previews.
     pub recent_events: Vec<RecentEvent>,
+    /// Last frame per monitor (16:9 / 9:16) for the live preview widgets.
+    pub preview: PreviewState,
+    /// Cached per-node thumbnails published by the pipeline.
+    pub node_thumbnails: Vec<(u64, NodeThumbnail)>,
 }
 
 impl UiSnapshot {
@@ -324,6 +328,8 @@ impl UiSnapshot {
             inspector_text_focus: snapshot.inspector_text_focus,
             target_fps,
             recent_events: snapshot.recent_events,
+            preview: snapshot.preview,
+            node_thumbnails: snapshot.node_thumbnails,
         }
     }
 
@@ -550,6 +556,8 @@ impl UiModel {
             inspector_text_focus: false,
             target_fps: 0,
             recent_events: Vec::new(),
+            preview: PreviewState::default(),
+            node_thumbnails: Vec::new(),
         }
     }
 

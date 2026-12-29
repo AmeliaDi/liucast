@@ -23,13 +23,13 @@
 | Workspace | `liucast/` (30 crates internos; antes 25) |
 | Stack | Blood 0.0.23 + Rust 2021 + contratos de ensamblador/`TODO(opt-hw)`; sin C/GTK/GStreamer ni dependencias externas en `Cargo.lock` |
 | Versión de workspace | `0.2.0` (`Cargo.toml`); tags publicados en git: `v0.1.0`, `v0.1.1`, `v0.2.0` |
-| Archivos Rust | 118 `.rs`; 527 atributos `#[test]` en `crates/` |
+| Archivos Rust | 118 `.rs`; 541 atributos `#[test]` en `crates/` |
 | Blood | 3 paquetes: `blood/core`, `blood/probe`, `blood/probe-win` |
-| Marcadores de optimización | 73 `TODO(opt-hw)` en `crates/` + 19 referenciados en `HANDOFF_OPT.md` |
+| Marcadores de optimización | 77 `TODO(opt-hw)` en `crates/` + 22 referenciados en `HANDOFF_OPT.md` |
 | Documentación | `CHANGELOG.md`, `README.md`, `HANDOFF_OPT.md`, `PROJECT_CONTEXT_AND_PROMPTS.md`, `BITACORA_PROMPTS_Y_CAMBIOS.md`, `docs/ARCHITECTURE_SPEC.md` (848 líneas) y `docs/blood-rust-boundary.md`, todos en la raíz de `liucast/` |
 | Web | `liucast/web/` (tracked en el repo; `vercel.json` con `outputDirectory: "web"`, dominio `liucast.lol`) |
-| Verificación de esta sesión | `cargo run -q -p xtask -- verify` → `verify: all checks passed`; `cargo run -q -p xtask -- matrix` → 4/4 targets PASS (host + cross check/clippy); `bun test` en `web/` → 30 pass, 0 fail |
-| Git | Rama `main`; fases 20–39 consolidadas en un commit y pusheadas a `origin/main` (más tag `v0.2.0`); árbol de trabajo limpio |
+| Verificación de esta sesión | `cargo run -q -p xtask -- verify` → `verify: all checks passed`; `cargo run -q -p xtask -- matrix` → 4/4 targets PASS (host + cross check/clippy); CI simulada `cargo test --workspace -- --test-threads=1` → 526 passed, 0 failed, 11 ignored; `bun test` en `web/` → 30 pass, 0 fail (fase 40) |
+| Git | Rama `main`; fases 20–41 consolidadas y pusheadas a `origin/main` (HEAD `252c43f`, tag `v0.2.0`); la fase 42 (viewport 1280x720 + preview real) está en el árbol de trabajo hasta el commit de cierre |
 | Releases | `v0.1.0`, `v0.1.1` y `v0.2.0` publicados; `v0.2.0` lo genera `.github/workflows/release.yml` al empujar el tag (verify + matrix + package + `gh release create`) con los 4 paquetes y `SHA256SUMS.txt` |
 | QA visual | `qa-evidence/` en la raíz con 12 archivos (capturas y `ui-qa.log`) |
 | UI en Linux | Ejecutada en esta sesión: backend `X11`, ventana mapeada, VA-API H.264 real en AMD Radeon RX 6600M (`renderD128`), módulos `twitch/youtube/rtmp=Live`, `tiktok/srt=Contract` |
@@ -92,6 +92,7 @@ cambios acumulados.
 | 39 | «haz un `.md` con todos los prompts corridos en general y cambios» | `BITACORA_PROMPTS_Y_CAMBIOS.md` (este documento), en la raíz de `liucast/`. | Generado |
 | 40 | «haz push a github al main todo en main. y actualiza todo todo tambien el .md etc» | Consolidación de fases 20–39 en un commit sobre `main`; `web/` actualizada a `0.2.0` (HTML, `app.js`, `package.json`, tests); `CHANGELOG.md` con `0.2.0` sin `Unreleased`; `HANDOFF_OPT.md`, `PROJECT_CONTEXT_AND_PROMPTS.md` y esta bitácora movidos a la raíz de `liucast/` y actualizados; tag `v0.2.0` empujado → workflow `release.yml` (verify + matrix + package + `gh release create`) y redeploy de Vercel desde `main`. | `xtask verify` PASS, `xtask matrix` 4/4 PASS, `bun test` 30/30 PASS |
 | 41 | Continuar el arreglo del CI de la release `v0.2.0` (run `52460458714` falló en “Run host verification”): los tests de `graph`/`control` asumían portal/ALSA reales del host. | `crates/graph/src/lib.rs`: nuevo oráculo determinista `nominal_availability(kind)` (contrato de plataforma, sin sondear filesystem/portal) y `Graph::port_statuses_with_availability`; los tests que dependían del host usan `plan_with_availability`/`compile_with_availability`/`port_statuses_with_availability` con ese oráculo (el comportamiento de producción sigue usando `node_availability`). `crates/control/src/lib.rs`: `StudioController` guarda el oráculo con el que compila los planes (`with_availability` para tests/preview offline; `new` sigue usando `node_availability`) y `hot_swap_graph` lo reutiliza. `crates/app/tests/reconnect_mkv.rs`: el sink de prueba registra el `Instant` antes de publicar el contador de intentos (corrige una carrera que hacía intermitente `destination_drop_reconnects…`). | **Verificado en esta sesión**, incluido el entorno CI simulado (`env -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY`): `cargo test --workspace -- --test-threads=1` PASS, `xtask verify` PASS, `xtask matrix` 4/4 PASS, `bun test` 30/30 PASS |
+| 42 | Viewport adaptable 1280x720+ con grilla nítida (headless y fallback X11/Win32 intactos), separar `[GRABAR]` de `[EMITIR]`; monitor dual `PREVIA/PROGRAMA 16:9` + visor `9:16` con zonas seguras alimentado por el último frame real del pipeline (`GraphRunner::cache`) o mock etiquetado; thumbnails cacheados por nodo con `// TODO(opt-hw)` (zero-copy/DMA-BUF/dirty-rect); mantener `LIOCAST_LOG` + panic hook y tests de resize, 16:9/9:16, caché de miniaturas y estados `Live`/`Contract`/`Unavailable` en `ui-core` y `ui`. | `crates/ui/src/native/mod.rs`: `WIDE_WIDTH=1280`/`WIDE_HEIGHT=720`, `MIN_*` 960x540, `MAX_*` 3840x2160, `Layout`/`layout_for`/`render_ui_sized` (compacto 960x540 = coordenadas históricas exactas), `draw_rapido_center` con monitor 16:9 + visor 9:16 (~30 %) que solo publica `Widget`/`Grip` para el visor editable, `draw_preview_monitor` (`Real` blit nearest / `Mock` patrón dither / `None` `SIN SENAL`), `draw_preview_badge`, `paint_monitor` + nueva `paint_canvas_safe_area` (**bug corregido:** antes `paint_canvas_frame` se dibujaba después del preview y lo borraba), `draw_node_thumbnail(..., cached)` con blit puro sin outline si hay caché; `native/x11.rs`: ventana 1280x720, `PMinSize` 960x540, `ConfigureEvent`/`CONFIGURE_NOTIFY` → `resize()` con imagen nueva y `XDestroyImage` vieja; `native/win32.rs`: `WM_SIZE` → `RawInput::Resize` y campos 1280x720; `native/interaction.rs`: `clamp_window` con `hitmap.window` y `request_redraw` cfg linux/windows. `crates/ui-core/src/lib.rs`: `PreviewSource::{None,Mock,Real}`, `PreviewSlot`, `PreviewState`, `CANVAS_LANDSCAPE/PORTRAIT`, `PREVIEW_MAX_*`, `UiCore::{set_preview_frame, clear_preview, preview, set_node_thumbnail, node_thumbnail}` (valida lienzo/tamaño/len, ignora `seq <=` si el actual es `Real`, swap de buffers); `can_emit()` deja de depender de `recording`. `crates/ui/src/lib.rs`: `UiSnapshot` expone `preview` y `node_thumbnails`. `crates/graph/src/lib.rs`: `NodeThumbnail{seq,width,height,pixels}` (máx 12x10, `new()->Option`, `pixel_at()->Option`), `GraphRunner::{record_thumbnail, thumbnail, thumbnails}`, `new_carrying` conserva thumbnails de nodos supervivientes. `crates/control/src/lib.rs`: reexport `NodeThumbnail` y `StudioController::{record_node_thumbnail, graph_thumbnails}`. `crates/app/src/record_live.rs`: `PreviewSink` con `publish_frame` (downscale nearest `downscale_frame_to_rgb` para `Rgba8`/`Bgra8`/`Nv12`/`Yuv420p` a 160x90 / 90x160, throttle 500 ms, swap de buffers), `publish_audio` (barras en nodo 2), `take_latest() -> PreviewUpdate`, `RecordLiveHandle::preview()`; `run_pipeline` conserva firma vía `run_pipeline_with_preview`. `crates/app/src/main.rs`: `UiRecording` guarda `preview`, `poll()` drena cada ~100 ms y aplica `set_preview_frame`/`set_node_thumbnail`, limpia con `clear_preview` al terminar. Tests nuevos (5 en `ui`, 2 en `record_live`) y corrección de lints `needless_late_init`, `manual_contains`, `chunks_exact_to_as_chunks`. | **Verificado en esta sesión**: `xtask verify` PASS, `xtask matrix` 4/4 PASS (-D warnings), CI simulada 526 passed / 0 failed / 11 ignored; `cargo fmt --all -- --check` clean |
 
 ### Prompts de continuación repetidos
 
@@ -113,14 +114,14 @@ y se agruparon por fase en la tabla.
 | `crates/capture` | Rust | Linux: portal+PipeWire, PipeWire directo, DRM/KMS, ALSA (`linux/*.rs`). Windows: DXGI Desktop Duplication, WASAPI, COM, `wasapi_format.rs` (`windows/*.rs`). |
 | `crates/audio` | Rust | Resampler con compensación de deriva, DSP (ganancia, soft limiter, noise gate, sidechain ducking), mixer, ring buffer, pipeline; 25 tests. |
 | `crates/container` | Rust | Trait `Muxer`, FLV, fMP4 fragmentado con `flush_fragment`, adaptador MKV; tests `ffprobe_tolerance.rs`. |
-| `crates/graph` | Rust | DAG tipado, conversiones explícitas, subgrafos, availability/fallback, `BranchPlan`/`Branch`, `GraphRunner`, presets, `.lcg` v2, `new_carrying`; 22 tests. |
+| `crates/graph` | Rust | DAG tipado, conversiones explícitas, subgrafos, availability/fallback, `BranchPlan`/`Branch`, `GraphRunner`, presets, `.lcg` v2, `new_carrying`, thumbnails cacheados por nodo; 24 tests. |
 | `crates/log` | Rust | `LIOCAST_LOG`/`LIOCAST_LOG_FILE`, timestamp monotónico, hilo/módulo, panic hook con flush. |
 | `crates/mkv` | Rust | Muxer/parser EBML/Matroska, streaming tolerante a cortes, fuzz de entradas malformadas. |
 | `crates/stream` | Rust | Multistreaming, doble lienzo, colas acotadas, `DropOldest` + resync por keyframe, `DropCounters`, reconexión/backoff, métricas. |
 | `crates/video` | Rust | Color BT.709/BT.2020 limitado/completo, Bayer 4x4/8x8 + ruido, alpha premultiplicado, crop/scale bilineal/bicúbico, NV12, SIMD AVX2/SSE4.1/NEON + fallback, composición 16:9+9:16; 64 tests. |
 | `crates/transport` | Rust | RTMP/RTMPS (TLS), SRT (`srt.rs`), WHIP (`whip.rs`); estados `Live`/`Contract`/`Unavailable`. |
 | `crates/auth` | Rust | OAuth/PKCE/state/loopback, SHA-256, `SystemOAuthClient`, tokens en llavero. |
-| `crates/control` | Rust | Perfiles, escenas, salidas, encoder, telemetría, perfiles HW; `hot_swap_graph`/`apply_graph_edit`/toggles atómicos con rollback. |
+| `crates/control` | Rust | Perfiles, escenas, salidas, encoder, telemetría, perfiles HW; `hot_swap_graph`/`apply_graph_edit`/toggles atómicos con rollback; `record_node_thumbnail`/`graph_thumbnails`. |
 | `crates/media` | Rust | Recorder sintético y `PacketRecorder` MKV/FLV/fMP4. |
 | `crates/hw-probe` | Rust | Enumeración PCI/GPU/VRAM/PCIe, caché, perfiles recomendados y smoke real por perfil (`Verified`/`ProbeFailed`/`Unverified`). |
 | `crates/platform` | Rust | Twitch/YouTube/TikTok/RTMP/RTMPS, validación/plan offline; `twitch_chat.rs`, `youtube_chat.rs`, `tiktok_bridge.rs`. |
@@ -132,9 +133,9 @@ y se agruparon por fase en la tabla.
 | `crates/net` | Rust | TCP, transporte en memoria, TLS 1.3 fail-closed (X25519/AES-128-GCM/SHA-256/X.509/roots del sistema), WebSocket (`ws.rs`), fuzz TLS. |
 | `crates/rtmp` | Rust | URL, AMF0, chunks y cliente RTMP/RTMPS (handshake/connect/publish/FLV sink). |
 | `crates/blood` | Rust | Runtime/ABI Blood↔Rust (`staticlib` Linux, loader dinámico DLL Windows). |
-| `crates/ui-core` | Rust | Estado del estudio, snap 16:9/9:16, chrome conmutable, bus mock, módulos por plataforma, vista nodos/telemetría, presets; 30 tests. |
-| `crates/ui` | Rust | Modelo/eventos, renderer software retro 960x540 (biseles, dithering, ruido), interacción puntero/teclado, vista de nodos, backend headless y ventanas X11/Win32; 40 tests. |
-| `crates/app` | Rust | CLI: `probe`, `record`, `record-live`, `preflight`, `vaapi-smoke`, `graph`, `ui`, `auth`, `widget`, `replay`, `self-test`; 35 tests + integración. |
+| `crates/ui-core` | Rust | Estado del estudio, snap 16:9/9:16, chrome conmutable, bus mock, módulos por plataforma, vista nodos/telemetría, presets; `PreviewState`/`PreviewSlot` y thumbnails por nodo (`set_preview_frame`/`set_node_thumbnail`); 34 tests. |
+| `crates/ui` | Rust | Modelo/eventos, renderer software retro adaptable 960x540–3840x2160 (base wide 1280x720, biseles, dithering, ruido), monitor dual 16:9+9:16 con preview real/mock, interacción puntero/teclado, vista de nodos, backend headless y ventanas X11/Win32 con resize; 45 tests. |
+| `crates/app` | Rust | CLI: `probe`, `record`, `record-live` (con `PreviewSink` hacia la UI), `preflight`, `vaapi-smoke`, `graph`, `ui`, `auth`, `widget`, `replay`, `self-test`; 37 tests + integración. |
 | `crates/xtask` | Rust | `verify`, `matrix` (4 targets), `package`, `windows-dll`; 12 tests. |
 | `blood/core`, `blood/probe`, `blood/probe-win` | Blood 0.0.23 | Reglas puras, sonda ABI/callbacks/hilos/traps y variante Windows sin callbacks importados. |
 | `web/` | HTML/CSS/JS estático | Sitio promocional retro (no es parte del binario), `vercel.json` (`outputDirectory: "web"`), tests con Bun (`web/test/*.test.js`). |
@@ -150,36 +151,40 @@ y se agruparon por fase en la tabla.
 
 ```sh
 cd "/home/marcy/Desktop/streamlabs linux blood/liucast"
+cargo fmt --all -- --check       # clean
 cargo run -q -p xtask -- verify
-# → verify: all checks passed (también con el entorno CI simulado: sin WAYLAND_DISPLAY,
-#   DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR ni DISPLAY, XDG_RUNTIME_DIR=/tmp/empty-runtime)
+# → verify: all checks passed
 
 cargo run -q -p xtask -- matrix
 # → matrix: 4 of 4 targets checked; runtime tests only ran on the host target
+#   (x86_64/aarch64 Linux y Windows MSVC; aviso esperado de DLL Blood omitida en Windows cross)
 
-cargo run -q -p xtask -- matrix
-# → matrix: 4 of 4 targets checked; runtime tests only ran on the host target
-#   (check + clippy -D warnings para x86_64/aarch64 Linux y Windows MSVC)
-
-cargo build -p liucast-app --bin liucast
-LIOCAST_LOG=trace LIOCAST_LOG_FILE=target/ui-run.log RUST_BACKTRACE=1 \
-  ./target/debug/liucast ui --mock
-
-# Reproducción del entorno de CI (sin portal/ALSA/DRM) usada para el arreglo de la fase 41:
+# Reproducción del entorno de CI (sin portal/ALSA/DRM; fase 41 y usada en la fase 42):
 mkdir -p /tmp/empty-runtime
 env -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY \
   XDG_RUNTIME_DIR=/tmp/empty-runtime cargo test --workspace -- --test-threads=1
-# → PASS (antes fallaban 6 tests de graph/control/reconnect)
+# → 526 passed; 0 failed; 11 ignored
+
+cargo test -p liucast-ui -p liucast-ui-core -p liucast-control -p liucast-graph --lib
+# → 45 / 34 / 13 / 24 ok
 ```
 
-Salida relevante de la UI:
+Fase 40 (para evidencia previa de la UI, no re-ejecutada en la fase 42):
+
+```sh
+cargo build -p liucast-app --bin liucast
+LIOCAST_LOG=trace LIOCAST_LOG_FILE=target/ui-run.log RUST_BACKTRACE=1 \
+  ./target/debug/liucast ui --mock
+```
+
+Salida relevante de la UI (fase 40):
 
 ```text
 ui: backend=X11; modules=[("twitch", Live), ("youtube", Live), ("tiktok", Contract), ("rtmp", Live), ("srt", Contract)]
 ui: layout=/home/marcy/.config/liucast/layout.json (...)
 ```
 
-Log (`target/ui-run.log`) verificó:
+Log (`target/ui-run.log`) verificó en la fase 40:
 
 - `libva.so.2` / `libva-drm.so.2` cargadas por `dlopen`; VA display sobre
   `/dev/dri/renderD128` con Mesa Gallium y AMD Radeon RX 6600M;
@@ -196,30 +201,40 @@ Log (`target/ui-run.log`) verificó:
 `spectacle -b -n -f -o target/ui-capture.png` generó una captura 2560x1440.
 La captura está en `liucast/target/ui-capture.png`.
 
+Pendiente de la fase 42 (viewport + preview): no se ejecutó la UI gráfica en
+esta sesión; la cobertura es la suite automática (`wide_layout_1280x720_*`,
+`preview_monitor_blits_real_frame_and_labels_mock`,
+`node_thumbnails_override_static_bitmap`,
+`canvas_switch_16_9_and_9_16_updates_editable_monitor`,
+`resize_keeps_hitmap_coherent`, `preview_sink_downscales_*`,
+`preview_sink_publishes_audio_bars_*`).
+
 ### 3.2 Conteo de tests por crate (grep `#[test]`)
 
 | Crate | Tests | Crate | Tests | Crate | Tests |
 |---|---:|---|---:|---|---:|
-| `net` | 64 | `video` | 64 | `ui` | 40 |
-| `app` | 35 | `ui-core` | 30 | `platform` | 30 |
+| `video` | 64 | `net` | 64 | `ui` | 45 |
+| `app` | 37 | `ui-core` | 34 | `platform` | 30 |
 | `codec` | 29 | `encoder` | 26 | `audio` | 25 |
-| `graph` | 22 | `rtmp` | 17 | `container` | 15 |
-| `auth` | 13 | `capture` | 12 | `control` | 12 |
-| `xtask` | 12 | `transport` | 10 | `mkv` | 9 |
-| `stream` | 9 | `blood` | 7 | `hw-probe` | 7 |
-| `encoding` | 6 | `log` | 6 | `media` | 6 |
-| `widget` | 6 | `core` | 4 | `sys` | 4 |
-| `replay` | 3 | `hal` | 2 | `secrets` | 2 |
-| **Total** | **527** | | | | |
+| `graph` | 24 | `rtmp` | 17 | `container` | 15 |
+| `control` | 13 | `auth` | 13 | `xtask` | 12 |
+| `capture` | 12 | `transport` | 10 | `stream` | 9 |
+| `mkv` | 9 | `hw-probe` | 7 | `blood` | 7 |
+| `widget` | 6 | `media` | 6 | `log` | 6 |
+| `encoding` | 6 | `sys` | 4 | `core` | 4 |
+| `replay` | 3 | `secrets` | 2 | `hal` | 2 |
+| **Total** | **541** | | | | |
 
 ### 3.3 Conteo de `TODO(opt-hw)` y estado de git
 
-- `grep -rn "TODO(opt-hw)" crates --include='*.rs'` → **73** marcadores en
-  código fuente.
-- `HANDOFF_OPT.md` → **19** referencias/marcadores priorizados.
-- `git log --oneline` → 18 commits en `main`; la fase 40 consolidó las fases
-  20–39 en el commit encima de `742e303` (2026-12-27).
-- `git status --porcelain` → vacío tras el push de la fase 40.
+- `grep -rn "TODO(opt-hw)" crates --include='*.rs'` → **77** marcadores en
+  código fuente (antes 73).
+- `HANDOFF_OPT.md` → **22** referencias/marcadores priorizados.
+- `git log --oneline` → 18 commits en `main`; `HEAD` = `252c43f` (`origin/main`,
+  tag `v0.2.0`); la fase 42 está en el árbol de trabajo (10 archivos
+  modificados) hasta el commit de cierre.
+- `git status --porcelain` → modificado durante la fase 42; vacío tras el
+  commit de cierre.
 - Tags locales/remotos: `v0.1.0` (`9345f9c`), `v0.1.1` (`5e9d657`) y `v0.2.0`
   (creado en la fase 40).
 - `gh release view v0.2.0 -R AmeliaDi/liucast` → `LiuCast v0.2.0` con los
@@ -263,9 +278,13 @@ La captura está en `liucast/target/ui-capture.png`.
    credenciales reales; TikTok sigue `Contract`/`Unavailable`.
 7. **Seguridad:** secretos en `String`/`[u8]` sin zeroización; TLS es subconjunto
    mínimo no auditado; no usar aún como garantía de producción.
-8. **Rendimiento:** 73 `TODO(opt-hw)` pendientes (SIMD/AVX2/NEON, zero-copy
+8. **Rendimiento:** 77 `TODO(opt-hw)` pendientes (SIMD/AVX2/NEON, zero-copy
    DMA-BUF/D3D11, ring buffers SPSC, TLS con AES-NI/ARMv8, UI dirty-rect, RCU
-   para hot-swap, MDCT AAC/Opus, etc.).
+   para hot-swap, MDCT AAC/Opus, downscale/blit del preview, etc.).
+11. **Preview en vivo solo en Linux:** `PreviewSink` lo alimenta `record-live`
+    desde el hilo de captura; en Windows el monitor wide pinta patrón `Mock` o
+    `SIN SENAL` y no hay prueba de rendimiento del renderer wide a 1280x720+
+    (sí tests de layout, hitmap, resize y blit).
 9. **Secretos del workspace:** `.ok` en la carpeta padre
    (`/home/marcy/Desktop/streamlabs linux blood/.ok`) contiene token de Vercel y
    cadenas de base de datos; está fuera del repo git y **no se reproduce** en

@@ -3,7 +3,9 @@ use std::ffi::{c_int, c_uint, c_void};
 use std::os::windows::ffi::OsStrExt;
 
 use super::interaction::{Interaction, Key, Modifiers};
-use super::{render_ui, HitMap, NATIVE_HEIGHT, NATIVE_WIDTH};
+use super::{
+    render_ui_sized, HitMap, MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH, WIDE_HEIGHT, WIDE_WIDTH,
+};
 use crate::{UiError, UiEvent, UiSnapshot};
 
 type Hwnd = *mut c_void;
@@ -68,6 +70,7 @@ struct BitmapInfo {
     colors: [Dword; 1],
 }
 
+const WM_SIZE: Uint = 0x0005;
 const WM_DESTROY: Uint = 0x0002;
 const WM_CLOSE: Uint = 0x0010;
 const WM_KEYDOWN: Uint = 0x0100;
@@ -152,6 +155,7 @@ enum RawInput {
     PointerDown(i32, i32, Modifiers),
     PointerMove(i32, i32),
     PointerUp,
+    Resize(i32, i32),
 }
 
 fn push_input(input: RawInput) {
@@ -186,6 +190,12 @@ unsafe extern "system" fn window_proc(
             WM_CLOSE => {
                 liucast_log::debug!("ui::win32", "WM_CLOSE -> quit");
                 PostQuitMessage(0);
+                0
+            }
+            WM_SIZE => {
+                let width = (l_param & 0xffff) as i32;
+                let height = ((l_param >> 16) & 0xffff) as i32;
+                push_input(RawInput::Resize(width, height));
                 0
             }
             WM_DESTROY => {
@@ -238,6 +248,8 @@ pub(super) struct Win32Backend {
     hitmap: HitMap,
     interaction: Interaction,
     events: VecDeque<UiEvent>,
+    width: usize,
+    height: usize,
 }
 
 impl Win32Backend {
@@ -281,6 +293,8 @@ impl Win32Backend {
                 hitmap: HitMap::default(),
                 interaction: Interaction::new(),
                 events: VecDeque::new(),
+                width: WIDE_WIDTH,
+                height: WIDE_HEIGHT,
             };
             backend.window = CreateWindowExW(
                 0,
@@ -289,8 +303,8 @@ impl Win32Backend {
                 0x00cf_0000,
                 i32::MIN,
                 i32::MIN,
-                NATIVE_WIDTH as c_int,
-                NATIVE_HEIGHT as c_int,
+                WIDE_WIDTH as c_int,
+                WIDE_HEIGHT as c_int,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 instance,
@@ -306,8 +320,8 @@ impl Win32Backend {
                 "ui::win32",
                 "window created: hwnd={:p} {}x{}",
                 backend.window,
-                NATIVE_WIDTH,
-                NATIVE_HEIGHT
+                WIDE_WIDTH,
+                WIDE_HEIGHT
             );
             Ok(backend)
         }
@@ -361,6 +375,23 @@ impl Win32Backend {
                     liucast_log::debug!("ui::win32", "event ButtonUp");
                     self.interaction.pointer_up(&mut self.events)
                 }
+                RawInput::Resize(width, height) => {
+                    if width > 0 && height > 0 {
+                        let new_width = (width as usize).clamp(MIN_WIDTH, MAX_WIDTH);
+                        let new_height = (height as usize).clamp(MIN_HEIGHT, MAX_HEIGHT);
+                        if (new_width, new_height) != (self.width, self.height) {
+                            self.width = new_width;
+                            self.height = new_height;
+                            liucast_log::info!(
+                                "ui::win32",
+                                "window resized to {}x{}",
+                                self.width,
+                                self.height
+                            );
+                            self.interaction.request_redraw();
+                        }
+                    }
+                }
             }
         }
         let event = self.events.pop_front();
@@ -373,11 +404,13 @@ impl Win32Backend {
     pub(super) fn present(&mut self, snapshot: &UiSnapshot) -> Result<(), UiError> {
         static PRESENT_LOGGED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
-        let rendered = render_ui(snapshot);
+        let rendered = render_ui_sized(snapshot, self.width, self.height);
         if !PRESENT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             liucast_log::info!(
                 "ui::win32",
-                "first present: {} pixels ({} bytes) src_align64={} widgets={} recording={} status={:?}",
+                "first present: {}x{} {} pixels ({} bytes) src_align64={} widgets={} recording={} status={:?}",
+                self.width,
+                self.height,
                 rendered.pixels.len(),
                 rendered.pixels.len() * 4,
                 (rendered.pixels.as_ptr() as usize) % 64,
@@ -423,8 +456,8 @@ impl Win32Backend {
         let info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: std::mem::size_of::<BitmapInfoHeader>() as Dword,
-                width: NATIVE_WIDTH as i32,
-                height: -(NATIVE_HEIGHT as i32),
+                width: self.width as i32,
+                height: -(self.height as i32),
                 planes: 1,
                 bit_count: 32,
                 compression: 0,
@@ -448,12 +481,12 @@ impl Win32Backend {
                 dc,
                 0,
                 0,
-                NATIVE_WIDTH as c_int,
-                NATIVE_HEIGHT as c_int,
+                self.width as c_int,
+                self.height as c_int,
                 0,
                 0,
-                NATIVE_WIDTH as c_int,
-                NATIVE_HEIGHT as c_int,
+                self.width as c_int,
+                self.height as c_int,
                 pixels.as_ptr().cast(),
                 &info,
                 0,

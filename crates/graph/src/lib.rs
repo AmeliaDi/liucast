@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use liucast_capture::{CaptureAvailability, CaptureBackendKind, CaptureRegistry};
 use liucast_codec::{AudioCodec, VideoCodec};
@@ -30,6 +31,12 @@ pub const PRESETS: &[&str] = &["16:9-twitch", "dual-16x9-9x16", "local-mkv-1min"
 /// Node box size in graph-local pixels (relative to the graph panel origin).
 pub const NODE_WIDTH: i32 = 104;
 pub const NODE_HEIGHT: i32 = 34;
+/// Pixel size of the cached per-node thumbnail (matches the UI bitmap
+/// thumbnail slot inside a node box).
+pub const THUMBNAIL_WIDTH: u32 = 12;
+pub const THUMBNAIL_HEIGHT: u32 = 10;
+/// Hard bound on the number of thumbnails kept per runner (one per node).
+pub const MAX_THUMBNAILS: usize = 128;
 /// Largest `x`/`y` a node origin may take inside the graph canvas.
 pub const GRAPH_MAX_X: i32 = 492;
 pub const GRAPH_MAX_Y: i32 = 260;
@@ -710,6 +717,48 @@ pub enum NodeAvailability {
     Live,
     Contract,
     Unavailable,
+}
+
+/// Last bitmap produced by a node, cached for UI previews.
+///
+/// Pixels are packed `0x00RRGGBB` in row-major order and must match
+/// `width * height`. The thumbnail is a *derived* view of the real frame: the
+/// pipeline owns the source pixels and downscales them once per publish.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NodeThumbnail {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u32>,
+}
+
+impl NodeThumbnail {
+    /// Builds a thumbnail, rejecting invalid sizes or mismatched buffers.
+    pub fn new(seq: u64, width: u32, height: u32, pixels: Vec<u32>) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        if width > THUMBNAIL_WIDTH || height > THUMBNAIL_HEIGHT {
+            return None;
+        }
+        if pixels.len() != (width as usize) * (height as usize) {
+            return None;
+        }
+        Some(Self {
+            seq,
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// Pixel at `(x, y)`, or `None` outside the bitmap.
+    pub fn pixel_at(&self, x: u32, y: u32) -> Option<u32> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        self.pixels.get((y * self.width + x) as usize).copied()
+    }
 }
 
 impl NodeAvailability {
@@ -2970,6 +3019,7 @@ pub struct GraphRunner {
     slots: Vec<NodeSlot>,
     branches: Vec<BranchMetrics>,
     seq: AtomicU64,
+    thumbnails: Mutex<BTreeMap<u64, NodeThumbnail>>,
 }
 
 impl GraphRunner {
@@ -3034,7 +3084,7 @@ impl GraphRunner {
             .collect();
         let solo_set: BTreeSet<u64> = plan.solo_nodes.iter().copied().collect();
 
-        let slots = ids
+        let slots: Vec<NodeSlot> = ids
             .into_iter()
             .map(|id| {
                 let archived = previous.and_then(|runner| runner.slot(id));
@@ -3088,11 +3138,29 @@ impl GraphRunner {
         let seq = previous
             .map(|runner| runner.seq.load(Ordering::Relaxed))
             .unwrap_or(0);
+        // Surviving nodes keep their last thumbnail across a hot-swap so the
+        // UI does not flash stale bitmaps for nodes that stayed in the plan.
+        let mut carried_thumbnails = BTreeMap::new();
+        if let Some(previous) = previous {
+            let guard = previous.lock_thumbnails();
+            for (node, thumbnail) in guard.iter() {
+                if ids_contains(&slots, *node) {
+                    carried_thumbnails.insert(*node, thumbnail.clone());
+                }
+            }
+        }
         Self {
             slots,
             branches,
             seq: AtomicU64::new(seq),
+            thumbnails: Mutex::new(carried_thumbnails),
         }
+    }
+
+    fn lock_thumbnails(&self) -> MutexGuard<'_, BTreeMap<u64, NodeThumbnail>> {
+        self.thumbnails
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn slot(&self, node: u64) -> Option<&NodeSlot> {
@@ -3164,6 +3232,51 @@ impl GraphRunner {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Stores the latest thumbnail for `node`. Returns `false` (without
+    /// replacing anything) when the node is not part of the plan or when the
+    /// thumbnail is older than the cached one, so out-of-order publishes from
+    /// concurrent branches never regress the UI preview.
+    // TODO(opt-hw): thumbnails are a derived 12x10 bitmap cloned under a
+    // BTreeMap mutex. The live engine should write them into a per-node fixed
+    // slot with a seqlock (double-buffer, no allocation, no lock) and let the
+    // UI read a consistent snapshot per redraw.
+    pub fn record_thumbnail(&self, node: u64, thumbnail: NodeThumbnail) -> bool {
+        if self.slot(node).is_none() {
+            return false;
+        }
+        if thumbnail.width == 0
+            || thumbnail.height == 0
+            || thumbnail.width > THUMBNAIL_WIDTH
+            || thumbnail.height > THUMBNAIL_HEIGHT
+            || thumbnail.pixels.len() != (thumbnail.width as usize) * (thumbnail.height as usize)
+        {
+            return false;
+        }
+        let mut guard = self.lock_thumbnails();
+        if let Some(existing) = guard.get(&node) {
+            if thumbnail.seq < existing.seq {
+                return false;
+            }
+        } else if guard.len() >= MAX_THUMBNAILS {
+            return false;
+        }
+        guard.insert(node, thumbnail);
+        true
+    }
+
+    /// Cached thumbnail for `node`, if any frame was published yet.
+    pub fn thumbnail(&self, node: u64) -> Option<NodeThumbnail> {
+        self.lock_thumbnails().get(&node).cloned()
+    }
+
+    /// Cached thumbnails in ascending node id order.
+    pub fn thumbnails(&self) -> Vec<(u64, NodeThumbnail)> {
+        self.lock_thumbnails()
+            .iter()
+            .map(|(node, thumbnail)| (*node, thumbnail.clone()))
+            .collect()
+    }
+
     /// Snapshot of per-node and per-branch metrics.
     pub fn metrics(&self) -> GraphMetrics {
         let current = self.seq.load(Ordering::Relaxed);
@@ -3213,6 +3326,10 @@ impl GraphRunner {
             compiled_at_seq: current,
         }
     }
+}
+
+fn ids_contains(slots: &[NodeSlot], node: u64) -> bool {
+    slots.binary_search_by_key(&node, |slot| slot.id).is_ok()
 }
 
 fn payload_key(payload: PortPayload) -> &'static str {
@@ -4561,5 +4678,79 @@ mod tests {
             .unwrap();
         assert_eq!(node4.evals, 1);
         assert_eq!(node4.cache_state, CacheState::Valid);
+    }
+
+    #[test]
+    fn node_thumbnail_validates_dimensions_and_keeps_latest_seq_per_node() {
+        let graph = Graph::preset_local_mkv_1min();
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        let runner = GraphRunner::new(&plan);
+        assert!(runner.thumbnails().is_empty());
+        assert!(runner.thumbnail(1).is_none());
+
+        let first = NodeThumbnail::new(1, 12, 10, vec![0x0011_2233; 120]).unwrap();
+        assert!(runner.record_thumbnail(1, first.clone()));
+        assert_eq!(runner.thumbnail(1), Some(first.clone()));
+        assert_eq!(runner.thumbnails().len(), 1);
+
+        // Same sequence is idempotent for the cache (replaces with equal data).
+        assert!(runner.record_thumbnail(1, first.clone()));
+        // Stale sequence never regresses the cached thumbnail.
+        let stale = NodeThumbnail::new(0, 12, 10, vec![0x00ff_0000; 120]).unwrap();
+        assert!(!runner.record_thumbnail(1, stale));
+        assert_eq!(runner.thumbnail(1), Some(first));
+
+        // Newer sequence replaces the bitmap.
+        let newer = NodeThumbnail::new(2, 12, 10, vec![0x0000_ff00; 120]).unwrap();
+        assert!(runner.record_thumbnail(1, newer.clone()));
+        assert_eq!(runner.thumbnail(1), Some(newer.clone()));
+        assert_eq!(newer.pixel_at(11, 9), Some(0x0000_ff00));
+        assert_eq!(newer.pixel_at(12, 0), None);
+
+        // Unknown node ids and malformed thumbnails are ignored.
+        assert!(!runner.record_thumbnail(999, NodeThumbnail::new(3, 12, 10, vec![0; 120]).unwrap()));
+        assert!(NodeThumbnail::new(3, 0, 10, Vec::new()).is_none());
+        assert!(NodeThumbnail::new(3, 12, 10, vec![0; 119]).is_none());
+        assert!(NodeThumbnail::new(3, THUMBNAIL_WIDTH + 1, 10, vec![0; 130]).is_none());
+        let bogus = NodeThumbnail {
+            seq: 4,
+            width: 12,
+            height: 10,
+            pixels: vec![0; 5],
+        };
+        assert!(!runner.record_thumbnail(1, bogus));
+        assert_eq!(runner.thumbnail(1), Some(newer));
+    }
+
+    #[test]
+    fn hot_swap_carries_thumbnails_only_for_surviving_nodes() {
+        let graph = Graph::preset_local_mkv_1min();
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        let runner = GraphRunner::new(&plan);
+        let node3 = NodeThumbnail::new(5, 12, 10, vec![0x00aa_bbcc; 120]).unwrap();
+        let node4 = NodeThumbnail::new(5, 12, 10, vec![0x0000_00ff; 120]).unwrap();
+        assert!(runner.record_thumbnail(3, node3.clone()));
+        assert!(runner.record_thumbnail(4, node4.clone()));
+
+        // Hot-swap: bypass the filter (node 3 survives as bypassed) and drop
+        // the filter->MKV connection so node 4 stays in the plan as inactive.
+        let mut edited = graph.clone();
+        edited.set_node_bypass(3, true).unwrap();
+        let plan2 = edited
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        let carried = GraphRunner::new_carrying(&plan2, &runner);
+        assert_eq!(carried.thumbnail(3), Some(node3));
+        let metrics = carried.metrics();
+        let survived: Vec<u64> = metrics.nodes.iter().map(|node| node.node).collect();
+        for (node, _) in carried.thumbnails() {
+            assert!(survived.contains(&node), "node {node} left the plan");
+        }
+        // The carried cache stays bounded by the surviving plan size.
+        assert!(carried.thumbnails().len() <= survived.len());
     }
 }
