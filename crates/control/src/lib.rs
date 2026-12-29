@@ -21,7 +21,7 @@ use liucast_stream::{
     Canvas, MultiStream, OutputConfig, OutputSendResult, OutputStats, PacketSink, StreamError,
     TransportKind,
 };
-use liucast_transport::{RtmpSink, RtmpSinkConfig, TransportError};
+use liucast_transport::{RtmpSink, RtmpSinkConfig, RtmpsSink, TransportError};
 
 /// Filter node in the default `local-mkv-1min` graph: the color/dither/noise
 /// stage that consumes each encoded video frame.
@@ -881,7 +881,32 @@ impl StudioController {
                     sinks.push((output.id, Box::new(sink)));
                 }
                 TransportKind::Rtmps => {
-                    return Err(ControlError::Transport(TransportError::TlsUnavailable))
+                    let key = self
+                        .stream_keys
+                        .get(&output.id)
+                        .cloned()
+                        .ok_or(ControlError::MissingCredential(output.id))?;
+                    // System trust roots are only wired for Linux/Windows; the
+                    // protocol status table reports RTMPS as Unavailable on
+                    // platforms without a root loader, so fail closed here too.
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = key;
+                        return Err(ControlError::Transport(TransportError::TlsUnavailable));
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        let video = self.codec_config_for(output.video_codec)?;
+                        let audio = self.codec_config_for(output.audio_codec)?;
+                        let sink = RtmpsSink::with_system_tls(RtmpSinkConfig {
+                            server_url: output.destination.clone(),
+                            stream_key: key,
+                            timeout: Duration::from_secs(5),
+                            video: Some(video),
+                            audio: Some(audio),
+                        });
+                        sinks.push((output.id, Box::new(sink)));
+                    }
                 }
                 TransportKind::Srt => {
                     return Err(ControlError::Transport(TransportError::ContractOnly(
@@ -1162,6 +1187,23 @@ mod tests {
             controller.start_outputs(),
             Err(ControlError::MissingCredential(1))
         ));
+    }
+
+    #[test]
+    fn rtmps_output_requires_a_keyring_credential_before_opening_tls() {
+        let mut profile = StudioProfile::new("test");
+        let mut output = OutputConfig::new(2, "RTMPS", Canvas::landscape_1080p60());
+        output.transport = TransportKind::Rtmps;
+        output.destination = "rtmps://127.0.0.1:1/live".into();
+        profile.outputs = vec![output];
+        let mut controller = StudioController::new(profile);
+        // No key was injected: RTMPS must fail closed on the missing credential
+        // instead of reporting a transport-level TLS error or dialing out.
+        assert!(matches!(
+            controller.start_outputs(),
+            Err(ControlError::MissingCredential(2))
+        ));
+        assert!(!controller.is_streaming());
     }
 
     #[test]
