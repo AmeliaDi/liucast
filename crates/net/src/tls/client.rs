@@ -606,17 +606,44 @@ fn parse_encrypted_extensions(body: &[u8]) -> Result<(), NetError> {
     cursor.finish().map_err(NetError::Tls)?;
     let mut extensions = Cursor::new(extensions);
     let mut saw_server_name = false;
+    let mut saw_supported_groups = false;
     while !extensions.is_empty() {
         let kind = extensions.u16().map_err(NetError::Tls)?;
-        let body = extensions.vector(2).map_err(NetError::Tls)?;
-        if kind == 0 && body.is_empty() && !saw_server_name {
+        let ext_body = extensions.vector(2).map_err(NetError::Tls)?;
+        match kind {
             // Empty server_name acknowledges the SNI extension we offered.
-            saw_server_name = true;
-        } else {
-            return Err(NetError::Tls(format!(
-                "unsupported EncryptedExtensions extension {kind} ({} bytes)",
-                body.len()
-            )));
+            0 if ext_body.is_empty() && !saw_server_name => saw_server_name = true,
+            // supported_groups (RFC 8446 §4.2.7): servers echo the client's
+            // offered list. We accept a well-formed NamedGroupList (u16 length
+            // prefix followed by u16 group ids, at least one, no duplicates).
+            10 if !saw_supported_groups => {
+                let mut groups = Cursor::new(ext_body);
+                let list = groups.vector(2).map_err(NetError::Tls)?;
+                groups.finish().map_err(NetError::Tls)?;
+                if list.len() < 2 || list.len() % 2 != 0 {
+                    return Err(NetError::Tls(
+                        "malformed supported_groups extension in EncryptedExtensions".into(),
+                    ));
+                }
+                let mut list = Cursor::new(list);
+                let mut seen = Vec::new();
+                while !list.is_empty() {
+                    let group = list.u16().map_err(NetError::Tls)?;
+                    if seen.contains(&group) {
+                        return Err(NetError::Tls(
+                            "duplicate group in supported_groups extension".into(),
+                        ));
+                    }
+                    seen.push(group);
+                }
+                saw_supported_groups = true;
+            }
+            _ => {
+                return Err(NetError::Tls(format!(
+                    "unsupported EncryptedExtensions extension {kind} ({} bytes)",
+                    ext_body.len()
+                )));
+            }
         }
     }
     Ok(())
@@ -707,6 +734,35 @@ mod tests {
         assert!(parse_certificate_list(&certificate).is_err());
         certificate[10] = 0;
         assert!(parse_certificate_list(&certificate).is_err());
+    }
+
+    #[test]
+    fn supported_groups_in_encrypted_extensions_are_validated_strictly() {
+        // EncryptedExtensions { supported_groups(10) = [x25519(0x001d)] }:
+        // outer extension vector length 8, ext 0x000a, body len 4, vector len 2,
+        // group 0x001d.
+        let valid = [0, 8, 0, 10, 0, 4, 0, 2, 0, 0x1d];
+        assert!(parse_encrypted_extensions(&valid).is_ok());
+        // Two groups, in order, are accepted (OpenSSL echoes x25519 + others).
+        let two_groups = [0, 12, 0, 10, 0, 8, 0, 6, 0, 0x1d, 0, 0x17, 0, 0x18];
+        assert!(parse_encrypted_extensions(&two_groups).is_ok());
+        // Duplicate supported_groups extension is rejected.
+        let duplicate_ext = [
+            0, 16, 0, 10, 0, 4, 0, 2, 0, 0x1d, 0, 10, 0, 4, 0, 2, 0, 0x1d,
+        ];
+        assert!(parse_encrypted_extensions(&duplicate_ext).is_err());
+        // Empty group list, odd-length group list and duplicated group ids are rejected.
+        let empty_list = [0, 8, 0, 10, 0, 4, 0, 0];
+        assert!(parse_encrypted_extensions(&empty_list).is_err());
+        let odd_list = [0, 8, 0, 10, 0, 4, 0, 1, 0, 0x1d];
+        assert!(parse_encrypted_extensions(&odd_list).is_err());
+        let dup_group = [0, 12, 0, 10, 0, 8, 0, 4, 0, 0x1d, 0, 0x1d];
+        assert!(parse_encrypted_extensions(&dup_group).is_err());
+        // Body length mismatching the inner vector or trailing bytes are rejected.
+        let bad_inner_len = [0, 8, 0, 10, 0, 4, 0, 2, 0, 0x1d, 0, 0];
+        assert!(parse_encrypted_extensions(&bad_inner_len).is_err());
+        let truncated = [0, 10, 0, 10, 0, 4, 0, 2, 0, 0x1d];
+        assert!(parse_encrypted_extensions(&truncated).is_err());
     }
 
     fn post_handshake_transport(incoming: Vec<u8>) -> TlsTransport {
