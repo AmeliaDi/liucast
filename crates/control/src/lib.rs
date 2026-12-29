@@ -13,7 +13,8 @@ use liucast_encoder::{
     OpenEncoder,
 };
 use liucast_graph::{
-    BranchPlan, DropKind, Graph, GraphError, GraphMetrics, GraphRunner, NodeKind, OutputNodeKind,
+    BranchPlan, DropKind, Graph, GraphError, GraphMetrics, GraphRunner, NodeAvailability, NodeKind,
+    OutputNodeKind,
 };
 use liucast_hw_probe::{HardwareRecommendation, OutputProfile};
 use liucast_stream::{
@@ -176,6 +177,11 @@ pub struct StudioController {
     graph: Graph,
     graph_plan: BranchPlan,
     graph_runner: GraphRunner,
+    /// Availability oracle used to compile graph plans. Production uses the
+    /// real host probe (`node_availability`); offline previews and tests can
+    /// inject a deterministic oracle so branch states never depend on
+    /// whether the machine has a portal, ALSA device or DRM node.
+    availability: fn(NodeKind) -> NodeAvailability,
     frame_seq: u64,
     /// Last seen cumulative drop counters per output id, so asynchronous
     /// worker drops (resync, sink failures) are attributed exactly once to
@@ -185,9 +191,28 @@ pub struct StudioController {
 
 impl StudioController {
     pub fn new(profile: StudioProfile) -> Self {
+        Self::new_with_availability(profile, liucast_graph::node_availability)
+    }
+
+    /// Same as [`StudioController::new`] but compiles graph plans through an
+    /// injected availability oracle. Used by deterministic tests and offline
+    /// previews; production callers keep [`StudioController::new`].
+    pub fn with_availability(
+        profile: StudioProfile,
+        availability: fn(NodeKind) -> NodeAvailability,
+    ) -> Self {
+        Self::new_with_availability(profile, availability)
+    }
+
+    fn new_with_availability(
+        profile: StudioProfile,
+        availability: fn(NodeKind) -> NodeAvailability,
+    ) -> Self {
         let synthetic_source = profile.video.codec == VideoCodec::RawRgba;
         let graph = Graph::preset_local_mkv_1min();
-        let graph_plan = graph.execution_plan().unwrap_or_default();
+        let graph_plan = graph
+            .compile_with_availability(availability)
+            .unwrap_or_default();
         let graph_runner = GraphRunner::new(&graph_plan);
         Self {
             profile,
@@ -205,6 +230,7 @@ impl StudioController {
             graph,
             graph_plan,
             graph_runner,
+            availability,
             frame_seq: 0,
             last_output_drops: BTreeMap::new(),
         }
@@ -235,7 +261,7 @@ impl StudioController {
     // video workers read it without a writer lock and without cloning the plan
     // on every edit; reuse the slot storage in place instead of rebuilding it.
     pub fn hot_swap_graph(&mut self, graph: Graph) -> Result<BranchPlan, ControlError> {
-        let plan = graph.execution_plan()?;
+        let plan = graph.compile_with_availability(self.availability)?;
         let runner = GraphRunner::new_carrying(&plan, &self.graph_runner);
         self.graph = graph;
         self.graph_plan = plan.clone();
@@ -1115,7 +1141,10 @@ mod tests {
 
     #[test]
     fn controller_owns_the_graph_preset_and_exposes_branch_metrics() {
-        let controller = StudioController::new(StudioProfile::new("graph"));
+        let controller = StudioController::with_availability(
+            StudioProfile::new("graph"),
+            liucast_graph::nominal_availability,
+        );
         assert_eq!(controller.graph().nodes.len(), 6);
         assert_eq!(controller.graph_plan().branches.len(), 2);
         let metrics = controller.graph_metrics();
@@ -1131,7 +1160,7 @@ mod tests {
             .iter()
             .find(|branch| branch.node == 6)
             .expect("TikTok branch");
-        // Real host: TikTok stays Contract (not Live) and degrades out.
+        // Nominal host: TikTok stays Contract (not Live) and degrades out.
         assert!(!tiktok.active);
         let telemetry = controller.telemetry();
         assert_eq!(telemetry.graph.branches.len(), 2);
@@ -1140,7 +1169,10 @@ mod tests {
 
     #[test]
     fn toggling_control_flags_recompiles_without_breaking_the_recording_branch() {
-        let mut controller = StudioController::new(StudioProfile::new("graph"));
+        let mut controller = StudioController::with_availability(
+            StudioProfile::new("graph"),
+            liucast_graph::nominal_availability,
+        );
         // Mute the TikTok output: MKV lane stays active.
         assert!(controller.toggle_node_mute(6).unwrap());
         assert!(controller.graph().node(6).unwrap().muted);

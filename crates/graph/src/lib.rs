@@ -790,6 +790,36 @@ pub fn node_availability(kind: NodeKind) -> NodeAvailability {
     }
 }
 
+/// Deterministic, host-independent availability oracle. It mirrors the
+/// declared cross-platform contract (what a fully provisioned Linux desktop
+/// reports): capture backends, filters and widgets are `Live`; MKV/fMP4,
+/// RTMP, Twitch and YouTube outputs are `Live`; TikToK, SRT and WHIP stay
+/// `Contract`; RTMPS is `Live` only where the fail-closed TLS stack exists.
+///
+/// Tests, offline previews and headless modes use it so their outcome never
+/// depends on whether the machine has a Wayland portal, ALSA device or DRM
+/// node. Production code must keep using [`node_availability`].
+pub fn nominal_availability(kind: NodeKind) -> NodeAvailability {
+    match kind {
+        NodeKind::Capture(_) | NodeKind::Filter(_) | NodeKind::Widget(_) => NodeAvailability::Live,
+        NodeKind::Output(OutputNodeKind::Mkv | OutputNodeKind::Fmp4) => NodeAvailability::Live,
+        NodeKind::Output(OutputNodeKind::Rtmp) => NodeAvailability::Live,
+        NodeKind::Output(OutputNodeKind::Twitch | OutputNodeKind::YouTube) => {
+            NodeAvailability::Live
+        }
+        NodeKind::Output(OutputNodeKind::TikTok | OutputNodeKind::Srt | OutputNodeKind::Whip) => {
+            NodeAvailability::Contract
+        }
+        NodeKind::Output(OutputNodeKind::Rtmps) => {
+            if cfg!(target_os = "linux") {
+                NodeAvailability::Live
+            } else {
+                NodeAvailability::Unavailable
+            }
+        }
+    }
+}
+
 fn parse_node_kind(type_name: &str, kind: &str) -> Option<NodeKind> {
     match (type_name, kind) {
         ("capture", "wayland-portal") => Some(NodeKind::Capture(CaptureNodeKind::WaylandPortal)),
@@ -2426,7 +2456,20 @@ impl Graph {
     /// Resolution of every input port of `node` in the degraded plan:
     /// connected (with its explicit conversion), fallback, or missing.
     pub fn port_statuses(&self, node: u64) -> Result<Vec<PortStatus>, GraphError> {
-        let plan = self.plan()?;
+        self.port_statuses_with_availability(node, node_availability)
+    }
+
+    /// Same as [`Graph::port_statuses`] but with an injected availability
+    /// oracle, mirroring [`Graph::plan_with_availability`].
+    pub fn port_statuses_with_availability<F>(
+        &self,
+        node: u64,
+        availability: F,
+    ) -> Result<Vec<PortStatus>, GraphError>
+    where
+        F: Fn(NodeKind) -> NodeAvailability,
+    {
+        let plan = self.plan_with_availability(availability)?;
         let active: BTreeSet<u64> = plan.order.iter().copied().collect();
         let graph_node = self.node(node).ok_or(GraphError::UnknownNode(node))?;
         let mut statuses = Vec::with_capacity(graph_node.inputs().len());
@@ -3787,7 +3830,7 @@ mod tests {
         assert!(after.is_fully_active());
         assert!(graph.reaches(widget, alert));
         assert!(!graph.reaches(alert, widget));
-        let planned = graph.plan().unwrap();
+        let planned = graph.plan_with_availability(nominal_availability).unwrap();
         assert!(planned.is_active(widget) && planned.is_active(alert));
         // Feedback survives the deterministic JSON round-trip.
         let json = graph.to_json().unwrap();
@@ -3851,9 +3894,9 @@ mod tests {
         assert_eq!(strict.order.len(), 6);
         assert!(strict.is_fully_active());
 
-        // Real host: TikTok is Contract, so it degrades out while the MKV
-        // recording path stays active.
-        let planned = graph.plan().unwrap();
+        // Nominal host (deterministic oracle): TikTok is Contract, so it
+        // degrades out while the MKV recording path stays active.
+        let planned = graph.plan_with_availability(nominal_availability).unwrap();
         assert!(planned.is_active(4), "local MKV must stay active");
         assert!(planned.is_active(1) && planned.is_active(3));
         assert!(!planned.is_active(6), "TikTok (Contract) must degrade");
@@ -3902,7 +3945,9 @@ mod tests {
 
         // Port statuses: node 4 has video/audio connected with explicit
         // conversions, widget/control connected identity.
-        let statuses = graph.port_statuses(4).unwrap();
+        let statuses = graph
+            .port_statuses_with_availability(4, nominal_availability)
+            .unwrap();
         assert!(matches!(
             statuses[0],
             PortStatus::Connected {
@@ -3937,7 +3982,9 @@ mod tests {
             .add_node(NodeKind::Filter(FilterKind::AudioMix), 120, 0, None)
             .unwrap();
         partial.connect(mic, 0, mix, 0).unwrap();
-        let statuses = partial.port_statuses(mix).unwrap();
+        let statuses = partial
+            .port_statuses_with_availability(mix, nominal_availability)
+            .unwrap();
         assert!(matches!(statuses[0], PortStatus::Connected { .. }));
         assert_eq!(statuses[1], PortStatus::Fallback(PortFallback::Silence));
     }
@@ -3994,8 +4041,10 @@ mod tests {
             );
         }
 
-        // Real host: TikTok stays Contract and only its branch degrades.
-        let real = graph.execution_plan().unwrap();
+        // Nominal host: TikTok stays Contract and only its branch degrades.
+        let real = graph
+            .compile_with_availability(nominal_availability)
+            .unwrap();
         let mkv = real
             .branches
             .iter()
@@ -4350,13 +4399,15 @@ mod tests {
             .nodes
             .iter()
             .any(|node| node.kind == NodeKind::Widget(WidgetNodeKind::Chat)));
-        let plan = twitch.execution_plan().unwrap();
+        let plan = twitch
+            .compile_with_availability(nominal_availability)
+            .unwrap();
         let branch = plan
             .branches
             .iter()
             .find(|branch| branch.output_node == Some(4))
             .expect("Twitch branch");
-        // Real host: RTMP/Twitch is Live, so the 16:9 Twitch lane compiles in.
+        // Nominal host: RTMP/Twitch is Live, so the 16:9 Twitch lane compiles in.
         assert!(branch.active);
 
         let dual = Graph::preset("dual-16x9-9x16").unwrap();
@@ -4372,7 +4423,9 @@ mod tests {
         assert_eq!(dual.subgraph(1).unwrap().canvas, Some(1));
         assert_eq!(dual.subgraph(2).unwrap().canvas, Some(2));
         assert!(dual.subgraph(2).unwrap().is_compound());
-        let plan = dual.execution_plan().unwrap();
+        let plan = dual
+            .compile_with_availability(nominal_availability)
+            .unwrap();
         let twitch_branch = plan
             .branches
             .iter()
@@ -4384,7 +4437,7 @@ mod tests {
             .iter()
             .find(|branch| branch.output_node == Some(6))
             .expect("TikTok 9:16 branch");
-        // TikTok stays Contract on the real host: never a fake live lane.
+        // TikTok stays Contract: never a fake live lane.
         assert!(!tiktok_branch.active);
 
         assert_eq!(

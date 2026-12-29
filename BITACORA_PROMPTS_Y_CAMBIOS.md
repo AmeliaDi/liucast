@@ -91,6 +91,7 @@ cambios acumulados.
 | 38 | «corre la versión linux déjame ver cómo va» | Compilación (`cargo build -p liucast-app --bin liucast`), ejecución de `./target/debug/liucast ui --mock` con `LIOCAST_LOG=trace LIOCAST_LOG_FILE=target/ui-run.log`; ventana X11 mapeada; captura con `spectacle`; proceso estable sin ERROR/WARN. | **Verificado en esta sesión** (ver §3) |
 | 39 | «haz un `.md` con todos los prompts corridos en general y cambios» | `BITACORA_PROMPTS_Y_CAMBIOS.md` (este documento), en la raíz de `liucast/`. | Generado |
 | 40 | «haz push a github al main todo en main. y actualiza todo todo tambien el .md etc» | Consolidación de fases 20–39 en un commit sobre `main`; `web/` actualizada a `0.2.0` (HTML, `app.js`, `package.json`, tests); `CHANGELOG.md` con `0.2.0` sin `Unreleased`; `HANDOFF_OPT.md`, `PROJECT_CONTEXT_AND_PROMPTS.md` y esta bitácora movidos a la raíz de `liucast/` y actualizados; tag `v0.2.0` empujado → workflow `release.yml` (verify + matrix + package + `gh release create`) y redeploy de Vercel desde `main`. | `xtask verify` PASS, `xtask matrix` 4/4 PASS, `bun test` 30/30 PASS |
+| 41 | Continuar el arreglo del CI de la release `v0.2.0` (run `52460458714` falló en “Run host verification”): los tests de `graph`/`control` asumían portal/ALSA reales del host. | `crates/graph/src/lib.rs`: nuevo oráculo determinista `nominal_availability(kind)` (contrato de plataforma, sin sondear filesystem/portal) y `Graph::port_statuses_with_availability`; los tests que dependían del host usan `plan_with_availability`/`compile_with_availability`/`port_statuses_with_availability` con ese oráculo (el comportamiento de producción sigue usando `node_availability`). `crates/control/src/lib.rs`: `StudioController` guarda el oráculo con el que compila los planes (`with_availability` para tests/preview offline; `new` sigue usando `node_availability`) y `hot_swap_graph` lo reutiliza. `crates/app/tests/reconnect_mkv.rs`: el sink de prueba registra el `Instant` antes de publicar el contador de intentos (corrige una carrera que hacía intermitente `destination_drop_reconnects…`). | **Verificado en esta sesión**, incluido el entorno CI simulado (`env -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY`): `cargo test --workspace -- --test-threads=1` PASS, `xtask verify` PASS, `xtask matrix` 4/4 PASS, `bun test` 30/30 PASS |
 
 ### Prompts de continuación repetidos
 
@@ -150,7 +151,11 @@ y se agruparon por fase en la tabla.
 ```sh
 cd "/home/marcy/Desktop/streamlabs linux blood/liucast"
 cargo run -q -p xtask -- verify
-# → verify: all checks passed
+# → verify: all checks passed (también con el entorno CI simulado: sin WAYLAND_DISPLAY,
+#   DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR ni DISPLAY, XDG_RUNTIME_DIR=/tmp/empty-runtime)
+
+cargo run -q -p xtask -- matrix
+# → matrix: 4 of 4 targets checked; runtime tests only ran on the host target
 
 cargo run -q -p xtask -- matrix
 # → matrix: 4 of 4 targets checked; runtime tests only ran on the host target
@@ -159,6 +164,12 @@ cargo run -q -p xtask -- matrix
 cargo build -p liucast-app --bin liucast
 LIOCAST_LOG=trace LIOCAST_LOG_FILE=target/ui-run.log RUST_BACKTRACE=1 \
   ./target/debug/liucast ui --mock
+
+# Reproducción del entorno de CI (sin portal/ALSA/DRM) usada para el arreglo de la fase 41:
+mkdir -p /tmp/empty-runtime
+env -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY \
+  XDG_RUNTIME_DIR=/tmp/empty-runtime cargo test --workspace -- --test-threads=1
+# → PASS (antes fallaban 6 tests de graph/control/reconnect)
 ```
 
 Salida relevante de la UI:

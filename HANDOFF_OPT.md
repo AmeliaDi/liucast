@@ -631,10 +631,20 @@ reproducibles de la sección 3.
     - El `.lcg` exige versión exactamente 2; no hay tabla de migraciones
       intermedias (v2 es la primera versión con cabecera; JSON v1 se acepta sin
       cabecera). El JSON interno sigue siendo `schema_version = 1`, no cambia.
-    - `hot_swap_graph` recompila con la disponibilidad real del host
-      (`execution_plan`), no con oráculos; en `record-live` el gate sigue
-      usando `--graph` + `compile_with_availability(Live)` para el carril 9:16
-      local (TikTok sigue `Contract` en el host).
+    - `hot_swap_graph` recompila con el oráculo guardado en el controlador
+      (`StudioController::new` usa la disponibilidad real del host vía
+      `node_availability`; `with_availability(.., nominal_availability)` existe
+      para tests y previews offline deterministas). En `record-live` el gate
+      sigue usando `--graph` + `compile_with_availability(Live)` para el carril
+      9:16 local (TikTok sigue `Contract` en el host).
+    - `liucast_graph::nominal_availability` es el oráculo determinista del
+      contrato de plataforma (captura/filtros/widgets y MKV/fMP4/RTMP/Twitch/
+      YouTube `Live`; TikTok/SRT/WHIP `Contract`; RTMPS `Live` solo en Linux).
+      Los tests que antes asumían portal/ALSA del host usan
+      `plan_with_availability`/`compile_with_availability`/
+      `port_statuses_with_availability` con ese oráculo, de modo que la suite
+      pasa igual en un runner de CI sin Wayland/ALSA/DRM. Producción sigue
+      usando `node_availability`.
     - `record-live --graph` no verifica que el grafo cargado conserve los nodos
       4/6 antes de compilar: si faltan, el gate falla reportando que la rama
       16:9 no está activa (mensaje `grafo: la rama de grabacion 16:9 (nodo 4)
@@ -642,3 +652,13 @@ reproducibles de la sección 3.
     - Los tests de caos usan sinks falsos (`CollectSink`/`FailingSink`) sin red
       ni encoder VA-API real; el cambio de resolución de entrada se prueba en
       `encode_video` RAW de `StudioController`, no en captura real.
+29. **Oráculo de disponibilidad determinista y CI (fase 41).**
+    `liucast-graph::nominal_availability(kind)` y
+    `Graph::port_statuses_with_availability`; `StudioController::with_availability`
+    guarda el oráculo con el que compila `new`/`hot_swap_graph`;
+    `crates/app/tests/reconnect_mkv.rs` registra el `Instant` del intento de
+    reconexión antes de publicar el contador (elimina la carrera que hacía
+    intermitente el test de backoff). Verificado con el entorno CI simulado
+    (`env -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u
+    DISPLAY XDG_RUNTIME_DIR=/tmp/empty-runtime`): `cargo test --workspace --
+    --test-threads=1` PASS, `xtask verify` PASS y `xtask matrix` 4/4 PASS.

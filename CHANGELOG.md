@@ -5,6 +5,22 @@ Todos los cambios relevantes de LiuCast. El workspace sigue una sola versión
 `.github/workflows/release.yml`, que ejecuta `xtask verify`, `xtask matrix`,
 `xtask package` y publica los artefactos en el release de GitHub.
 
+## [Unreleased]
+
+### Corregido
+
+- **CI sin portal/ALSA/DRM:** los tests de `liucast-graph` y
+  `liucast-control` ya no dependen de la disponibilidad real del host. Se
+  añade el oráculo determinista `liucast_graph::nominal_availability` (contrato
+  de plataforma) y `Graph::port_statuses_with_availability`; los tests usan
+  `plan_with_availability`/`compile_with_availability`/
+  `port_statuses_with_availability` con ese oráculo. `StudioController` guarda
+  el oráculo (`with_availability` para tests/previews; `new` sigue usando
+  `node_availability`).
+- **Test de reconexión intermitente:** `crates/app/tests/reconnect_mkv.rs`
+  registra el `Instant` antes de publicar el contador de intentos y espera a
+  que ambos estén visibles, eliminando la carrera en el test de backoff.
+
 ## [0.2.0] - 2026-12-28
 
 ### Añadido

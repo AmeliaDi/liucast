@@ -80,12 +80,16 @@ impl PacketSink for DroppingDestinationSink {
     }
 
     fn reconnect(&mut self) -> Result<(), SinkError> {
-        self.state.reconnect_attempts.fetch_add(1, Ordering::AcqRel);
+        // Record the timestamp before publishing the attempt counter so a
+        // reader that observes `reconnect_attempts >= 3` can never see fewer
+        // than three timestamps.
+        let attempt_at = Instant::now();
         self.state
             .attempt_times
             .lock()
             .map_err(|_| SinkError::fatal("drop sink mutex poisoned"))?
-            .push(Instant::now());
+            .push(attempt_at);
+        self.state.reconnect_attempts.fetch_add(1, Ordering::AcqRel);
         if self.state.online.load(Ordering::Acquire) {
             Ok(())
         } else {
@@ -244,7 +248,14 @@ fn destination_drop_reconnects_with_backoff_while_other_outputs_and_mkv_stay_act
 
     // Backoff must be exponential between reconnects (20ms, 40ms, 80ms cap).
     wait_for(
-        || state_916.reconnect_attempts.load(Ordering::Acquire) >= 3,
+        || {
+            state_916.reconnect_attempts.load(Ordering::Acquire) >= 3
+                && state_916
+                    .attempt_times
+                    .lock()
+                    .map(|times| times.len() >= 3)
+                    .unwrap_or(false)
+        },
         "third backoff attempt",
     );
     let attempt_times = state_916.attempt_times.lock().unwrap().clone();
