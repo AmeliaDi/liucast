@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::ffi::{c_int, c_uint, c_void};
 use std::os::windows::ffi::OsStrExt;
 
-use super::interaction::{Interaction, Key};
+use super::interaction::{Interaction, Key, Modifiers};
 use super::{render_ui, HitMap, NATIVE_HEIGHT, NATIVE_WIDTH};
 use crate::{UiError, UiEvent, UiSnapshot};
 
@@ -71,6 +71,7 @@ struct BitmapInfo {
 const WM_DESTROY: Uint = 0x0002;
 const WM_CLOSE: Uint = 0x0010;
 const WM_KEYDOWN: Uint = 0x0100;
+const WM_CHAR: Uint = 0x0102;
 const WM_LBUTTONDOWN: Uint = 0x0201;
 const WM_LBUTTONUP: Uint = 0x0202;
 const WM_MOUSEMOVE: Uint = 0x0200;
@@ -113,6 +114,7 @@ unsafe extern "system" {
     fn SetWindowTextW(window: Hwnd, text: *const u16) -> c_int;
     fn SetCapture(window: Hwnd) -> Hwnd;
     fn ReleaseCapture() -> c_int;
+    fn GetKeyState(virtual_key: c_int) -> i16;
 }
 
 #[link(name = "gdi32")]
@@ -146,7 +148,8 @@ static mut INPUT_QUEUE: VecDeque<RawInput> = VecDeque::new();
 
 enum RawInput {
     Key(usize),
-    PointerDown(i32, i32),
+    Char(u32),
+    PointerDown(i32, i32, Modifiers),
     PointerMove(i32, i32),
     PointerUp,
 }
@@ -181,6 +184,7 @@ unsafe extern "system" fn window_proc(
     unsafe {
         match message {
             WM_CLOSE => {
+                liucast_log::debug!("ui::win32", "WM_CLOSE -> quit");
                 PostQuitMessage(0);
                 0
             }
@@ -192,11 +196,21 @@ unsafe extern "system" fn window_proc(
                 push_input(RawInput::Key(w_param));
                 0
             }
+            WM_CHAR => {
+                push_input(RawInput::Char(w_param as u32));
+                0
+            }
             WM_LBUTTONDOWN => {
                 SetCapture(window);
+                let mods = Modifiers {
+                    shift: (GetKeyState(0x10) as u16 & 0x8000) != 0,
+                    ctrl: (GetKeyState(0x11) as u16 & 0x8000) != 0,
+                    alt: (GetKeyState(0x12) as u16 & 0x8000) != 0,
+                };
                 push_input(RawInput::PointerDown(
                     (l_param & 0xffff) as i16 as i32,
                     ((l_param >> 16) & 0xffff) as i16 as i32,
+                    mods,
                 ));
                 0
             }
@@ -235,12 +249,13 @@ impl Win32Backend {
                 .collect::<Vec<u16>>()
         };
         let class_name = wide("LiuCast.Native.1985");
-        let title = wide("LiuCast - local studio");
+        let title = wide("LiuCast - estudio local");
         // SAFETY: all strings are NUL-terminated UTF-16 and structures use the
         // documented Win32 ABI on both x86_64 and aarch64.
         unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
             if instance.is_null() {
+                liucast_log::warn!("ui::win32", "GetModuleHandleW returned null");
                 return Err(UiError::Unsupported("Win32 module handle is unavailable"));
             }
             let class = WndClassW {
@@ -256,6 +271,7 @@ impl Win32Backend {
                 class_name: class_name.as_ptr(),
             };
             if RegisterClassW(&class) == 0 {
+                liucast_log::warn!("ui::win32", "RegisterClassW failed");
                 return Err(UiError::Unsupported("Win32 class registration failed"));
             }
             let mut backend = Self {
@@ -281,10 +297,18 @@ impl Win32Backend {
                 std::ptr::null_mut(),
             );
             if backend.window.is_null() {
+                liucast_log::error!("ui::win32", "CreateWindowExW returned null");
                 return Err(UiError::Unsupported("Win32 window creation failed"));
             }
             ShowWindow(backend.window, 5);
             UpdateWindow(backend.window);
+            liucast_log::info!(
+                "ui::win32",
+                "window created: hwnd={:p} {}x{}",
+                backend.window,
+                NATIVE_WIDTH,
+                NATIVE_HEIGHT
+            );
             Ok(backend)
         }
     }
@@ -311,42 +335,86 @@ impl Win32Backend {
             match input {
                 RawInput::Key(vk) => {
                     if let Some(key) = Key::from_win32_vk(vk) {
+                        liucast_log::debug!("ui::win32", "event KeyDown vk=0x{vk:x}");
                         self.interaction.key(key, &mut self.events);
                     }
                 }
-                RawInput::PointerDown(x, y) => {
+                RawInput::Char(code) => {
+                    if let Some(ch) = char::from_u32(code) {
+                        if !ch.is_control() {
+                            liucast_log::debug!("ui::win32", "event Char {ch:?}");
+                            self.interaction.key(Key::Char(ch), &mut self.events);
+                        }
+                    }
+                }
+                RawInput::PointerDown(x, y, mods) => {
+                    liucast_log::debug!("ui::win32", "event ButtonDown x={x} y={y}");
                     self.interaction
-                        .pointer_down(&self.hitmap, x, y, &mut self.events)
+                        .pointer_down_with(&self.hitmap, x, y, mods, &mut self.events)
                 }
                 RawInput::PointerMove(x, y) => {
+                    liucast_log::trace!("ui::win32", "event Motion x={x} y={y}");
                     self.interaction
                         .pointer_move(&self.hitmap, x, y, &mut self.events)
                 }
-                RawInput::PointerUp => self.interaction.pointer_up(&mut self.events),
+                RawInput::PointerUp => {
+                    liucast_log::debug!("ui::win32", "event ButtonUp");
+                    self.interaction.pointer_up(&mut self.events)
+                }
             }
         }
-        Ok(self.events.pop_front())
+        let event = self.events.pop_front();
+        if let Some(event) = &event {
+            liucast_log::debug!("ui::win32", "emitting UiEvent: {event:?}");
+        }
+        Ok(event)
     }
 
     pub(super) fn present(&mut self, snapshot: &UiSnapshot) -> Result<(), UiError> {
+        static PRESENT_LOGGED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
         let rendered = render_ui(snapshot);
+        if !PRESENT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            liucast_log::info!(
+                "ui::win32",
+                "first present: {} pixels ({} bytes) src_align64={} widgets={} recording={} status={:?}",
+                rendered.pixels.len(),
+                rendered.pixels.len() * 4,
+                (rendered.pixels.as_ptr() as usize) % 64,
+                snapshot.layout.widgets.len(),
+                snapshot.recording,
+                snapshot.status
+            );
+        }
         let pixels = rendered.pixels;
         self.hitmap = rendered.hitmap;
-        self.interaction.sync(snapshot.recording);
+        self.interaction.sync(
+            snapshot.recording,
+            snapshot.streaming,
+            snapshot.config.is_some(),
+            snapshot
+                .config
+                .map(|config| config.text_focus)
+                .unwrap_or(false),
+            snapshot.view_mode,
+        );
+        self.interaction
+            .sync_flags(snapshot.palette_open, snapshot.inspector_text_focus);
         let title = format!(
-            "LiuCast | {} | NOISE {} | DITHER {} | MOCK {}",
+            "LiuCast | {} | MODO {} | RUIDO {} | TRAMA {} | MOCK {}",
             snapshot.status,
+            snapshot.view_mode.label_es(),
             if snapshot.chrome.noise_enabled {
-                "ON"
+                "SI"
             } else {
-                "OFF"
+                "NO"
             },
             if snapshot.chrome.dither_enabled {
-                "ON"
+                "SI"
             } else {
-                "OFF"
+                "NO"
             },
-            if snapshot.mock_enabled { "ON" } else { "OFF" },
+            if snapshot.mock_enabled { "SI" } else { "NO" },
         );
         let title: Vec<u16> = std::ffi::OsStr::new(&title)
             .encode_wide()
@@ -400,6 +468,7 @@ impl Win32Backend {
 
 impl Drop for Win32Backend {
     fn drop(&mut self) {
+        liucast_log::debug!("ui::win32", "closing Win32 window={:p}", self.window);
         // SAFETY: the window and class belong to this backend instance.
         unsafe {
             if !self.window.is_null() {
@@ -409,5 +478,6 @@ impl Drop for Win32Backend {
                 UnregisterClassW(self.class_name.as_ptr(), self.instance);
             }
         }
+        liucast_log::debug!("ui::win32", "Win32 backend closed");
     }
 }

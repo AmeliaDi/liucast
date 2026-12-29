@@ -10,6 +10,7 @@ liucast-codec = { path = "../codec" }
 liucast-encoder = { path = "../encoder" }
 liucast-encoding = { path = "../encoding" }
 liucast-hal = { path = "../hal" }
+liucast-log = { path = "../log" }
 liucast-sys = { path = "../sys" }
 
 [lib]

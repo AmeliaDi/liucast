@@ -6,6 +6,8 @@ use liucast_net::{NetError, Transport};
 use crate::RtmpError;
 
 pub const DEFAULT_CHUNK_SIZE: usize = 128;
+/// Upper bound accepted from a peer `Set Chunk Size` message (16 MiB).
+pub const MAX_PEER_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 pub const MSG_SET_CHUNK_SIZE: u8 = 1;
 pub const MSG_ACKNOWLEDGEMENT: u8 = 3;
 pub const MSG_USER_CONTROL: u8 = 4;
@@ -195,10 +197,7 @@ impl RtmpChunkDecoder {
                     timestamp: state.timestamp,
                     payload: core::mem::take(&mut state.payload),
                 };
-                if message.type_id == MSG_SET_CHUNK_SIZE && message.payload.len() >= 4 {
-                    self.chunk_size =
-                        u32::from_be_bytes(message.payload[..4].try_into().unwrap()) as usize;
-                }
+                self.apply_peer_chunk_size(&message);
                 return Ok(message);
             }
 
@@ -214,12 +213,25 @@ impl RtmpChunkDecoder {
                     timestamp: state.timestamp,
                     payload: core::mem::take(&mut state.payload),
                 };
-                if message.type_id == MSG_SET_CHUNK_SIZE && message.payload.len() >= 4 {
-                    self.chunk_size =
-                        u32::from_be_bytes(message.payload[..4].try_into().unwrap()) as usize;
-                }
+                self.apply_peer_chunk_size(&message);
                 return Ok(message);
             }
+        }
+    }
+
+    /// Applies a peer `Set Chunk Size` message. Zero or huge values would
+    /// stall the decoder (`chunk_len == 0` never consumes input) or allow an
+    /// unbounded read, so they are ignored and the current size is kept.
+    fn apply_peer_chunk_size(&mut self, message: &RtmpMessage) {
+        if message.type_id != MSG_SET_CHUNK_SIZE || message.payload.len() < 4 {
+            return;
+        }
+        let Ok(bytes) = message.payload[..4].try_into() else {
+            return;
+        };
+        let size = u32::from_be_bytes(bytes) as usize;
+        if (1..=MAX_PEER_CHUNK_SIZE).contains(&size) {
+            self.chunk_size = size;
         }
     }
 }
@@ -324,5 +336,144 @@ mod tests {
         let mut decoder = RtmpChunkDecoder::new();
         decoder.set_chunk_size(2);
         assert_eq!(decoder.read_message(&mut transport).unwrap(), message);
+    }
+
+    #[test]
+    fn zero_chunk_size_from_peer_is_ignored_and_keeps_decoding() {
+        // A peer sending `Set Chunk Size = 0` used to make `chunk_len = 0`
+        // and spin forever without consuming input.
+        let mut bytes = RtmpChunkWriter::new(128)
+            .encode_message(
+                2,
+                &RtmpMessage {
+                    type_id: MSG_SET_CHUNK_SIZE,
+                    stream_id: 0,
+                    timestamp: 0,
+                    payload: vec![0, 0, 0, 0],
+                },
+            )
+            .unwrap();
+        let video = RtmpMessage {
+            type_id: MSG_VIDEO,
+            stream_id: 1,
+            timestamp: 0,
+            payload: vec![1, 2, 3],
+        };
+        bytes.extend_from_slice(&RtmpChunkWriter::new(128).encode_message(2, &video).unwrap());
+        let mut transport = MemoryTransport::new(bytes);
+        let mut decoder = RtmpChunkDecoder::new();
+        let first = decoder.read_message(&mut transport).unwrap();
+        assert_eq!(first.type_id, MSG_SET_CHUNK_SIZE);
+        let second = decoder.read_message(&mut transport).unwrap();
+        assert_eq!(second, video);
+    }
+
+    #[test]
+    fn huge_chunk_size_from_peer_is_capped() {
+        let mut bytes = RtmpChunkWriter::new(128)
+            .encode_message(
+                2,
+                &RtmpMessage {
+                    type_id: MSG_SET_CHUNK_SIZE,
+                    stream_id: 0,
+                    timestamp: 0,
+                    payload: u32::MAX.to_be_bytes().to_vec(),
+                },
+            )
+            .unwrap();
+        let video = RtmpMessage {
+            type_id: MSG_VIDEO,
+            stream_id: 1,
+            timestamp: 0,
+            payload: vec![1, 2, 3],
+        };
+        bytes.extend_from_slice(&RtmpChunkWriter::new(128).encode_message(2, &video).unwrap());
+        let mut transport = MemoryTransport::new(bytes);
+        let mut decoder = RtmpChunkDecoder::new();
+        assert!(decoder.read_message(&mut transport).is_ok());
+        assert!(decoder.chunk_size <= MAX_PEER_CHUNK_SIZE);
+        assert_eq!(decoder.read_message(&mut transport).unwrap(), video);
+    }
+
+    #[test]
+    fn valid_chunk_size_from_peer_is_applied() {
+        let mut bytes = RtmpChunkWriter::new(128)
+            .encode_message(
+                2,
+                &RtmpMessage {
+                    type_id: MSG_SET_CHUNK_SIZE,
+                    stream_id: 0,
+                    timestamp: 0,
+                    payload: 4_096_u32.to_be_bytes().to_vec(),
+                },
+            )
+            .unwrap();
+        let video = RtmpMessage {
+            type_id: MSG_VIDEO,
+            stream_id: 1,
+            timestamp: 0,
+            payload: vec![7; 5_000],
+        };
+        bytes.extend_from_slice(
+            &RtmpChunkWriter::new(4_096)
+                .encode_message(2, &video)
+                .unwrap(),
+        );
+        let mut transport = MemoryTransport::new(bytes);
+        let mut decoder = RtmpChunkDecoder::new();
+        assert_eq!(
+            decoder.read_message(&mut transport).unwrap().type_id,
+            MSG_SET_CHUNK_SIZE
+        );
+        assert_eq!(decoder.chunk_size, 4_096);
+        assert_eq!(decoder.read_message(&mut transport).unwrap(), video);
+    }
+
+    #[test]
+    fn short_set_chunk_size_payload_is_ignored() {
+        let mut bytes = RtmpChunkWriter::new(128)
+            .encode_message(
+                2,
+                &RtmpMessage {
+                    type_id: MSG_SET_CHUNK_SIZE,
+                    stream_id: 0,
+                    timestamp: 0,
+                    payload: vec![0, 0],
+                },
+            )
+            .unwrap();
+        let video = RtmpMessage {
+            type_id: MSG_VIDEO,
+            stream_id: 1,
+            timestamp: 0,
+            payload: vec![9; 300],
+        };
+        bytes.extend_from_slice(&RtmpChunkWriter::new(128).encode_message(2, &video).unwrap());
+        let mut transport = MemoryTransport::new(bytes);
+        let mut decoder = RtmpChunkDecoder::new();
+        assert_eq!(
+            decoder.read_message(&mut transport).unwrap().type_id,
+            MSG_SET_CHUNK_SIZE
+        );
+        assert_eq!(decoder.chunk_size, DEFAULT_CHUNK_SIZE);
+        assert_eq!(decoder.read_message(&mut transport).unwrap(), video);
+    }
+
+    #[test]
+    fn random_bytes_never_panic_or_hang() {
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state >> 16
+        };
+        for _ in 0..2_000 {
+            let len = (next() % 64) as usize;
+            let data: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let mut transport = MemoryTransport::new(data);
+            let mut decoder = RtmpChunkDecoder::new();
+            let _ = decoder.read_message(&mut transport);
+        }
     }
 }

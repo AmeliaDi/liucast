@@ -1,4 +1,4 @@
-//! Dependency-free VA-API H.264 encoding through DRM render nodes.
+//! Dependency-free VA-API H.264/HEVC encoding through DRM render nodes.
 //!
 //! The FFI declarations in this module mirror libva 1.x's public C ABI. Only
 //! plain integer/pointer records are used; C bitfield aggregates are represented
@@ -10,6 +10,7 @@ use std::mem::{size_of, zeroed};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use liucast_codec::{
     BitstreamFormat, Codec, EncodedPacket, FrameRate, VideoCodec, VideoParameters, VideoProfile,
@@ -26,6 +27,14 @@ const VA_INVALID_ID: u32 = u32::MAX;
 const VA_PROFILE_H264_MAIN: c_int = 6;
 const VA_PROFILE_H264_HIGH: c_int = 7;
 const VA_PROFILE_H264_CONSTRAINED_BASELINE: c_int = 13;
+const VA_PROFILE_HEVC_MAIN: c_int = 17;
+const VA_PROFILE_HEVC_MAIN10: c_int = 18;
+#[allow(dead_code)] // TODO(opt-hw): AV1 VA-API encode is not exposed by current AMD drivers.
+const VA_PROFILE_AV1_0: c_int = 32;
+#[allow(dead_code)]
+const VA_PROFILE_AV1_1: c_int = 33;
+#[allow(dead_code)]
+const VA_PROFILE_AV1_2: c_int = 39;
 const VA_ENTRYPOINT_ENC_SLICE: c_int = 6;
 const VA_ENTRYPOINT_ENC_SLICE_LP: c_int = 8;
 const VA_CONFIG_ATTRIB_RT_FORMAT: c_int = 0;
@@ -55,6 +64,8 @@ const VA_ENC_PACKED_HEADER_PICTURE: u32 = 2;
 const VA_ENC_PACKED_HEADER_SLICE: u32 = 4;
 const VA_PICTURE_H264_INVALID: u32 = 1;
 const VA_PICTURE_H264_SHORT_TERM_REFERENCE: u32 = 8;
+const VA_PICTURE_HEVC_INVALID: u32 = 1;
+const VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE: u32 = 0x10;
 const VA_CODED_BUF_STATUS_BAD_BITSTREAM: u32 = 0x8000;
 const RTLD_NOW: c_int = 2;
 
@@ -75,8 +86,11 @@ impl Library {
         // SAFETY: `name` is NUL-terminated and remains alive for the call.
         let handle = unsafe { dlopen(name.as_ptr(), RTLD_NOW) };
         if handle.is_null() {
-            return Err(dynamic_loader_error(name));
+            let error = dynamic_loader_error(name);
+            liucast_log::warn!("encoder::vaapi", "dlopen failed: {error}");
+            return Err(error);
         }
+        liucast_log::debug!("encoder::vaapi", "dlopen ok: {}", name.to_string_lossy());
         Ok(Self { handle })
     }
 
@@ -102,6 +116,11 @@ impl Library {
             return Err(format!("{}: {message}", name.to_string_lossy()));
         }
         if symbol.is_null() {
+            liucast_log::warn!(
+                "encoder::vaapi",
+                "dlsym {} returned null",
+                name.to_string_lossy()
+            );
             return Err(format!("{} resolved to null", name.to_string_lossy()));
         }
         // SAFETY: VA-API exports functions with the exact signatures requested
@@ -116,6 +135,7 @@ impl Drop for Library {
             // SAFETY: this object uniquely owns a live dlopen handle.
             let _ = unsafe { dlclose(self.handle) };
             self.handle = ptr::null_mut();
+            liucast_log::debug!("encoder::vaapi", "dlclose");
         }
     }
 }
@@ -324,6 +344,229 @@ struct VaEncSliceParameterBufferH264 {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct VaPictureHevc {
+    picture_id: u32,
+    pic_order_cnt: i32,
+    flags: u32,
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VaEncSequenceParameterBufferHevc {
+    general_profile_idc: u8,
+    general_level_idc: u8,
+    general_tier_flag: u8,
+    intra_period: u32,
+    intra_idr_period: u32,
+    ip_period: u32,
+    bits_per_second: u32,
+    pic_width_in_luma_samples: u16,
+    pic_height_in_luma_samples: u16,
+    seq_fields: u32,
+    log2_min_luma_coding_block_size_minus3: u8,
+    log2_diff_max_min_luma_coding_block_size: u8,
+    log2_min_transform_block_size_minus2: u8,
+    log2_diff_max_min_transform_block_size: u8,
+    max_transform_hierarchy_depth_inter: u8,
+    max_transform_hierarchy_depth_intra: u8,
+    pcm_sample_bit_depth_luma_minus1: u32,
+    pcm_sample_bit_depth_chroma_minus1: u32,
+    log2_min_pcm_luma_coding_block_size_minus3: u32,
+    log2_max_pcm_luma_coding_block_size_minus3: u32,
+    vui_parameters_present_flag: u8,
+    vui_fields: u32,
+    aspect_ratio_idc: u8,
+    sar_width: u32,
+    sar_height: u32,
+    vui_num_units_in_tick: u32,
+    vui_time_scale: u32,
+    min_spatial_segmentation_idc: u16,
+    max_bytes_per_pic_denom: u8,
+    max_bits_per_min_cu_denom: u8,
+    scc_fields: u32,
+    va_reserved: [u32; 7],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VaEncPictureParameterBufferHevc {
+    decoded_curr_pic: VaPictureHevc,
+    reference_frames: [VaPictureHevc; 15],
+    coded_buf: u32,
+    collocated_ref_pic_index: u8,
+    last_picture: u8,
+    pic_init_qp: u8,
+    diff_cu_qp_delta_depth: u8,
+    pps_cb_qp_offset: i8,
+    pps_cr_qp_offset: i8,
+    num_tile_columns_minus1: u8,
+    num_tile_rows_minus1: u8,
+    column_width_minus1: [u8; 19],
+    row_height_minus1: [u8; 21],
+    log2_parallel_merge_level_minus2: u8,
+    ctu_max_bitsize_allowed: u8,
+    num_ref_idx_l0_default_active_minus1: u8,
+    num_ref_idx_l1_default_active_minus1: u8,
+    slice_pic_parameter_set_id: u8,
+    nal_unit_type: u8,
+    pic_fields: u32,
+    hierarchical_level_plus1: u8,
+    va_byte_reserved: u8,
+    scc_fields: u16,
+    va_reserved: [u32; 15],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VaEncSliceParameterBufferHevc {
+    slice_segment_address: u32,
+    num_ctu_in_slice: u32,
+    slice_type: u8,
+    slice_pic_parameter_set_id: u8,
+    num_ref_idx_l0_active_minus1: u8,
+    num_ref_idx_l1_active_minus1: u8,
+    ref_pic_list0: [VaPictureHevc; 15],
+    ref_pic_list1: [VaPictureHevc; 15],
+    luma_log2_weight_denom: u8,
+    delta_chroma_log2_weight_denom: i8,
+    delta_luma_weight_l0: [i8; 15],
+    luma_offset_l0: [i8; 15],
+    delta_chroma_weight_l0: [[i8; 2]; 15],
+    chroma_offset_l0: [[i8; 2]; 15],
+    delta_luma_weight_l1: [i8; 15],
+    luma_offset_l1: [i8; 15],
+    delta_chroma_weight_l1: [[i8; 2]; 15],
+    chroma_offset_l1: [[i8; 2]; 15],
+    max_num_merge_cand: u8,
+    slice_qp_delta: i8,
+    slice_cb_qp_offset: i8,
+    slice_cr_qp_offset: i8,
+    slice_beta_offset_div2: i8,
+    slice_tc_offset_div2: i8,
+    slice_fields: u32,
+    pred_weight_table_bit_offset: u32,
+    pred_weight_table_bit_length: u32,
+    va_reserved: [u32; 6],
+}
+
+// AV1 VA-API structures are defined for ABI completeness. Current AMD drivers
+// expose no AV1 encode entrypoint, so these are never instantiated in live paths.
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct VaEncSequenceParameterBufferAv1 {
+    seq_profile: u8,
+    seq_level_idx: u8,
+    seq_tier: u8,
+    hierarchical_flag: u8,
+    intra_period: u32,
+    ip_period: u32,
+    bits_per_second: u32,
+    seq_fields: u32,
+    order_hint_bits_minus_1: u8,
+    va_reserved: [u32; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct VaEncSegParamAv1 {
+    seg_flags: u8,
+    segment_number: u8,
+    feature_data: [[i16; 8]; 8],
+    feature_mask: [u8; 8],
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct VaEncWarpedMotionParamsAv1 {
+    wmtype: i32,
+    wmmat: [i32; 8],
+    invalid: u8,
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct VaEncPictureParameterBufferAv1 {
+    frame_width_minus_1: u16,
+    frame_height_minus_1: u16,
+    reconstructed_frame: u32,
+    coded_buf: u32,
+    reference_frames: [u32; 8],
+    ref_frame_idx: [u8; 7],
+    hierarchical_level_plus1: u8,
+    primary_ref_frame: u8,
+    order_hint: u8,
+    refresh_frame_flags: u8,
+    reserved8bits1: u8,
+    ref_frame_ctrl_l0: u32,
+    ref_frame_ctrl_l1: u32,
+    picture_flags: u32,
+    seg_id_block_size: u8,
+    num_tile_groups_minus1: u8,
+    temporal_id: u8,
+    filter_level: [u8; 2],
+    filter_level_u: u8,
+    filter_level_v: u8,
+    loop_filter_flags: u8,
+    superres_scale_denominator: u8,
+    interpolation_filter: u8,
+    ref_deltas: [i8; 8],
+    mode_deltas: [i8; 2],
+    base_qindex: u8,
+    y_dc_delta_q: u8,
+    u_dc_delta_q: u8,
+    u_ac_delta_q: u8,
+    v_dc_delta_q: u8,
+    v_ac_delta_q: u8,
+    min_base_qindex: u8,
+    max_base_qindex: u8,
+    qmatrix_flags: u16,
+    reserved16bits1: u16,
+    mode_control_flags: u32,
+    segments: VaEncSegParamAv1,
+    tile_cols: u8,
+    tile_rows: u8,
+    reserved16bits2: u16,
+    width_in_sbs_minus_1: [u16; 63],
+    height_in_sbs_minus_1: [u16; 63],
+    context_update_tile_id: u16,
+    cdef_damping_minus_3: u8,
+    cdef_bits: u8,
+    cdef_y_strengths: [u8; 8],
+    cdef_uv_strengths: [u8; 8],
+    loop_restoration_flags: u16,
+    wm: [VaEncWarpedMotionParamsAv1; 7],
+    bit_offset_qindex: u32,
+    bit_offset_segmentation: u32,
+    bit_offset_loopfilter_params: u32,
+    bit_offset_cdef_params: u32,
+    size_in_bits_cdef_params: u32,
+    byte_offset_frame_hdr_obu_size: u32,
+    size_in_bits_frame_hdr_obu: u32,
+    tile_group_obu_hdr_info: u8,
+    number_skip_frames: u8,
+    reserved16bits3: u16,
+    skip_frames_reduced_size: i32,
+    va_reserved: [u32; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct VaEncTileGroupBufferAv1 {
+    tg_start: u8,
+    tg_end: u8,
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct VaEncMiscParameterRateControl {
     bits_per_second: u32,
     target_percentage: u32,
@@ -398,6 +641,10 @@ zero_default!(
     VaEncSequenceParameterBufferH264,
     VaEncPictureParameterBufferH264,
     VaEncSliceParameterBufferH264,
+    VaPictureHevc,
+    VaEncSequenceParameterBufferHevc,
+    VaEncPictureParameterBufferHevc,
+    VaEncSliceParameterBufferHevc,
     VaEncMiscParameterRateControl,
     MiscRateControl,
     VaEncMiscParameterFrameRate,
@@ -584,11 +831,17 @@ unsafe impl Send for VaDisplay {}
 
 impl VaDisplay {
     fn open(path: &Path) -> Result<Self, EncoderError> {
+        liucast_log::debug!("encoder::vaapi", "opening VA display on {}", path.display());
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)
             .map_err(|error| {
+                liucast_log::warn!(
+                    "encoder::vaapi",
+                    "cannot open DRM render node {}: {error}",
+                    path.display()
+                );
                 EncoderError::Backend(format!(
                     "cannot open DRM render node {}: {error}",
                     path.display()
@@ -599,6 +852,11 @@ impl VaDisplay {
         // at least as long as the VA display.
         let handle = unsafe { (api.get_display_drm)(file.as_raw_fd()) };
         if handle.is_null() {
+            liucast_log::warn!(
+                "encoder::vaapi",
+                "vaGetDisplayDRM returned null for {}",
+                path.display()
+            );
             return Err(EncoderError::Backend(format!(
                 "vaGetDisplayDRM returned null for {}",
                 path.display()
@@ -620,6 +878,14 @@ impl VaDisplay {
         };
         display.check("vaInitialize", status)?;
         display.initialized = true;
+        liucast_log::info!(
+            "encoder::vaapi",
+            "VA display initialized on {}: driver={} api={}.{}",
+            display.path.display(),
+            display.vendor(),
+            display.major,
+            display.minor
+        );
         Ok(display)
     }
 
@@ -638,6 +904,11 @@ impl VaDisplay {
                 .to_string_lossy()
                 .into_owned()
         };
+        liucast_log::error!(
+            "encoder::vaapi",
+            "{operation} failed on {}: {message} (VAStatus {status})",
+            self.path.display()
+        );
         Err(EncoderError::Backend(format!(
             "{operation} failed on {}: {message} (VAStatus {status})",
             self.path.display()
@@ -662,6 +933,7 @@ impl VaDisplay {
 impl Drop for VaDisplay {
     fn drop(&mut self) {
         if self.initialized {
+            liucast_log::debug!("encoder::vaapi", "vaTerminate on {}", self.path.display());
             // SAFETY: all contexts, buffers, images and surfaces owned by the
             // session are destroyed before this display is terminated.
             let _ = unsafe { (self.api.terminate)(self.handle) };
@@ -744,21 +1016,45 @@ impl VaapiBackend {
             selected_device: None,
             info: EncoderBackendInfo {
                 kind: EncoderBackendKind::Vaapi,
-                name: "VA-API H.264 DRM encoder".into(),
+                name: "VA-API DRM encoder".into(),
                 hardware: true,
-                supported_codecs: vec![Codec::Video(VideoCodec::H264)],
+                supported_codecs: Vec::new(),
                 availability: Availability::Unavailable,
                 reason: "VA-API was not probed".into(),
             },
         };
         match probe_devices(backend.requested_device.as_deref(), true) {
             Ok(capabilities) => {
+                let mut codecs = Vec::new();
+                for family in [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1] {
+                    if capabilities
+                        .profiles
+                        .iter()
+                        .any(|profile| profile.profile.codec() == family)
+                    {
+                        codecs.push(Codec::Video(family));
+                    }
+                }
+                backend.info.supported_codecs = codecs;
                 backend.info.availability = Availability::Live;
                 backend.info.reason = format!(
-                    "{}: VA display, H.264 config/context and NV12 surfaces opened; real encoding is not marked verified by detection",
+                    "{}: VA display, encode config/context and NV12 surfaces opened; real encoding is verified only by `vaapi-smoke`/hw-probe",
                     capabilities.driver
                 );
                 backend.selected_device = Some(capabilities.device);
+                liucast_log::info!(
+                    "encoder::vaapi",
+                    "probe ok: device={} driver={} api={}.{} profiles={:?}",
+                    backend
+                        .selected_device
+                        .as_deref()
+                        .unwrap_or(Path::new("?"))
+                        .display(),
+                    capabilities.driver,
+                    capabilities.api_major,
+                    capabilities.api_minor,
+                    capabilities.profiles
+                );
             }
             Err(error) => {
                 backend.info.availability = if Path::new("/dev/dri").is_dir() {
@@ -767,13 +1063,20 @@ impl VaapiBackend {
                     Availability::Unavailable
                 };
                 backend.info.reason = error.to_string();
+                liucast_log::warn!("encoder::vaapi", "probe failed: {error}");
             }
         }
         backend
     }
 
-    /// Opens a VA display, queries all requested H.264 profiles and encode
-    /// entrypoints, and verifies that a small NV12 encoding session can open.
+    /// Returns the DRM render node that passed probing, when one was found.
+    pub fn selected_device(&self) -> Option<&Path> {
+        self.selected_device.as_deref()
+    }
+
+    /// Opens a VA display, queries all requested encode profiles and encode
+    /// entrypoints, and verifies that a small H.264 NV12 encoding session can
+    /// open on the selected render node.
     pub fn probe(&self) -> Result<VaapiCapabilities, EncoderError> {
         probe_devices(self.requested_device.as_deref(), true)
     }
@@ -827,7 +1130,7 @@ impl VaapiBackend {
                 packet.validate().map_err(|error| {
                     EncoderError::Backend(format!("invalid VA-API packet metadata: {error}"))
                 })?;
-                if packet.codec != Codec::Video(VideoCodec::H264)
+                if packet.codec != Codec::Video(session.codec)
                     || packet.format != BitstreamFormat::AnnexB
                     || packet.track_id != 1
                     || packet.pts != pts
@@ -956,12 +1259,23 @@ fn probe_devices(
             Ok(capabilities)
         })();
         match attempt {
-            Ok(capabilities) => return Ok(capabilities),
-            Err(error) => errors.push(format!("{}: {error}", path.display())),
+            Ok(capabilities) => {
+                liucast_log::info!(
+                    "encoder::vaapi",
+                    "selected VA-API device {} ({} profiles)",
+                    path.display(),
+                    capabilities.profiles.len()
+                );
+                return Ok(capabilities);
+            }
+            Err(error) => {
+                liucast_log::debug!("encoder::vaapi", "{}: {error}", path.display());
+                errors.push(format!("{}: {error}", path.display()));
+            }
         }
     }
     Err(EncoderError::Backend(format!(
-        "no usable VA-API H.264 session: {}",
+        "no usable VA-API encode session: {}",
         errors.join("; ")
     )))
 }
@@ -1070,6 +1384,10 @@ fn query_capabilities(display: &VaDisplay) -> Result<VaapiCapabilities, EncoderE
             VA_PROFILE_H264_CONSTRAINED_BASELINE,
             VideoProfile::H264Baseline,
         ),
+        (VA_PROFILE_HEVC_MAIN, VideoProfile::H265Main),
+        (VA_PROFILE_HEVC_MAIN10, VideoProfile::H265Main10),
+        (VA_PROFILE_AV1_0, VideoProfile::Av1Main),
+        (VA_PROFILE_AV1_1, VideoProfile::Av1High),
     ];
     let mut supported = Vec::new();
     for (profile, public_profile) in requested {
@@ -1122,7 +1440,7 @@ fn query_capabilities(display: &VaDisplay) -> Result<VaapiCapabilities, EncoderE
     }
     if supported.is_empty() {
         return Err(EncoderError::Backend(
-            "driver exposes no H.264 High/Main/ConstrainedBaseline EncSlice/EncSliceLP CBR configuration"
+            "driver exposes no VA-API encode profile (H.264/HEVC/AV1) with EncSlice/EncSliceLP CBR configuration"
                 .into(),
         ));
     }
@@ -1140,6 +1458,11 @@ fn va_profile(profile: VideoProfile) -> c_int {
         VideoProfile::H264High => VA_PROFILE_H264_HIGH,
         VideoProfile::H264Main => VA_PROFILE_H264_MAIN,
         VideoProfile::H264Baseline => VA_PROFILE_H264_CONSTRAINED_BASELINE,
+        VideoProfile::H265Main => VA_PROFILE_HEVC_MAIN,
+        VideoProfile::H265Main10 => VA_PROFILE_HEVC_MAIN10,
+        VideoProfile::Av1Main => VA_PROFILE_AV1_0,
+        VideoProfile::Av1High => VA_PROFILE_AV1_1,
+        VideoProfile::Av1Professional => VA_PROFILE_AV1_2,
         _ => VA_PROFILE_H264_HIGH,
     }
 }
@@ -1148,14 +1471,27 @@ fn select_configuration(
     capabilities: &VaapiCapabilities,
     requested: VideoProfile,
 ) -> Result<(VideoProfile, VaapiEntrypoint), EncoderError> {
+    // Fallbacks never cross codec families: an H.265 request must not silently
+    // turn into H.264 output, and AV1 without an encode entrypoint stays a
+    // deterministic `UnsupportedCodec` error.
     let mut profiles = vec![requested];
-    for fallback in [
-        VideoProfile::H264High,
-        VideoProfile::H264Main,
-        VideoProfile::H264Baseline,
-    ] {
-        if !profiles.contains(&fallback) {
-            profiles.push(fallback);
+    let fallbacks: &[VideoProfile] = match requested.codec() {
+        VideoCodec::H264 => &[
+            VideoProfile::H264High,
+            VideoProfile::H264Main,
+            VideoProfile::H264Baseline,
+        ],
+        VideoCodec::H265 => &[VideoProfile::H265Main],
+        VideoCodec::Av1 => &[
+            VideoProfile::Av1Main,
+            VideoProfile::Av1High,
+            VideoProfile::Av1Professional,
+        ],
+        _ => &[],
+    };
+    for fallback in fallbacks {
+        if !profiles.contains(fallback) {
+            profiles.push(*fallback);
         }
     }
     for profile in profiles {
@@ -1172,9 +1508,10 @@ fn select_configuration(
             }
         }
     }
-    Err(EncoderError::InvalidConfig(
-        "requested H.264 profile has no usable VA-API CBR fallback".into(),
-    ))
+    Err(EncoderError::UnsupportedCodec {
+        backend: EncoderBackendKind::Vaapi,
+        codec: Codec::Video(requested.codec()),
+    })
 }
 
 struct VaapiSession {
@@ -1183,6 +1520,7 @@ struct VaapiSession {
     context: u32,
     surfaces: Vec<u32>,
     image: Option<VaImage>,
+    codec: VideoCodec,
     width: u32,
     height: u32,
     coded_width: u32,
@@ -1215,15 +1553,25 @@ impl VaapiSession {
             .video
             .as_ref()
             .ok_or_else(|| EncoderError::InvalidConfig("VA-API requires a video stream".into()))?;
-        if video.codec != VideoCodec::H264 {
+        if !matches!(
+            video.codec,
+            VideoCodec::H264 | VideoCodec::H265 | VideoCodec::Av1
+        ) {
             return Err(EncoderError::UnsupportedCodec {
                 backend: EncoderBackendKind::Vaapi,
                 codec: Codec::Video(video.codec),
             });
         }
+        if video.profile.codec() != video.codec {
+            return Err(EncoderError::InvalidConfig(format!(
+                "video profile {} does not match codec {}",
+                video.profile.name(),
+                video_codec_name(video.codec)
+            )));
+        }
         if settings.max_b_frames != 0 || video.max_b_frames != 0 {
             return Err(EncoderError::InvalidConfig(
-                "VA-API H.264 backend requires max_b_frames=0".into(),
+                "VA-API backend requires max_b_frames=0".into(),
             ));
         }
         if settings.keyframe_interval == 0 {
@@ -1241,21 +1589,33 @@ impl VaapiSession {
             ));
         }
         if video.bit_depth != 8 || video.chroma != liucast_codec::ChromaSubsampling::Yuv420 {
-            return Err(EncoderError::InvalidConfig(
-                "VA-API H.264 backend supports only 8-bit YUV 4:2:0".into(),
-            ));
+            return Err(EncoderError::InvalidConfig(format!(
+                "VA-API {} backend supports only 8-bit YUV 4:2:0",
+                video_codec_name(video.codec)
+            )));
         }
-        if !(10..=255).contains(&video.level) {
-            return Err(EncoderError::InvalidConfig(
-                "H.264 level_idc must fit in 8 bits and be non-zero".into(),
-            ));
+        let level_range = match video.codec {
+            VideoCodec::H264 => 10..=255,
+            VideoCodec::H265 => 1..=255,
+            VideoCodec::Av1 => 1..=31,
+            _ => 10..=255,
+        };
+        if !level_range.contains(&video.level) {
+            return Err(EncoderError::InvalidConfig(format!(
+                "{} level_idc {} is outside the valid range {}..={}",
+                video_codec_name(video.codec),
+                video.level,
+                level_range.start(),
+                level_range.end()
+            )));
         }
         let bitrate_kbps = match settings.rate_control {
             RateControl::Cbr { bitrate_kbps } => bitrate_kbps,
             _ => {
-                return Err(EncoderError::InvalidConfig(
-                    "VA-API H.264 backend supports CBR only".into(),
-                ))
+                return Err(EncoderError::InvalidConfig(format!(
+                    "VA-API {} backend supports CBR only",
+                    video_codec_name(video.codec)
+                )))
             }
         };
         let bitrate_bps = bitrate_kbps.checked_mul(1_000).ok_or_else(|| {
@@ -1285,6 +1645,9 @@ impl VaapiSession {
                 video.width, video.height, config_support.max_width, config_support.max_height
             )));
         }
+        // TODO(opt-hw): HEVC/AV1 use CTU-sized (min 64-px) alignment in the
+        // VA-API headers; 16-px alignment matches the host driver's libavcodec
+        // reference output for 4:2:0 Main and keeps NV12 surface reuse simple.
         let coded_width = align_16(video.width)?;
         let coded_height = align_16(video.height)?;
         if coded_width / 16 > u32::from(u16::MAX)
@@ -1293,8 +1656,17 @@ impl VaapiSession {
             || coded_height > c_int::MAX as u32
         {
             return Err(EncoderError::InvalidConfig(
-                "video dimensions exceed VA-API/H.264 limits".into(),
+                "video dimensions exceed VA-API limits".into(),
             ));
+        }
+        if video.codec == VideoCodec::Av1 {
+            // TODO(opt-hw): AV1 VA-API encode path not verified; current AMD
+            // drivers expose AV1 decode-only profiles, so refuse instead of
+            // emitting an unvalidated AV1 configuration.
+            return Err(EncoderError::UnsupportedCodec {
+                backend: EncoderBackendKind::Vaapi,
+                codec: Codec::Video(VideoCodec::Av1),
+            });
         }
 
         let mut config = VA_INVALID_ID;
@@ -1325,13 +1697,17 @@ impl VaapiSession {
                 &mut config,
             )
         };
-        display.check("vaCreateConfig(H264 CBR)", status)?;
+        display.check(
+            &format!("vaCreateConfig({} CBR)", video_codec_name(video.codec)),
+            status,
+        )?;
         let mut session = Self {
             display,
             config,
             context: VA_INVALID_ID,
             surfaces: Vec::new(),
             image: None,
+            codec: video.codec,
             width: video.width,
             height: video.height,
             coded_width,
@@ -1347,6 +1723,23 @@ impl VaapiSession {
             previous_recon: None,
         };
         session.create_resources()?;
+        liucast_log::info!(
+            "encoder::vaapi",
+            "session open: {} {}x{} (coded {}x{}) profile={:?} entrypoint={:?} fps={}/{} bitrate={}bps keyframe_interval={} packed_headers=0x{:x} surface={}",
+            video_codec_name(session.codec),
+            session.width,
+            session.height,
+            session.coded_width,
+            session.coded_height,
+            session.profile,
+            session.entrypoint,
+            session.frame_rate.numerator,
+            session.frame_rate.denominator,
+            session.bitrate_bps,
+            session.keyframe_interval,
+            session.packed_headers,
+            session.display.path.display()
+        );
         Ok(session)
     }
 
@@ -1382,7 +1775,10 @@ impl VaapiSession {
                 &mut self.context,
             )
         };
-        self.display.check("vaCreateContext(H264)", status)?;
+        self.display.check(
+            &format!("vaCreateContext({})", video_codec_name(self.codec)),
+            status,
+        )?;
 
         let mut format = VaImageFormat {
             fourcc: VA_FOURCC_NV12,
@@ -1402,6 +1798,17 @@ impl VaapiSession {
             )
         };
         self.display.check("vaCreateImage(NV12)", status)?;
+        liucast_log::debug!(
+            "encoder::vaapi",
+            "NV12 upload image: id={} {}x{} data_size={} planes={} pitches={:?} offsets={:?}",
+            image.image_id,
+            image.width,
+            image.height,
+            image.data_size,
+            image.num_planes,
+            image.pitches,
+            image.offsets
+        );
         if image.format.fourcc != VA_FOURCC_NV12 || image.num_planes < 2 {
             // SAFETY: image creation succeeded, so its ID must be destroyed.
             unsafe {
@@ -1525,6 +1932,20 @@ impl VaapiSession {
             ));
         }
         let nv12 = frame_to_nv12(frame, self.width, self.height)?;
+        if self.frame_index == 0 {
+            liucast_log::debug!(
+                "encoder::vaapi",
+                "first encode: frame={}x{} format={:?} stride={} bytes={} data_ptr_align64={} nv12_len={} nv12_ptr_align64={}",
+                frame.width,
+                frame.height,
+                frame.format,
+                frame.stride,
+                frame.data.len(),
+                (frame.data.as_ptr() as usize) % 64,
+                nv12.len(),
+                (nv12.as_ptr() as usize) % 64
+            );
+        }
         self.upload(&nv12)?;
 
         let keyframe = self
@@ -1548,16 +1969,6 @@ impl VaapiSession {
         )?;
 
         let mut render_ids = Vec::with_capacity(11);
-        if keyframe {
-            let sequence = self.sequence_parameters();
-            let id = buffers.create_typed(
-                self.context,
-                VA_ENC_SEQUENCE_PARAMETER_BUFFER_TYPE,
-                &sequence,
-                "VAEncSequenceParameterBufferH264",
-            )?;
-            render_ids.push(id);
-        }
         let rate = MiscRateControl {
             type_: VA_ENC_MISC_PARAMETER_TYPE_RATE_CONTROL,
             data: VaEncMiscParameterRateControl {
@@ -1587,54 +1998,132 @@ impl VaapiSession {
             &frame_rate,
             "VAEncMiscParameterFrameRate",
         )?);
-        let picture =
-            self.picture_parameters(coded, current_picture, previous, keyframe, frame_num);
-        render_ids.push(buffers.create_typed(
-            self.context,
-            VA_ENC_PICTURE_PARAMETER_BUFFER_TYPE,
-            &picture,
-            "VAEncPictureParameterBufferH264",
-        )?);
-        if keyframe && self.packed_headers & VA_ENC_PACKED_HEADER_SEQUENCE != 0 {
-            let (parameter, data) = buffers.create_packed_header(
+        if self.codec == VideoCodec::H265 {
+            if keyframe {
+                let sequence = self.hevc_sequence_parameters();
+                let id = buffers.create_typed(
+                    self.context,
+                    VA_ENC_SEQUENCE_PARAMETER_BUFFER_TYPE,
+                    &sequence,
+                    "VAEncSequenceParameterBufferHEVC",
+                )?;
+                render_ids.push(id);
+            }
+            let picture = self.hevc_picture_parameters(coded, recon, poc, keyframe);
+            render_ids.push(buffers.create_typed(
                 self.context,
-                VA_ENC_PACKED_HEADER_SEQUENCE,
-                &self.packed_sps(),
-                "VAEncPackedHeaderH264SPS",
-            )?;
-            render_ids.extend([parameter, data]);
-        }
-        if self.packed_headers & VA_ENC_PACKED_HEADER_PICTURE != 0 {
-            let (parameter, data) = buffers.create_packed_header(
+                VA_ENC_PICTURE_PARAMETER_BUFFER_TYPE,
+                &picture,
+                "VAEncPictureParameterBufferHEVC",
+            )?);
+            // The AMD driver emits IDR slices without inline parameter sets,
+            // so transmit VPS (sequence), SPS (sequence) and PPS (picture) as
+            // packed headers on every keyframe when the config advertises them.
+            if keyframe {
+                let (vps, sps, pps) = self.hevc_parameter_sets()?;
+                if self.packed_headers & VA_ENC_PACKED_HEADER_SEQUENCE != 0 {
+                    let (parameter, data) = buffers.create_packed_header(
+                        self.context,
+                        VA_ENC_PACKED_HEADER_SEQUENCE,
+                        &hevc_packed_header(&vps)?,
+                        "VAEncPackedHeaderHEVCVPS",
+                    )?;
+                    render_ids.extend([parameter, data]);
+                    let (parameter, data) = buffers.create_packed_header(
+                        self.context,
+                        VA_ENC_PACKED_HEADER_SEQUENCE,
+                        &hevc_packed_header(&sps)?,
+                        "VAEncPackedHeaderHEVCSPS",
+                    )?;
+                    render_ids.extend([parameter, data]);
+                }
+                if self.packed_headers & VA_ENC_PACKED_HEADER_PICTURE != 0 {
+                    let (parameter, data) = buffers.create_packed_header(
+                        self.context,
+                        VA_ENC_PACKED_HEADER_PICTURE,
+                        &hevc_packed_header(&pps)?,
+                        "VAEncPackedHeaderHEVCPPS",
+                    )?;
+                    render_ids.extend([parameter, data]);
+                }
+            }
+            if self.packed_headers & VA_ENC_PACKED_HEADER_SLICE != 0 {
+                let (parameter, data) = buffers.create_packed_header(
+                    self.context,
+                    VA_ENC_PACKED_HEADER_SLICE,
+                    &self.hevc_packed_slice(keyframe, poc),
+                    "VAEncPackedHeaderHEVCSlice",
+                )?;
+                render_ids.extend([parameter, data]);
+            }
+            let slice = self.hevc_slice_parameters(previous, keyframe, poc);
+            render_ids.push(buffers.create_typed(
                 self.context,
-                VA_ENC_PACKED_HEADER_PICTURE,
-                &self.packed_pps(),
-                "VAEncPackedHeaderH264PPS",
-            )?;
-            render_ids.extend([parameter, data]);
-        }
-        if self.packed_headers & VA_ENC_PACKED_HEADER_SLICE != 0 {
-            let (parameter, data) = buffers.create_packed_header(
+                VA_ENC_SLICE_PARAMETER_BUFFER_TYPE,
+                &slice,
+                "VAEncSliceParameterBufferHEVC",
+            )?);
+        } else {
+            let sequence = self.sequence_parameters();
+            if keyframe {
+                let id = buffers.create_typed(
+                    self.context,
+                    VA_ENC_SEQUENCE_PARAMETER_BUFFER_TYPE,
+                    &sequence,
+                    "VAEncSequenceParameterBufferH264",
+                )?;
+                render_ids.push(id);
+            }
+            let picture =
+                self.picture_parameters(coded, current_picture, previous, keyframe, frame_num);
+            render_ids.push(buffers.create_typed(
                 self.context,
-                VA_ENC_PACKED_HEADER_SLICE,
-                &self.packed_slice(keyframe, frame_num, poc),
-                "VAEncPackedHeaderH264Slice",
-            )?;
-            render_ids.extend([parameter, data]);
+                VA_ENC_PICTURE_PARAMETER_BUFFER_TYPE,
+                &picture,
+                "VAEncPictureParameterBufferH264",
+            )?);
+            if keyframe && self.packed_headers & VA_ENC_PACKED_HEADER_SEQUENCE != 0 {
+                let (parameter, data) = buffers.create_packed_header(
+                    self.context,
+                    VA_ENC_PACKED_HEADER_SEQUENCE,
+                    &self.packed_sps(),
+                    "VAEncPackedHeaderH264SPS",
+                )?;
+                render_ids.extend([parameter, data]);
+            }
+            if self.packed_headers & VA_ENC_PACKED_HEADER_PICTURE != 0 {
+                let (parameter, data) = buffers.create_packed_header(
+                    self.context,
+                    VA_ENC_PACKED_HEADER_PICTURE,
+                    &self.packed_pps(),
+                    "VAEncPackedHeaderH264PPS",
+                )?;
+                render_ids.extend([parameter, data]);
+            }
+            if self.packed_headers & VA_ENC_PACKED_HEADER_SLICE != 0 {
+                let (parameter, data) = buffers.create_packed_header(
+                    self.context,
+                    VA_ENC_PACKED_HEADER_SLICE,
+                    &self.packed_slice(keyframe, frame_num, poc),
+                    "VAEncPackedHeaderH264Slice",
+                )?;
+                render_ids.extend([parameter, data]);
+            }
+            let slice = self.slice_parameters(previous, keyframe, poc);
+            render_ids.push(buffers.create_typed(
+                self.context,
+                VA_ENC_SLICE_PARAMETER_BUFFER_TYPE,
+                &slice,
+                "VAEncSliceParameterBufferH264",
+            )?);
         }
-        let slice = self.slice_parameters(previous, keyframe, poc);
-        render_ids.push(buffers.create_typed(
-            self.context,
-            VA_ENC_SLICE_PARAMETER_BUFFER_TYPE,
-            &slice,
-            "VAEncSliceParameterBufferH264",
-        )?);
+        let codec_name = video_codec_name(self.codec);
 
         // SAFETY: the input surface and context are live and no other picture is
         // active in this synchronous session.
         let begin_status =
             unsafe { (display.api.begin_picture)(display.handle, self.context, self.surfaces[0]) };
-        display.check("vaBeginPicture(H264)", begin_status)?;
+        display.check(&format!("vaBeginPicture({codec_name})"), begin_status)?;
         // SAFETY: every render ID was created for this context and remains alive.
         let render_status = unsafe {
             (display.api.render_picture)(
@@ -1647,15 +2136,15 @@ impl VaapiSession {
         // Always close a successfully begun picture, including render failures.
         // SAFETY: the context is currently inside Begin/Render/End.
         let end_status = unsafe { (display.api.end_picture)(display.handle, self.context) };
-        display.check("vaRenderPicture(H264)", render_status)?;
-        display.check("vaEndPicture(H264)", end_status)?;
+        display.check(&format!("vaRenderPicture({codec_name})"), render_status)?;
+        display.check(&format!("vaEndPicture({codec_name})"), end_status)?;
         // SAFETY: synchronization on the input surface waits for this encode.
         let sync_status = unsafe { (display.api.sync_surface)(display.handle, self.surfaces[0]) };
-        display.check("vaSyncSurface(H264 encode)", sync_status)?;
+        display.check(&format!("vaSyncSurface({codec_name} encode)"), sync_status)?;
         // Synchronize the exact coded buffer as well. Some drivers track the
         // input surface and the output bitstream with separate fences.
         let sync_status = unsafe { (display.api.sync_buffer)(display.handle, coded, u64::MAX) };
-        display.check("vaSyncBuffer(H264 encode)", sync_status)?;
+        display.check(&format!("vaSyncBuffer({codec_name} encode)"), sync_status)?;
         let data = read_coded_buffer(display, coded)?;
         drop(buffers);
 
@@ -1668,7 +2157,7 @@ impl VaapiSession {
             self.height,
         )?;
         let duration = frame_duration(frame, self.frame_rate);
-        let packet = EncodedPacket::new(Codec::Video(VideoCodec::H264), frame.pts, data)
+        let packet = EncodedPacket::new(Codec::Video(self.codec), frame.pts, data)
             .with_dts(frame.dts)
             .with_timebase(frame.timebase_num, frame.timebase_den)
             .with_duration(duration)
@@ -1681,6 +2170,141 @@ impl VaapiSession {
             .checked_add(1)
             .ok_or_else(|| EncoderError::Backend("VA-API frame index overflow".into()))?;
         Ok(vec![packet])
+    }
+
+    fn hevc_parameter_sets(&self) -> Result<HevcParameterSets, EncoderError> {
+        let mut video =
+            VideoParameters::new(VideoCodec::H265, self.width, self.height, self.frame_rate);
+        video.profile = self.profile;
+        video.level = u16::from(self.level_idc);
+        video.bitrate_kbps = self.bitrate_bps / 1_000;
+        let config = liucast_codec::video::h265_config(video)
+            .map_err(|error| EncoderError::Backend(format!("HEVC parameter sets: {error}")))?;
+        let nals = liucast_codec::bitstream::split_annex_b(&config.bitstream_header)
+            .map_err(|error| EncoderError::Backend(format!("HEVC parameter sets: {error}")))?;
+        let mut vps = None;
+        let mut sps = None;
+        let mut pps = None;
+        for nal in nals {
+            if nal.len() < 2 {
+                continue;
+            }
+            match (nal[0] >> 1) & 0x3f {
+                32 if vps.is_none() => vps = Some(nal.to_vec()),
+                33 if sps.is_none() => sps = Some(nal.to_vec()),
+                34 if pps.is_none() => pps = Some(nal.to_vec()),
+                _ => {}
+            }
+        }
+        match (vps, sps, pps) {
+            (Some(vps), Some(sps), Some(pps)) => Ok((vps, sps, pps)),
+            _ => Err(EncoderError::Backend(
+                "H.265 configuration did not yield VPS/SPS/PPS".into(),
+            )),
+        }
+    }
+
+    fn hevc_sequence_parameters(&self) -> VaEncSequenceParameterBufferHevc {
+        let profile_idc = match self.profile {
+            VideoProfile::H265Main10 => 2,
+            _ => 1,
+        };
+        let seq_fields = 1 // chroma_format_idc = 1 (4:2:0)
+            | (1 << 10) // strong_intra_smoothing_enabled_flag
+            | (1 << 11) // amp_enabled_flag
+            | (1 << 12) // sample_adaptive_offset_enabled_flag
+            | (1 << 16); // low_delay_seq
+        VaEncSequenceParameterBufferHevc {
+            general_profile_idc: profile_idc,
+            general_level_idc: self.level_idc,
+            general_tier_flag: 0,
+            intra_period: self.keyframe_interval,
+            intra_idr_period: self.keyframe_interval,
+            ip_period: 1,
+            bits_per_second: self.bitrate_bps,
+            pic_width_in_luma_samples: self.coded_width as u16,
+            pic_height_in_luma_samples: self.coded_height as u16,
+            seq_fields,
+            log2_min_luma_coding_block_size_minus3: 0,
+            log2_diff_max_min_luma_coding_block_size: 3,
+            log2_min_transform_block_size_minus2: 0,
+            log2_diff_max_min_transform_block_size: 3,
+            max_transform_hierarchy_depth_inter: 2,
+            max_transform_hierarchy_depth_intra: 2,
+            vui_parameters_present_flag: 1,
+            vui_fields: 1 << 3, // vui_timing_info_present_flag
+            vui_num_units_in_tick: self.frame_rate.denominator,
+            vui_time_scale: self.frame_rate.numerator,
+            ..VaEncSequenceParameterBufferHevc::default()
+        }
+    }
+
+    fn hevc_picture_parameters(
+        &self,
+        coded: u32,
+        recon: u32,
+        poc: u16,
+        keyframe: bool,
+    ) -> VaEncPictureParameterBufferHevc {
+        let mut references = [invalid_picture_hevc(); 15];
+        if !keyframe {
+            if let Some((surface, _frame_num, previous_poc)) = self.previous_recon {
+                references[0] = reference_picture_hevc(surface, previous_poc);
+            }
+        }
+        let nal_unit_type = if keyframe { 19 } else { 1 };
+        let pic_fields = (u32::from(keyframe)) // idr_pic_flag
+            | ((if keyframe { 1 } else { 2 }) << 1) // coding_type: I=1, P=2
+            | (1 << 4) // reference_pic_flag
+            | (1 << 16); // pps_loop_filter_across_slices_enabled_flag
+        VaEncPictureParameterBufferHevc {
+            decoded_curr_pic: VaPictureHevc {
+                picture_id: recon,
+                pic_order_cnt: i32::from(poc),
+                ..VaPictureHevc::default()
+            },
+            reference_frames: references,
+            coded_buf: coded,
+            collocated_ref_pic_index: 0xff,
+            pic_init_qp: 26,
+            num_ref_idx_l0_default_active_minus1: 0,
+            num_ref_idx_l1_default_active_minus1: 0,
+            slice_pic_parameter_set_id: 0,
+            nal_unit_type,
+            pic_fields,
+            ..VaEncPictureParameterBufferHevc::default()
+        }
+    }
+
+    fn hevc_slice_parameters(
+        &self,
+        previous: Option<(u32, u32, u16)>,
+        keyframe: bool,
+        _poc: u16,
+    ) -> VaEncSliceParameterBufferHevc {
+        let mut list0 = [invalid_picture_hevc(); 15];
+        if let Some((surface, _frame_num, previous_poc)) = previous {
+            list0[0] = reference_picture_hevc(surface, previous_poc);
+        }
+        let ctu = self.coded_width.div_ceil(64) * self.coded_height.div_ceil(64);
+        let slice_fields = 1 // last_slice_of_pic
+            | (1 << 5) // sao_luma
+            | (1 << 6) // sao_chroma
+            | (1 << 12); // slice_loop_filter_across_slices_enabled_flag
+        VaEncSliceParameterBufferHevc {
+            slice_segment_address: 0,
+            num_ctu_in_slice: ctu,
+            slice_type: if keyframe { 2 } else { 1 }, // I=2, P=1
+            slice_pic_parameter_set_id: 0,
+            num_ref_idx_l0_active_minus1: 0,
+            num_ref_idx_l1_active_minus1: 0,
+            ref_pic_list0: list0,
+            ref_pic_list1: [invalid_picture_hevc(); 15],
+            max_num_merge_cand: 5,
+            slice_qp_delta: 0,
+            slice_fields,
+            ..VaEncSliceParameterBufferHevc::default()
+        }
     }
 
     fn packed_sps(&self) -> PackedHeader {
@@ -1809,6 +2433,41 @@ impl VaapiSession {
         bits.into_nal(if keyframe { 0x65 } else { 0x41 })
     }
 
+    /// Packs the HEVC slice header NAL (IDR_W_RADL=19 or TRAIL_R=1).
+    ///
+    /// The AMD driver only emits its own VPS/SPS/PPS when the packed header
+    /// list contains at least one slice NAL, so this is sent every frame. The
+    /// field order mirrors `parseEncSliceParamsH265` in Mesa's VA frontend
+    /// and matches the synthetic SPS/PPS produced by `liucast-codec`.
+    fn hevc_packed_slice(&self, keyframe: bool, poc: u16) -> PackedHeader {
+        let mut bits = BitWriter::default();
+        bits.bit(true); // first_slice_segment_in_pic_flag
+        if keyframe {
+            bits.bit(false); // no_output_of_prior_pics_flag (IDR only)
+        }
+        bits.ue(0); // slice_pic_parameter_set_id
+        bits.ue(if keyframe { 2 } else { 1 }); // slice_type: I=2, P=1
+        if !keyframe {
+            bits.bits(u32::from(poc), 8); // slice_pic_order_cnt_lsb
+            bits.bit(false); // short_term_ref_pic_set_sps_flag
+            bits.ue(1); // num_negative_pics
+            bits.ue(0); // num_positive_pics
+            bits.ue(1); // delta_poc_s0_minus1: POC step is 2, so delta - 1 = 1
+            bits.bit(true); // used_by_curr_pic_s0_flag
+        }
+        bits.bit(true); // slice_sao_luma_flag
+        bits.bit(true); // slice_sao_chroma_flag
+        if !keyframe {
+            bits.bit(false); // num_ref_idx_active_override_flag
+            bits.ue(0); // five_minus_max_num_merge_cand
+        }
+        bits.se(0); // slice_qp_delta
+        bits.bit(true); // slice_loop_filter_across_slices_enabled_flag
+        bits.rbsp_trailing_bits();
+        let header = if keyframe { 19 << 1 } else { 1 << 1 };
+        bits.into_nal2([header, 0x01])
+    }
+
     fn sequence_parameters(&self) -> VaEncSequenceParameterBufferH264 {
         let crop_right = (self.coded_width - self.width) / 2;
         let crop_bottom = (self.coded_height - self.height) / 2;
@@ -1923,7 +2582,7 @@ impl EncoderSession for VaapiSession {
         _audio: &crate::AudioBuffer,
     ) -> Result<Vec<EncodedPacket>, EncoderError> {
         Err(EncoderError::InvalidConfig(
-            "VA-API H.264 session does not encode audio".into(),
+            "VA-API session does not encode audio".into(),
         ))
     }
 
@@ -2139,6 +2798,45 @@ fn invalid_picture_h264() -> VaPictureH264 {
     }
 }
 
+fn invalid_picture_hevc() -> VaPictureHevc {
+    VaPictureHevc {
+        picture_id: VA_INVALID_ID,
+        flags: VA_PICTURE_HEVC_INVALID,
+        ..VaPictureHevc::default()
+    }
+}
+
+fn reference_picture_hevc(surface: u32, poc: u16) -> VaPictureHevc {
+    VaPictureHevc {
+        picture_id: surface,
+        pic_order_cnt: i32::from(poc),
+        flags: VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE,
+        ..VaPictureHevc::default()
+    }
+}
+
+/// `(vps, sps, pps)` NAL units without Annex-B start codes.
+type HevcParameterSets = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+fn hevc_packed_header(nal: &[u8]) -> Result<PackedHeader, EncoderError> {
+    if nal.is_empty() {
+        return Err(EncoderError::Backend("empty HEVC parameter set NAL".into()));
+    }
+    // `h265_config` already applies emulation prevention to the RBSP, so the
+    // NAL contents are copied verbatim after the Annex-B start code.
+    let mut data = Vec::with_capacity(4 + nal.len());
+    data.extend_from_slice(&[0, 0, 0, 1]);
+    data.extend_from_slice(nal);
+    Ok(PackedHeader {
+        bit_length: (data.len() * 8) as u32,
+        data,
+    })
+}
+
+fn video_codec_name(codec: VideoCodec) -> &'static str {
+    Codec::Video(codec).name()
+}
+
 fn align_16(value: u32) -> Result<u32, EncoderError> {
     value
         .checked_add(15)
@@ -2254,17 +2952,26 @@ impl BitWriter {
         self.align(false);
     }
 
-    fn into_nal(mut self, header: u8) -> PackedHeader {
+    fn into_nal(self, header: u8) -> PackedHeader {
+        self.into_nal_header(&[header])
+    }
+
+    fn into_nal2(self, header: [u8; 2]) -> PackedHeader {
+        self.into_nal_header(&header)
+    }
+
+    fn into_nal_header(mut self, header: &[u8]) -> PackedHeader {
         let raw_bit_length = self.bit_length;
         if self.used != 0 {
             self.current <<= 8 - self.used;
             self.bytes.push(self.current);
         }
         let (escaped, inserted) = escape_rbsp_bytes(&self.bytes);
-        let mut data = Vec::with_capacity(5 + escaped.len());
-        data.extend_from_slice(&[0, 0, 0, 1, header]);
+        let mut data = Vec::with_capacity(4 + header.len() + escaped.len());
+        data.extend_from_slice(&[0, 0, 0, 1]);
+        data.extend_from_slice(header);
         data.extend_from_slice(&escaped);
-        let bit_length = 40 + raw_bit_length + inserted * 8;
+        let bit_length = (4 + header.len()) * 8 + raw_bit_length + inserted * 8;
         PackedHeader {
             data,
             bit_length: bit_length as u32,
@@ -2447,17 +3154,58 @@ fn frame_to_nv12(
 // with scalar equivalence tests. Evaluate DMA-BUF import into VA-API surfaces
 // to remove the remaining PipeWire copy and CPU conversion/upload entirely.
 fn rgba_to_nv12(frame: &VideoFrame, output: &mut [u8]) {
+    static BACKEND_LOGGED: AtomicBool = AtomicBool::new(false);
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 includes the required SSE/SSSE3/SSE4.1 instructions.
         unsafe { rgba_to_nv12_avx2(frame, output) };
+        if !BACKEND_LOGGED.swap(true, Ordering::Relaxed) {
+            liucast_log::info!(
+                "encoder::vaapi::simd",
+                "backend=avx2 fmt={:?} {}x{} stride={} len={} out_len={} in_ptr_align32={} out_ptr_align32={}",
+                frame.format,
+                frame.width,
+                frame.height,
+                frame.stride,
+                frame.data.len(),
+                output.len(),
+                (frame.data.as_ptr() as usize) % 32,
+                (output.as_ptr() as usize) % 32
+            );
+        }
         return;
     }
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("neon") {
         // SAFETY: the runtime check gates all NEON loads and arithmetic.
         unsafe { rgba_to_nv12_neon(frame, output) };
+        if !BACKEND_LOGGED.swap(true, Ordering::Relaxed) {
+            liucast_log::info!(
+                "encoder::vaapi::simd",
+                "backend=neon fmt={:?} {}x{} stride={} len={} out_len={} in_ptr_align16={} out_ptr_align16={}",
+                frame.format,
+                frame.width,
+                frame.height,
+                frame.stride,
+                frame.data.len(),
+                output.len(),
+                (frame.data.as_ptr() as usize) % 16,
+                (output.as_ptr() as usize) % 16
+            );
+        }
         return;
+    }
+    if !BACKEND_LOGGED.swap(true, Ordering::Relaxed) {
+        liucast_log::info!(
+            "encoder::vaapi::simd",
+            "backend=portable fmt={:?} {}x{} stride={} len={} out_len={}",
+            frame.format,
+            frame.width,
+            frame.height,
+            frame.stride,
+            frame.data.len(),
+            output.len()
+        );
     }
     rgba_to_nv12_portable(frame, output);
 }
@@ -3040,6 +3788,23 @@ fn validate_annexb(
     width: u32,
     height: u32,
 ) -> Result<NalSummary, EncoderError> {
+    match profile.codec() {
+        VideoCodec::H264 => validate_annexb_h264(data, expected_keyframe, profile, width, height),
+        VideoCodec::H265 => validate_annexb_hevc(data, expected_keyframe, profile, width, height),
+        _ => Err(EncoderError::Backend(format!(
+            "Annex-B validation is not implemented for {}",
+            video_codec_name(profile.codec())
+        ))),
+    }
+}
+
+fn validate_annexb_h264(
+    data: &[u8],
+    expected_keyframe: bool,
+    profile: VideoProfile,
+    width: u32,
+    height: u32,
+) -> Result<NalSummary, EncoderError> {
     let nals = annexb_nals(data)?;
     let mut summary = NalSummary {
         types: Vec::with_capacity(nals.len()),
@@ -3106,6 +3871,177 @@ fn validate_annexb(
         ));
     }
     Ok(summary)
+}
+
+fn validate_annexb_hevc(
+    data: &[u8],
+    expected_keyframe: bool,
+    profile: VideoProfile,
+    width: u32,
+    height: u32,
+) -> Result<NalSummary, EncoderError> {
+    let nals = annexb_nals(data)?;
+    let mut summary = NalSummary {
+        types: Vec::with_capacity(nals.len()),
+        has_idr: false,
+    };
+    let mut has_vps = false;
+    let mut has_sps = false;
+    let mut has_pps = false;
+    let mut has_trail = false;
+    for nal in nals {
+        if nal.len() < 2 {
+            return Err(EncoderError::Backend(format!(
+                "HEVC NAL header is truncated; packet prefix {:02x?}",
+                &data[..data.len().min(32)]
+            )));
+        }
+        let header = nal[0];
+        if header & 0x80 != 0 {
+            return Err(EncoderError::Backend(
+                "HEVC NAL has forbidden_zero_bit set".into(),
+            ));
+        }
+        let nal_type = (header >> 1) & 0x3f;
+        summary.types.push(nal_type);
+        match nal_type {
+            0..=1 => has_trail = true,
+            19..=21 => summary.has_idr = true,
+            32 => has_vps = true,
+            33 => {
+                validate_hevc_sps(&nal[2..], profile, width, height)?;
+                has_sps = true;
+            }
+            34 => {
+                if nal.len() < 3 {
+                    return Err(EncoderError::Backend("HEVC PPS NAL is truncated".into()));
+                }
+                has_pps = true;
+            }
+            35..=40 => {}
+            _ => {
+                return Err(EncoderError::Backend(format!(
+                    "invalid or reserved HEVC NAL unit type {nal_type} (seen {:02x?}); packet prefix {:02x?}",
+                    summary.types,
+                    &data[..data.len().min(128)]
+                )))
+            }
+        }
+    }
+    if summary.has_idr != expected_keyframe {
+        return Err(EncoderError::Backend(format!(
+            "HEVC keyframe mismatch: expected IDR={expected_keyframe}, found IDR={}",
+            summary.has_idr
+        )));
+    }
+    if expected_keyframe && !(summary.has_idr && has_vps && has_sps && has_pps) {
+        return Err(EncoderError::Backend(format!(
+                    "HEVC keyframe lacks required real NALs (VPS={has_vps}, SPS={has_sps}, PPS={has_pps}, IDR={}; seen {:02x?}); prefix {:02x?}",
+            summary.has_idr,
+            summary.types,
+            &data[..data.len().min(96)]
+        )));
+    }
+    if !expected_keyframe && !has_trail {
+        return Err(EncoderError::Backend(
+            "HEVC non-keyframe packet has no TRAIL picture".into(),
+        ));
+    }
+    Ok(summary)
+}
+
+fn validate_hevc_sps(
+    payload: &[u8],
+    expected_profile: VideoProfile,
+    expected_width: u32,
+    expected_height: u32,
+) -> Result<(), EncoderError> {
+    let expected_profile_idc = match expected_profile {
+        VideoProfile::H265Main => 1,
+        VideoProfile::H265Main10 => 2,
+        _ => 0,
+    };
+    let mut bits = BitReader::new(payload);
+    let _vps_id = bits.read(4)?;
+    let max_sub_layers_minus1 = bits.read(3)?;
+    if max_sub_layers_minus1 > 6 {
+        return Err(EncoderError::Backend(
+            "invalid HEVC SPS max_sub_layers_minus1".into(),
+        ));
+    }
+    let _temporal_id_nesting = bits.bit()?;
+    let _profile_space = bits.read(2)?;
+    let _tier = bits.bit()?;
+    let profile_idc = bits.read(5)? as u8;
+    if profile_idc != expected_profile_idc {
+        return Err(EncoderError::Backend(format!(
+            "HEVC SPS profile {profile_idc} does not match selected profile {expected_profile_idc}"
+        )));
+    }
+    let _compat = bits.read(32)?;
+    let _compat2 = bits.read(32)?;
+    let _constraints = bits.read(16)?;
+    let level_idc = bits.read(8)?;
+    if level_idc == 0 {
+        return Err(EncoderError::Backend("invalid HEVC SPS level".into()));
+    }
+    let mut sub_layer_flags = Vec::with_capacity(max_sub_layers_minus1 as usize);
+    for _ in 0..max_sub_layers_minus1 {
+        let profile_present = bits.bit()? != 0;
+        let level_present = bits.bit()? != 0;
+        sub_layer_flags.push((profile_present, level_present));
+    }
+    if max_sub_layers_minus1 > 0 {
+        for _ in max_sub_layers_minus1..8 {
+            let _ = bits.read(2)?; // reserved_zero_2bits
+        }
+    }
+    for (profile_present, level_present) in sub_layer_flags {
+        if profile_present {
+            let _ = bits.read(2)?;
+            let _ = bits.bit()?;
+            let _ = bits.read(5)?;
+            let _ = bits.read(32)?;
+            let _ = bits.read(32)?;
+            let _ = bits.read(16)?;
+        }
+        if level_present {
+            let _ = bits.read(8)?;
+        }
+    }
+    if bits.ue()? > 15 {
+        return Err(EncoderError::Backend("invalid HEVC SPS ID".into()));
+    }
+    if bits.ue()? != 1 {
+        return Err(EncoderError::Backend("HEVC SPS is not YUV 4:2:0".into()));
+    }
+    let coded_width = u64::from(bits.ue()?);
+    let coded_height = u64::from(bits.ue()?);
+    let conformance = bits.bit()? != 0;
+    let (left, right, top, bottom) = if conformance {
+        (bits.ue()?, bits.ue()?, bits.ue()?, bits.ue()?)
+    } else {
+        (0, 0, 0, 0)
+    };
+    // 4:2:0 conformance window crop unit is SubWidthC=2 for both axes.
+    let crop_x = (u64::from(left) + u64::from(right)) * 2;
+    let crop_y = (u64::from(top) + u64::from(bottom)) * 2;
+    let visible_width = coded_width
+        .checked_sub(crop_x)
+        .ok_or_else(|| EncoderError::Backend("invalid HEVC SPS horizontal cropping".into()))?;
+    let visible_height = coded_height
+        .checked_sub(crop_y)
+        .ok_or_else(|| EncoderError::Backend("invalid HEVC SPS vertical cropping".into()))?;
+    if visible_width != u64::from(expected_width) || visible_height != u64::from(expected_height) {
+        return Err(EncoderError::Backend(format!(
+            "HEVC SPS dimensions {visible_width}x{visible_height} do not match {}x{}",
+            expected_width, expected_height
+        )));
+    }
+    if bits.ue()? != 0 || bits.ue()? != 0 {
+        return Err(EncoderError::Backend("VA-API HEVC SPS is not 8-bit".into()));
+    }
+    Ok(())
 }
 
 fn annexb_nals(data: &[u8]) -> Result<Vec<&[u8]>, EncoderError> {
@@ -3549,6 +4485,102 @@ mod tests {
         assert_eq!(std::mem::size_of::<VaCodedBufferSegment>(), 48);
         assert_eq!(std::mem::offset_of!(VaCodedBufferSegment, buf), 16);
         assert_eq!(std::mem::offset_of!(VaCodedBufferSegment, next), 24);
+
+        assert_eq!(std::mem::size_of::<VaPictureHevc>(), 28);
+        assert_eq!(std::mem::offset_of!(VaPictureHevc, flags), 8);
+        assert_eq!(std::mem::size_of::<VaEncSequenceParameterBufferHevc>(), 116);
+        assert_eq!(
+            std::mem::offset_of!(VaEncSequenceParameterBufferHevc, seq_fields),
+            24
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncSequenceParameterBufferHevc, vui_fields),
+            56
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncSequenceParameterBufferHevc, va_reserved),
+            88
+        );
+        assert_eq!(std::mem::size_of::<VaEncPictureParameterBufferHevc>(), 576);
+        assert_eq!(
+            std::mem::offset_of!(VaEncPictureParameterBufferHevc, coded_buf),
+            448
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncPictureParameterBufferHevc, pic_fields),
+            508
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncPictureParameterBufferHevc, va_reserved),
+            516
+        );
+        assert_eq!(std::mem::size_of::<VaEncSliceParameterBufferHevc>(), 1076);
+        assert_eq!(
+            std::mem::offset_of!(VaEncSliceParameterBufferHevc, ref_pic_list0),
+            12
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncSliceParameterBufferHevc, ref_pic_list1),
+            432
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncSliceParameterBufferHevc, max_num_merge_cand),
+            1034
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncSliceParameterBufferHevc, slice_fields),
+            1040
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncSliceParameterBufferHevc, va_reserved),
+            1052
+        );
+
+        assert_eq!(std::mem::size_of::<VaEncSequenceParameterBufferAv1>(), 88);
+        assert_eq!(std::mem::size_of::<VaEncSegParamAv1>(), 156);
+        assert_eq!(std::mem::size_of::<VaEncWarpedMotionParamsAv1>(), 56);
+        assert_eq!(std::mem::size_of::<VaEncTileGroupBufferAv1>(), 20);
+        assert_eq!(std::mem::size_of::<VaEncPictureParameterBufferAv1>(), 1032);
+        assert_eq!(
+            std::mem::offset_of!(VaEncPictureParameterBufferAv1, coded_buf),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncPictureParameterBufferAv1, picture_flags),
+            64
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncPictureParameterBufferAv1, segments),
+            104
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncPictureParameterBufferAv1, tile_cols),
+            260
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncPictureParameterBufferAv1, width_in_sbs_minus_1),
+            264
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncPictureParameterBufferAv1, height_in_sbs_minus_1),
+            390
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncPictureParameterBufferAv1, loop_restoration_flags),
+            536
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncPictureParameterBufferAv1, wm),
+            540
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncPictureParameterBufferAv1, bit_offset_qindex),
+            932
+        );
+        assert_eq!(
+            std::mem::offset_of!(VaEncPictureParameterBufferAv1, va_reserved),
+            968
+        );
     }
 
     #[test]
@@ -3953,6 +4985,296 @@ mod tests {
         .is_err());
         let no_slice = test_nal(0x67, &test_sps(VideoProfile::H264High, 64, 64));
         assert!(validate_annexb(&no_slice, false, VideoProfile::H264High, 64, 64).is_err());
+    }
+
+    fn capability(
+        profile: VideoProfile,
+        entrypoints: Vec<VaapiEntrypoint>,
+    ) -> VaapiProfileCapabilities {
+        VaapiProfileCapabilities {
+            profile,
+            entrypoints,
+            cbr: true,
+            max_width: None,
+            max_height: None,
+        }
+    }
+
+    fn test_capabilities(profiles: Vec<VaapiProfileCapabilities>) -> VaapiCapabilities {
+        VaapiCapabilities {
+            device: PathBuf::from("/dev/dri/renderD128"),
+            driver: "test".into(),
+            api_major: 1,
+            api_minor: 22,
+            profiles,
+        }
+    }
+
+    #[test]
+    fn select_configuration_falls_back_within_the_same_codec_family_only() {
+        let h264_only = test_capabilities(vec![capability(
+            VideoProfile::H264Main,
+            vec![VaapiEntrypoint::EncSlice],
+        )]);
+        assert_eq!(
+            select_configuration(&h264_only, VideoProfile::H264High).unwrap(),
+            (VideoProfile::H264Main, VaapiEntrypoint::EncSlice)
+        );
+        assert_eq!(
+            select_configuration(&h264_only, VideoProfile::H264Main).unwrap(),
+            (VideoProfile::H264Main, VaapiEntrypoint::EncSlice)
+        );
+        for requested in [VideoProfile::H265Main, VideoProfile::Av1Main] {
+            let error = select_configuration(&h264_only, requested).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    EncoderError::UnsupportedCodec {
+                        backend: EncoderBackendKind::Vaapi,
+                        codec
+                    } if codec == Codec::Video(requested.codec())
+                ),
+                "{requested:?} -> {error:?}"
+            );
+        }
+
+        let all = test_capabilities(vec![
+            capability(VideoProfile::H264High, vec![VaapiEntrypoint::EncSlice]),
+            capability(VideoProfile::H265Main, vec![VaapiEntrypoint::EncSlice]),
+            capability(VideoProfile::Av1Main, vec![VaapiEntrypoint::EncSliceLp]),
+        ]);
+        assert_eq!(
+            select_configuration(&all, VideoProfile::H265Main10).unwrap(),
+            (VideoProfile::H265Main, VaapiEntrypoint::EncSlice)
+        );
+        assert_eq!(
+            select_configuration(&all, VideoProfile::Av1High).unwrap(),
+            (VideoProfile::Av1Main, VaapiEntrypoint::EncSliceLp)
+        );
+
+        let no_encode = test_capabilities(vec![capability(VideoProfile::Av1Main, vec![])]);
+        assert!(matches!(
+            select_configuration(&no_encode, VideoProfile::Av1Main),
+            Err(EncoderError::UnsupportedCodec {
+                codec: Codec::Video(VideoCodec::Av1),
+                ..
+            })
+        ));
+    }
+
+    fn hevc_test_nal(nal_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut output = vec![0, 0, 0, 1, nal_type << 1, 1];
+        output.extend_from_slice(&escape_rbsp(payload));
+        output
+    }
+
+    fn test_hevc_sps(profile_idc: u32, width: u32, height: u32) -> Vec<u8> {
+        let coded_width = (width + 63) & !63;
+        let coded_height = (height + 63) & !63;
+        let mut bits = TestBitWriter::default();
+        bits.bits(0, 4); // vps_id
+        bits.bits(0, 3); // max_sub_layers_minus1
+        bits.bit(true); // temporal_id_nesting
+        bits.bits(0, 2); // general_profile_space
+        bits.bit(false); // tier
+        bits.bits(profile_idc, 5);
+        bits.bits(1 << (31 - profile_idc.min(31)), 32);
+        bits.bits(0, 32);
+        bits.bits(0, 16);
+        bits.bits(120, 8);
+        bits.ue(0); // sps_id
+        bits.ue(1); // chroma_format_idc (4:2:0)
+        bits.ue(coded_width);
+        bits.ue(coded_height);
+        let cropping = coded_width != width || coded_height != height;
+        bits.bit(cropping);
+        if cropping {
+            bits.ue(0);
+            bits.ue((coded_width - width) / 2);
+            bits.ue(0);
+            bits.ue((coded_height - height) / 2);
+        }
+        bits.ue(0); // bit_depth_luma_minus8
+        bits.ue(0); // bit_depth_chroma_minus8
+        bits.finish()
+    }
+
+    fn test_hevc_keyframe(profile: VideoProfile, width: u32, height: u32) -> Vec<u8> {
+        let (profile_idc, _) = match profile {
+            VideoProfile::H265Main => (1, 8),
+            VideoProfile::H265Main10 => (2, 10),
+            _ => unreachable!(),
+        };
+        let mut output = hevc_test_nal(32, &[0x0c, 0x01]);
+        output.extend_from_slice(&hevc_test_nal(
+            33,
+            &test_hevc_sps(profile_idc, width, height),
+        ));
+        output.extend_from_slice(&hevc_test_nal(34, &[0xc0, 0x62]));
+        output.extend_from_slice(&hevc_test_nal(19, &[0xaf, 0x2a]));
+        output
+    }
+
+    #[test]
+    fn annexb_validation_accepts_real_hevc_syntax() {
+        for profile in [VideoProfile::H265Main, VideoProfile::H265Main10] {
+            let summary = validate_annexb(
+                &test_hevc_keyframe(profile, 320, 180),
+                true,
+                profile,
+                320,
+                180,
+            )
+            .unwrap();
+            assert!(summary.has_idr);
+            assert_eq!(summary.types, [32, 33, 34, 19]);
+            let non_key = hevc_test_nal(1, &[0xaf, 0x2a]);
+            let summary = validate_annexb(&non_key, false, profile, 320, 180).unwrap();
+            assert!(!summary.has_idr);
+            assert_eq!(summary.types, [1]);
+        }
+    }
+
+    #[test]
+    fn annexb_validation_rejects_malformed_hevc_streams() {
+        let keyframe = test_hevc_keyframe(VideoProfile::H265Main, 320, 180);
+        validate_annexb(&keyframe, true, VideoProfile::H265Main, 320, 180).unwrap();
+        // Dimension mismatch.
+        assert!(validate_annexb(&keyframe, true, VideoProfile::H265Main, 1920, 1080).is_err());
+        // Profile mismatch (Main bitstream validated as Main10).
+        assert!(validate_annexb(&keyframe, true, VideoProfile::H265Main10, 320, 180).is_err());
+        // Forbidden bit set on one NAL.
+        let mut forbidden = hevc_test_nal(1, &[0xaf, 0x2a]);
+        forbidden[4] |= 0x80;
+        assert!(validate_annexb(&forbidden, false, VideoProfile::H265Main, 320, 180).is_err());
+        // Reserved NAL unit type.
+        assert!(validate_annexb(
+            &hevc_test_nal(2, &[0xaf, 0x2a]),
+            false,
+            VideoProfile::H265Main,
+            320,
+            180
+        )
+        .is_err());
+        // Truncated NAL header (only one byte after the start code).
+        assert!(
+            validate_annexb(&[0, 0, 0, 1, 0x02], false, VideoProfile::H265Main, 320, 180).is_err()
+        );
+        // Keyframe missing VPS/SPS/PPS.
+        let idr_only = hevc_test_nal(19, &[0xaf, 0x2a]);
+        assert!(validate_annexb(&idr_only, true, VideoProfile::H265Main, 320, 180).is_err());
+        // Non-keyframe containing an IDR.
+        assert!(validate_annexb(&keyframe, false, VideoProfile::H265Main, 320, 180).is_err());
+        // Non-keyframe with no TRAIL picture.
+        let param_only = {
+            let mut output = hevc_test_nal(32, &[0x0c, 0x01]);
+            output.extend_from_slice(&hevc_test_nal(34, &[0xc0, 0x62]));
+            output
+        };
+        assert!(validate_annexb(&param_only, false, VideoProfile::H265Main, 320, 180).is_err());
+    }
+
+    fn hevc_smoke_settings(frame_rate: FrameRate) -> EncoderSettings {
+        let mut video = VideoParameters::new(VideoCodec::H265, 320, 180, frame_rate);
+        video.profile = VideoProfile::H265Main;
+        video.level = 120;
+        video.bitrate_kbps = 2_000;
+        let mut settings = EncoderSettings::new(Some(video), None);
+        settings.rate_control = RateControl::Cbr {
+            bitrate_kbps: 2_000,
+        };
+        settings.keyframe_interval = 3;
+        settings.max_b_frames = 0;
+        settings
+    }
+
+    #[test]
+    #[ignore = "requires AMD VA-API HEVC encode hardware at renderD128 and renderD129"]
+    fn real_amd_hevc_smoke() {
+        let mut failures = Vec::new();
+        for device in ["/dev/dri/renderD128", "/dev/dri/renderD129"] {
+            let backend = VaapiBackend::with_device(device);
+            if !backend.info().supports(Codec::Video(VideoCodec::H265)) {
+                failures.push(format!(
+                    "{device}: VA-API backend did not report H.265 support: {}",
+                    backend.info().reason
+                ));
+                continue;
+            }
+            for rate in [
+                FrameRate::fps(30),
+                FrameRate::fps(60),
+                FrameRate::new(30_000, 1_001),
+            ] {
+                match backend.smoke_test(&hevc_smoke_settings(rate), 8) {
+                    Ok(report) => {
+                        eprintln!("VA-API HEVC real encode: {report:#?}");
+                        let has_idr = report
+                            .nal_unit_types
+                            .iter()
+                            .any(|kind| matches!(kind, 19..=21));
+                        if report.frames != 8
+                            || report.packets != 8
+                            || report.keyframes != 3
+                            || report.encoded_bytes == 0
+                            || report.profile != VideoProfile::H265Main
+                            || !report.nal_unit_types.contains(&32)
+                            || !report.nal_unit_types.contains(&33)
+                            || !report.nal_unit_types.contains(&34)
+                            || !has_idr
+                            || !report.nal_unit_types.contains(&1)
+                        {
+                            failures
+                                .push(format!("{device} HEVC at {rate:?}: bad report {report:?}"));
+                        }
+                    }
+                    Err(error) => {
+                        failures.push(format!("{device} HEVC at {rate:?}: {error}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    #[ignore = "requires AMD VA-API hardware to prove AV1 encode absence"]
+    fn real_amd_av1_reports_unsupported() {
+        for device in ["/dev/dri/renderD128", "/dev/dri/renderD129"] {
+            let backend = VaapiBackend::with_device(device);
+            if backend.info().availability != Availability::Live {
+                eprintln!(
+                    "{device}: VA-API not live, skipping AV1 assertion: {}",
+                    backend.info().reason
+                );
+                continue;
+            }
+            assert!(
+                !backend.info().supports(Codec::Video(VideoCodec::Av1)),
+                "{device}: unexpected AV1 encode capability on this host"
+            );
+            let mut video = VideoParameters::new(VideoCodec::Av1, 320, 180, FrameRate::fps(30));
+            video.profile = VideoProfile::Av1Main;
+            video.level = 8;
+            video.bitrate_kbps = 2_000;
+            let mut settings = EncoderSettings::new(Some(video), None);
+            settings.rate_control = RateControl::Cbr {
+                bitrate_kbps: 2_000,
+            };
+            settings.keyframe_interval = 3;
+            settings.max_b_frames = 0;
+            let error = backend.smoke_test(&settings, 8).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    EncoderError::UnsupportedCodec {
+                        backend: EncoderBackendKind::Vaapi,
+                        codec: Codec::Video(VideoCodec::Av1)
+                    }
+                ),
+                "{device}: {error:?}"
+            );
+        }
     }
 
     fn smoke_settings(frame_rate: FrameRate, profile: VideoProfile) -> EncoderSettings {

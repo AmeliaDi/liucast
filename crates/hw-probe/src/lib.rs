@@ -1,11 +1,8 @@
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "linux")]
-use std::path::Path;
-
-use liucast_codec::{AudioCodec, Codec, VideoCodec};
+use liucast_codec::{AudioCodec, Codec, VideoCodec, VideoProfile};
 use liucast_encoder::{Availability, EncoderBackendKind};
 use liucast_encoding::{parse_json, to_json, JsonValue};
 use liucast_hal::Paths;
@@ -268,11 +265,23 @@ impl OutputProfile {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SmokeVerification {
+    pub codec: Codec,
+    pub profile: VideoProfile,
+    pub device: String,
+    pub frames: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HardwareRecommendation {
     pub composition_gpu: Option<GpuId>,
     pub encoder_gpu: Option<GpuId>,
     pub encoder_backend: Option<EncoderBackendKind>,
     pub profiles: Vec<OutputProfile>,
+    /// Per codec+profile proof produced by a real encode session (for example
+    /// `liucast vaapi-smoke --codec hevc`). An entry only exists when that
+    /// exact codec and profile encoded real frames successfully.
+    pub smoke_verifications: Vec<SmokeVerification>,
     pub rationale: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -401,12 +410,15 @@ pub fn probe(options: &ProbeOptions) -> Result<HardwareProfile, HwProbeError> {
                             if fresh && age <= options.cache_ttl.as_millis() {
                                 validate_selection(&cached.gpus, &options.selection)?;
                                 let previous_profiles = cached.recommendation.profiles.clone();
+                                let previous_smoke =
+                                    cached.recommendation.smoke_verifications.clone();
                                 let mut recommendation =
                                     recommend(&cached.gpus, &options.selection);
                                 preserve_profile_validation(
                                     &mut recommendation.profiles,
                                     &previous_profiles,
                                 );
+                                recommendation.smoke_verifications = previous_smoke;
                                 refresh_validation_warnings(&mut recommendation);
                                 cached.recommendation = recommendation;
                                 cached.cache = CacheStatus {
@@ -414,6 +426,12 @@ pub fn probe(options: &ProbeOptions) -> Result<HardwareProfile, HwProbeError> {
                                     path: Some(path.clone()),
                                     reason: "cache hit".into(),
                                 };
+                                liucast_log::debug!(
+                                    "hw_probe",
+                                    "probe cache fresh at {} ({} gpu(s), fingerprint fresh)",
+                                    path.display(),
+                                    cached.gpus.len()
+                                );
                                 return Ok(cached);
                             }
                             cache_state = if fresh {
@@ -426,15 +444,27 @@ pub fn probe(options: &ProbeOptions) -> Result<HardwareProfile, HwProbeError> {
                             } else {
                                 "host fingerprint changed; reprobed".into()
                             };
+                            liucast_log::debug!(
+                                "hw_probe",
+                                "probe cache {} at {}: {cache_reason}",
+                                cache_state.as_str(),
+                                path.display()
+                            );
                         }
                         Err(error) => {
                             cache_state = CacheState::Invalidated;
                             cache_reason = format!("cache invalid ({error}); reprobed");
+                            liucast_log::debug!(
+                                "hw_probe",
+                                "probe cache invalid at {}: {error}",
+                                path.display()
+                            );
                         }
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     cache_state = CacheState::Miss;
+                    liucast_log::debug!("hw_probe", "probe cache miss at {}", path.display());
                 }
                 Err(error) => return Err(HwProbeError::Io(error.to_string())),
             }
@@ -456,16 +486,41 @@ pub fn probe(options: &ProbeOptions) -> Result<HardwareProfile, HwProbeError> {
         }
         let text = profile.to_json_string()?;
         std::fs::write(path, text).map_err(|error| HwProbeError::Io(error.to_string()))?;
+        liucast_log::debug!("hw_probe", "probe cache written at {}", path.display());
     }
     Ok(profile)
 }
 
 pub fn probe_uncached(selection: &GpuSelection) -> Result<HardwareProfile, HwProbeError> {
     let gpus = detect_gpus()?;
+    for gpu in &gpus {
+        liucast_log::info!(
+            "hw_probe",
+            "gpu detected: {:04x}:{:04x} {} vram={}MB backends=[{}]",
+            gpu.vendor_id,
+            gpu.device_id,
+            gpu.name,
+            gpu.vram_total_bytes
+                .map(|bytes| (bytes / (1024 * 1024)).to_string())
+                .unwrap_or_else(|| "?".to_string()),
+            gpu.backends
+                .iter()
+                .map(|backend| format!("{:?}:{:?}", backend.kind, backend.state))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
     validate_selection(&gpus, selection)?;
     let mut recommendation = recommend(&gpus, selection);
     verify_recommendation(&mut recommendation);
     refresh_validation_warnings(&mut recommendation);
+    liucast_log::info!(
+        "hw_probe",
+        "recommendation: encoder_gpu={:?} composition_gpu={:?} profiles={}",
+        recommendation.encoder_gpu,
+        recommendation.composition_gpu,
+        recommendation.profiles.len()
+    );
     let fingerprint = current_fingerprint();
     let probe_id = format!("hw-{:016x}", fingerprint_hash(&fingerprint));
     Ok(HardwareProfile {
@@ -725,6 +780,7 @@ fn recommend(gpus: &[GpuCapability], selection: &GpuSelection) -> HardwareRecomm
             OutputProfile::twitch_youtube_1080p60(),
             OutputProfile::tiktok_vertical_1080x1920_30(),
         ],
+        smoke_verifications: Vec::new(),
         rationale,
         warnings,
     }
@@ -758,45 +814,159 @@ fn verify_recommendation(recommendation: &mut HardwareRecommendation) {
     if !backend.info().availability.is_live() {
         return;
     }
+    let device = backend
+        .selected_device()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "auto".into());
+    let mut verified: Vec<SmokeVerification> = Vec::new();
     for profile in &mut recommendation.profiles {
-        if profile.video_codec != Codec::Video(VideoCodec::H264) {
+        let Codec::Video(video_codec) = profile.video_codec else {
+            profile.validation = ValidationState::Unverified;
+            continue;
+        };
+        if !matches!(video_codec, VideoCodec::H264 | VideoCodec::H265) {
             profile.validation = ValidationState::Unverified;
             continue;
         }
+        if !backend.info().supports(Codec::Video(video_codec)) {
+            profile.validation = ValidationState::Unverified;
+            continue;
+        }
+        let video_profile = VideoProfile::for_codec(video_codec);
         let mut video = VideoParameters::new(
-            VideoCodec::H264,
+            video_codec,
             profile.width,
             profile.height,
             FrameRate::fps(profile.fps),
         );
+        video.profile = video_profile;
         video.bitrate_kbps = profile.video_bitrate_kbps;
-        video.max_b_frames = profile.max_b_frames;
+        video.max_b_frames = 0;
         let mut settings = EncoderSettings::new(Some(video), None);
         settings.rate_control = RateControl::Cbr {
             bitrate_kbps: profile.video_bitrate_kbps,
         };
         settings.keyframe_interval = profile.keyframe_interval.max(1);
-        settings.max_b_frames = profile.max_b_frames;
+        settings.max_b_frames = 0;
         let passed = backend.smoke_test(&settings, 3).is_ok_and(|report| {
+            let parameter_sets = match video_codec {
+                VideoCodec::H264 => [7, 8].iter().all(|nal| report.nal_unit_types.contains(nal)),
+                VideoCodec::H265 => [32, 33, 34]
+                    .iter()
+                    .all(|nal| report.nal_unit_types.contains(nal)),
+                _ => false,
+            };
+            let intra = match video_codec {
+                VideoCodec::H264 => report.nal_unit_types.contains(&5),
+                VideoCodec::H265 => report
+                    .nal_unit_types
+                    .iter()
+                    .any(|nal| matches!(nal, 19..=21)),
+                _ => false,
+            };
+            let inter = match video_codec {
+                VideoCodec::H264 => report.nal_unit_types.contains(&1),
+                VideoCodec::H265 => report.nal_unit_types.contains(&1),
+                _ => false,
+            };
             report.frames == 3
                 && report.packets == 3
                 && report.keyframes >= 1
                 && report.encoded_bytes > 0
-                && report.nal_unit_types.contains(&5)
-                && report.nal_unit_types.contains(&7)
-                && report.nal_unit_types.contains(&8)
-                && report.nal_unit_types.contains(&1)
+                && parameter_sets
+                && intra
+                && inter
         });
         profile.validation = if passed {
             ValidationState::Verified
         } else {
             ValidationState::ProbeFailed
         };
+        if passed {
+            verified.push(SmokeVerification {
+                codec: Codec::Video(video_codec),
+                profile: video_profile,
+                device: device.clone(),
+                frames: 3,
+            });
+        }
+    }
+    for verification in verified {
+        if !recommendation.smoke_verifications.iter().any(|existing| {
+            existing.codec == verification.codec && existing.profile == verification.profile
+        }) {
+            recommendation.smoke_verifications.push(verification);
+        }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 fn verify_recommendation(_recommendation: &mut HardwareRecommendation) {}
+
+/// Records the result of a real encode smoke test (`liucast vaapi-smoke`) in
+/// the hardware profile cache. Only the exact codec + profile pair is marked
+/// `Verified`; every other codec/profile stays at its previous state.
+pub fn record_smoke_verification(
+    codec: Codec,
+    profile: VideoProfile,
+    device: &str,
+    frames: u32,
+) -> Result<HardwareProfile, HwProbeError> {
+    record_smoke_verification_at(&default_cache_path(), codec, profile, device, frames)
+}
+
+pub fn record_smoke_verification_at(
+    path: &Path,
+    codec: Codec,
+    profile: VideoProfile,
+    device: &str,
+    frames: u32,
+) -> Result<HardwareProfile, HwProbeError> {
+    let mut hardware = match std::fs::read(path)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| HardwareProfile::from_json_str(&text).ok())
+    {
+        Some(profile) => profile,
+        None => probe(&ProbeOptions {
+            cache_path: None,
+            refresh: true,
+            cache_ttl: Duration::ZERO,
+            selection: GpuSelection::default(),
+        })?,
+    };
+    let verification = SmokeVerification {
+        codec,
+        profile,
+        device: device.to_string(),
+        frames,
+    };
+    let recommendation = &mut hardware.recommendation;
+    recommendation
+        .smoke_verifications
+        .retain(|existing| !(existing.codec == codec && existing.profile == profile));
+    recommendation.smoke_verifications.push(verification);
+    recommendation
+        .smoke_verifications
+        .sort_by_key(|entry| (entry.codec.name(), entry.profile.name()));
+    let is_default_profile = profile == VideoProfile::for_codec(profile.codec());
+    if is_default_profile {
+        for output in &mut recommendation.profiles {
+            if output.video_codec == codec {
+                output.validation = ValidationState::Verified;
+            }
+        }
+    }
+    refresh_validation_warnings(recommendation);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|error| HwProbeError::Io(error.to_string()))?;
+        }
+    }
+    let text = hardware.to_json_string()?;
+    std::fs::write(path, text).map_err(|error| HwProbeError::Io(error.to_string()))?;
+    Ok(hardware)
+}
 
 fn refresh_validation_warnings(recommendation: &mut HardwareRecommendation) {
     recommendation
@@ -1244,10 +1414,88 @@ fn recommendation_json(recommendation: &HardwareRecommendation) -> JsonValue {
         ),
         ("rationale".into(), string_array(&recommendation.rationale)),
         ("warnings".into(), string_array(&recommendation.warnings)),
+        (
+            "smoke_verifications".into(),
+            JsonValue::Array(
+                recommendation
+                    .smoke_verifications
+                    .iter()
+                    .map(smoke_verification_json)
+                    .collect(),
+            ),
+        ),
     ])
 }
 
+fn smoke_verification_json(verification: &SmokeVerification) -> JsonValue {
+    JsonValue::Object(vec![
+        (
+            "codec".into(),
+            JsonValue::String(verification.codec.name().into()),
+        ),
+        (
+            "profile".into(),
+            JsonValue::String(verification.profile.name().into()),
+        ),
+        (
+            "device".into(),
+            JsonValue::String(verification.device.clone()),
+        ),
+        ("frames".into(), number(u64::from(verification.frames))),
+    ])
+}
+
+fn smoke_verification_from_json(value: &JsonValue) -> Result<SmokeVerification, HwProbeError> {
+    let codec = parse_codec(&string_field(value, "codec")?)
+        .ok_or_else(|| HwProbeError::InvalidProfile("invalid smoke verification codec".into()))?;
+    let profile_name = string_field(value, "profile")?;
+    let profile = parse_video_profile(codec, &profile_name).ok_or_else(|| {
+        HwProbeError::InvalidProfile(format!(
+            "invalid smoke verification profile `{profile_name}` for {}",
+            codec.name()
+        ))
+    })?;
+    Ok(SmokeVerification {
+        codec,
+        profile,
+        device: string_field(value, "device")?,
+        frames: field_u64(value, "frames")? as u32,
+    })
+}
+
+fn parse_video_profile(codec: Codec, name: &str) -> Option<VideoProfile> {
+    let profile = match (codec, name) {
+        (Codec::Video(VideoCodec::H264), "baseline") => VideoProfile::H264Baseline,
+        (Codec::Video(VideoCodec::H264), "main") => VideoProfile::H264Main,
+        (Codec::Video(VideoCodec::H264), "high") => VideoProfile::H264High,
+        (Codec::Video(VideoCodec::H265), "main") => VideoProfile::H265Main,
+        (Codec::Video(VideoCodec::H265), "main10") => VideoProfile::H265Main10,
+        (Codec::Video(VideoCodec::Av1), "main") => VideoProfile::Av1Main,
+        (Codec::Video(VideoCodec::Av1), "high") => VideoProfile::Av1High,
+        (Codec::Video(VideoCodec::Av1), "professional") => VideoProfile::Av1Professional,
+        (Codec::Video(VideoCodec::Vp9), "profile0") => VideoProfile::Vp9Profile0,
+        (Codec::Video(VideoCodec::Vp9), "profile1") => VideoProfile::Vp9Profile1,
+        (Codec::Video(VideoCodec::Vp9), "profile2") => VideoProfile::Vp9Profile2,
+        (Codec::Video(VideoCodec::Vp9), "profile3") => VideoProfile::Vp9Profile3,
+        (Codec::Video(VideoCodec::RawRgba), "raw") => VideoProfile::Raw,
+        _ => return None,
+    };
+    Some(profile)
+}
+
 fn recommendation_from_json(value: &JsonValue) -> Result<HardwareRecommendation, HwProbeError> {
+    let smoke_verifications = match value.get("smoke_verifications") {
+        Some(JsonValue::Array(items)) => items
+            .iter()
+            .map(smoke_verification_from_json)
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(JsonValue::Null) | None => Vec::new(),
+        _ => {
+            return Err(HwProbeError::InvalidProfile(
+                "invalid smoke_verifications array".into(),
+            ));
+        }
+    };
     Ok(HardwareRecommendation {
         composition_gpu: optional_string_field(value, "composition_gpu")?.map(GpuId::new),
         encoder_gpu: optional_string_field(value, "encoder_gpu")?.map(GpuId::new),
@@ -1262,6 +1510,7 @@ fn recommendation_from_json(value: &JsonValue) -> Result<HardwareRecommendation,
             .iter()
             .map(profile_from_json)
             .collect::<Result<Vec<_>, _>>()?,
+        smoke_verifications,
         rationale: string_array_field(value, "rationale")?,
         warnings: string_array_field(value, "warnings")?,
     })
@@ -1581,6 +1830,7 @@ mod tests {
                     OutputProfile::twitch_youtube_1080p60(),
                     OutputProfile::tiktok_vertical_1080x1920_30(),
                 ],
+                smoke_verifications: Vec::new(),
                 rationale: vec!["test".into()],
                 warnings: vec![],
             },
@@ -1632,6 +1882,7 @@ mod tests {
                 OutputProfile::twitch_youtube_1080p60(),
                 OutputProfile::tiktok_vertical_1080x1920_30(),
             ],
+            smoke_verifications: vec![],
             rationale: vec![],
             warnings: vec![],
         };
@@ -1675,5 +1926,134 @@ mod tests {
             probe_uncached(&bad),
             Err(HwProbeError::GpuNotFound(_))
         ));
+    }
+
+    fn minimal_profile() -> HardwareProfile {
+        HardwareProfile {
+            schema_version: SCHEMA_VERSION,
+            probe_id: "hw-test".into(),
+            generated_at_unix_ms: 0,
+            fingerprint: HostFingerprint {
+                os: "linux".into(),
+                kernel: "test".into(),
+                arch: "x86_64".into(),
+                pci_devices: vec![],
+                drivers: vec![],
+                backend_versions: vec![],
+            },
+            gpus: vec![],
+            recommendation: HardwareRecommendation {
+                composition_gpu: None,
+                encoder_gpu: None,
+                encoder_backend: Some(EncoderBackendKind::Vaapi),
+                profiles: vec![
+                    OutputProfile::twitch_youtube_1080p60(),
+                    OutputProfile::tiktok_vertical_1080x1920_30(),
+                ],
+                smoke_verifications: vec![],
+                rationale: vec![],
+                warnings: vec![],
+            },
+            cache: CacheStatus {
+                state: CacheState::Disabled,
+                path: None,
+                reason: "test".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn record_smoke_verification_marks_only_matching_codec_profile() {
+        let path = temp_cache("smoke");
+        let initial = minimal_profile();
+        std::fs::write(&path, initial.to_json_string().unwrap()).unwrap();
+        // Both default profiles use H.264; mark only HEVC Main verified.
+        let updated = record_smoke_verification_at(
+            &path,
+            Codec::Video(VideoCodec::H265),
+            VideoProfile::H265Main,
+            "/dev/dri/renderD128",
+            60,
+        )
+        .unwrap();
+        assert_eq!(updated.recommendation.smoke_verifications.len(), 1);
+        let verification = &updated.recommendation.smoke_verifications[0];
+        assert_eq!(verification.codec, Codec::Video(VideoCodec::H265));
+        assert_eq!(verification.profile, VideoProfile::H265Main);
+        assert_eq!(verification.device, "/dev/dri/renderD128");
+        assert_eq!(verification.frames, 60);
+        assert!(updated
+            .recommendation
+            .profiles
+            .iter()
+            .all(|profile| profile.validation == ValidationState::Unverified));
+
+        // Marking H.264 High verified marks the H.264 output profile Verified
+        // without touching HEVC verification data.
+        let updated = record_smoke_verification_at(
+            &path,
+            Codec::Video(VideoCodec::H264),
+            VideoProfile::H264High,
+            "/dev/dri/renderD128",
+            60,
+        )
+        .unwrap();
+        assert_eq!(updated.recommendation.smoke_verifications.len(), 2);
+        assert!(updated
+            .recommendation
+            .profiles
+            .iter()
+            .filter(|profile| profile.video_codec == Codec::Video(VideoCodec::H264))
+            .all(|profile| profile.validation == ValidationState::Verified));
+        // Re-recording replaces instead of duplicating.
+        let updated = record_smoke_verification_at(
+            &path,
+            Codec::Video(VideoCodec::H264),
+            VideoProfile::H264High,
+            "/dev/dri/renderD129",
+            120,
+        )
+        .unwrap();
+        assert_eq!(updated.recommendation.smoke_verifications.len(), 2);
+        let h264 = updated
+            .recommendation
+            .smoke_verifications
+            .iter()
+            .find(|entry| entry.codec == Codec::Video(VideoCodec::H264))
+            .unwrap();
+        assert_eq!(h264.device, "/dev/dri/renderD129");
+        assert_eq!(h264.frames, 120);
+
+        // Round-trips through JSON and a non-matching profile does not mark
+        // profiles whose codec matches but differs by explicit codec selection.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let decoded = HardwareProfile::from_json_str(&text).unwrap();
+        assert_eq!(decoded.recommendation.smoke_verifications.len(), 2);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn parse_video_profile_round_trips_every_codec() {
+        for codec in [
+            Codec::Video(VideoCodec::H264),
+            Codec::Video(VideoCodec::H265),
+            Codec::Video(VideoCodec::Av1),
+            Codec::Video(VideoCodec::Vp9),
+            Codec::Video(VideoCodec::RawRgba),
+        ] {
+            let profile = VideoProfile::for_codec(match codec {
+                Codec::Video(video) => video,
+                Codec::Audio(_) => unreachable!(),
+            });
+            assert_eq!(parse_video_profile(codec, profile.name()), Some(profile));
+        }
+        assert_eq!(
+            parse_video_profile(Codec::Video(VideoCodec::H265), "main10"),
+            Some(VideoProfile::H265Main10)
+        );
+        assert_eq!(
+            parse_video_profile(Codec::Video(VideoCodec::H264), "main10"),
+            None
+        );
     }
 }

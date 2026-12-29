@@ -29,8 +29,15 @@ impl Library {
         // SAFETY: `name` is a valid NUL-terminated string for the call.
         let handle = unsafe { dlopen(name.as_ptr(), RTLD_NOW) };
         if handle.is_null() {
-            return Err(dynamic_loader_error("load library"));
+            let error = dynamic_loader_error("load library");
+            liucast_log::warn!(
+                "capture::dl",
+                "dlopen failed lib={} error={error}",
+                name.to_string_lossy()
+            );
+            return Err(error);
         }
+        liucast_log::debug!("capture::dl", "dlopen ok lib={}", name.to_string_lossy());
         Ok(Self { handle })
     }
 
@@ -71,6 +78,7 @@ impl Drop for Library {
             // SAFETY: this object uniquely owns the live handle.
             let _ = unsafe { dlclose(self.handle) };
             self.handle = ptr::null_mut();
+            liucast_log::debug!("capture::dl", "dlclose");
         }
     }
 }

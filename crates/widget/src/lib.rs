@@ -206,6 +206,7 @@ pub struct WidgetPlacement {
     pub snap: SnapPolicy,
     pub z_index: i32,
     pub visible: bool,
+    pub locked: bool,
 }
 
 impl WidgetPlacement {
@@ -221,6 +222,7 @@ impl WidgetPlacement {
             snap: SnapPolicy::default(),
             z_index: 0,
             visible: true,
+            locked: false,
         }
     }
 }
@@ -732,6 +734,9 @@ impl WidgetCanvas {
         let placement = widget
             .placement(canvas_id)
             .ok_or(WidgetError::InvalidLayout("widget has no placement".into()))?;
+        if placement.locked {
+            return Err(WidgetError::InvalidInput("widget is locked".into()));
+        }
         let rect = self.rect_px(canvas, placement);
         if !rect.contains(liucast_core::Point::new(pointer_x, pointer_y)) {
             return Err(WidgetError::InvalidInput(
@@ -780,6 +785,120 @@ impl WidgetCanvas {
         self.drag.take().map(|drag| drag.widget_id)
     }
 
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub fn layout_mut(&mut self) -> &mut WidgetLayout {
+        &mut self.layout
+    }
+
+    pub fn set_placement_visible(
+        &mut self,
+        widget_id: WidgetId,
+        canvas_id: CanvasId,
+        visible: bool,
+    ) -> Result<(), WidgetError> {
+        let placement = self
+            .layout
+            .widget_mut(widget_id)
+            .and_then(|widget| widget.placement_mut(canvas_id))
+            .ok_or(WidgetError::InvalidLayout(
+                "widget placement not found".into(),
+            ))?;
+        placement.visible = visible;
+        if !visible
+            && self
+                .drag
+                .as_ref()
+                .is_some_and(|drag| drag.widget_id == widget_id && drag.canvas_id == canvas_id)
+        {
+            self.drag = None;
+        }
+        Ok(())
+    }
+
+    pub fn set_placement_locked(
+        &mut self,
+        widget_id: WidgetId,
+        canvas_id: CanvasId,
+        locked: bool,
+    ) -> Result<(), WidgetError> {
+        let placement = self
+            .layout
+            .widget_mut(widget_id)
+            .and_then(|widget| widget.placement_mut(canvas_id))
+            .ok_or(WidgetError::InvalidLayout(
+                "widget placement not found".into(),
+            ))?;
+        placement.locked = locked;
+        if locked
+            && self
+                .drag
+                .as_ref()
+                .is_some_and(|drag| drag.widget_id == widget_id && drag.canvas_id == canvas_id)
+        {
+            self.drag = None;
+        }
+        Ok(())
+    }
+
+    /// Moves a widget one step forward (`direction > 0`, drawn on top) or
+    /// backward (`direction < 0`) in the active canvas stacking order.
+    /// Z indices are reassigned consecutively so repeated moves are stable.
+    pub fn reorder_z(
+        &mut self,
+        widget_id: WidgetId,
+        canvas_id: CanvasId,
+        direction: i32,
+    ) -> Result<i32, WidgetError> {
+        if self.canvas(canvas_id).is_none() {
+            return Err(WidgetError::InvalidLayout("canvas not found".into()));
+        }
+        let mut ordered: Vec<(i32, WidgetId)> = self
+            .layout
+            .widgets
+            .iter()
+            .filter_map(|widget| {
+                widget
+                    .placement(canvas_id)
+                    .map(|placement| (placement.z_index, widget.id))
+            })
+            .collect();
+        ordered.sort_by_key(|(z_index, id)| (*z_index, *id));
+        let position = ordered.iter().position(|(_, id)| *id == widget_id).ok_or(
+            WidgetError::InvalidLayout("widget placement not found".into()),
+        )?;
+        let target = if direction > 0 {
+            position + 1
+        } else if direction < 0 {
+            position.saturating_sub(1)
+        } else {
+            position
+        };
+        let target = target.min(ordered.len() - 1);
+        if target != position {
+            ordered.swap(position, target);
+            for (index, (_, id)) in ordered.iter().enumerate() {
+                if let Some(placement) = self
+                    .layout
+                    .widget_mut(*id)
+                    .and_then(|widget| widget.placement_mut(canvas_id))
+                {
+                    placement.z_index = index as i32;
+                }
+            }
+        }
+        let placement = self
+            .layout
+            .widget(widget_id)
+            .and_then(|widget| widget.placement(canvas_id))
+            .ok_or(WidgetError::InvalidLayout(
+                "widget placement not found".into(),
+            ))?;
+        Ok(placement.z_index)
+    }
+
     pub fn resize_widget(
         &mut self,
         widget_id: WidgetId,
@@ -799,6 +918,9 @@ impl WidgetCanvas {
             .ok_or(WidgetError::InvalidLayout(
                 "widget placement not found".into(),
             ))?;
+        if placement.locked {
+            return Err(WidgetError::InvalidInput("widget is locked".into()));
+        }
         let width = width_px.max(placement.min_size.width);
         let height = height_px.max(placement.min_size.height);
         let current = self.rect_px(&canvas, &placement);
@@ -1163,6 +1285,121 @@ mod tests {
         assert_eq!(
             restored.layout().widgets[0].placement(1).unwrap().rect.x,
             0.0
+        );
+    }
+
+    #[test]
+    fn locked_widget_rejects_drag_and_resize_and_survives_json() {
+        let layout = WidgetLayout {
+            schema_version: LAYOUT_SCHEMA_VERSION,
+            widgets: vec![widget(1, 1)],
+        };
+        let mut canvas = WidgetCanvas::new(
+            layout,
+            vec![
+                CanvasSpec::landscape_1080p(1),
+                CanvasSpec::portrait_1080x1920(2),
+            ],
+        )
+        .unwrap();
+        canvas.set_placement_locked(1, 1, true).unwrap();
+        let rect = canvas
+            .layout()
+            .widget(1)
+            .unwrap()
+            .placement(1)
+            .unwrap()
+            .rect;
+        let canvas_spec = CanvasSpec::landscape_1080p(1);
+        let px = canvas.rect_px(
+            &canvas_spec,
+            canvas.layout().widget(1).unwrap().placement(1).unwrap(),
+        );
+        assert!(canvas.begin_drag(1, 1, px.x + 10.0, px.y + 10.0).is_err());
+        assert!(canvas.resize_widget(1, 1, 500.0, 400.0).is_err());
+        assert!(rect.is_valid());
+        let json = canvas.save_json().unwrap();
+        assert!(json.contains("\"locked\":true"));
+        let restored = WidgetCanvas::load_json(
+            vec![
+                CanvasSpec::landscape_1080p(1),
+                CanvasSpec::portrait_1080x1920(2),
+            ],
+            &json,
+        )
+        .unwrap();
+        assert!(
+            restored
+                .layout()
+                .widget(1)
+                .unwrap()
+                .placement(1)
+                .unwrap()
+                .locked
+        );
+        // Older layouts without the `locked` field keep working and default
+        // to unlocked.
+        let legacy = json.replace(",\"locked\":true", "");
+        let legacy = legacy.replace(",\"locked\":false", "");
+        let restored = WidgetCanvas::load_json(
+            vec![
+                CanvasSpec::landscape_1080p(1),
+                CanvasSpec::portrait_1080x1920(2),
+            ],
+            &legacy,
+        )
+        .unwrap();
+        assert!(
+            !restored
+                .layout()
+                .widget(1)
+                .unwrap()
+                .placement(1)
+                .unwrap()
+                .locked
+        );
+    }
+
+    #[test]
+    fn reorder_z_stacks_widgets_deterministically() {
+        let mut layout = WidgetLayout {
+            schema_version: LAYOUT_SCHEMA_VERSION,
+            widgets: vec![widget(1, 1), widget(2, 1), widget(3, 1)],
+        };
+        for (index, id) in [1_u64, 2, 3].into_iter().enumerate() {
+            layout
+                .widget_mut(id)
+                .unwrap()
+                .placement_mut(1)
+                .unwrap()
+                .z_index = index as i32;
+        }
+        let mut canvas = WidgetCanvas::new(layout, vec![CanvasSpec::landscape_1080p(1)]).unwrap();
+        assert_eq!(canvas.reorder_z(1, 1, 1).unwrap(), 1);
+        let z = |canvas: &WidgetCanvas, id| {
+            canvas
+                .layout()
+                .widget(id)
+                .unwrap()
+                .placement(1)
+                .unwrap()
+                .z_index
+        };
+        assert_eq!(z(&canvas, 2), 0);
+        assert_eq!(z(&canvas, 1), 1);
+        assert_eq!(z(&canvas, 3), 2);
+        assert_eq!(canvas.reorder_z(1, 1, 1).unwrap(), 2);
+        assert_eq!(canvas.reorder_z(2, 1, -1).unwrap(), 0);
+        assert_eq!(canvas.reorder_z(3, 1, 1).unwrap(), 2);
+        canvas.set_placement_visible(3, 1, false).unwrap();
+        assert!(
+            !canvas
+                .layout()
+                .widget(3)
+                .unwrap()
+                .placement(1)
+                .unwrap()
+                .visible
         );
     }
 

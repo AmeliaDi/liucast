@@ -259,6 +259,7 @@ fn placement_json(placement: &WidgetPlacement) -> JsonValue {
         ("snap", snap_json(&placement.snap)),
         ("z_index", number(placement.z_index as f64)),
         ("visible", JsonValue::Bool(placement.visible)),
+        ("locked", JsonValue::Bool(placement.locked)),
     ])
 }
 
@@ -282,6 +283,10 @@ fn placement_from_json(value: &JsonValue) -> Result<WidgetPlacement, WidgetError
         snap: snap_from_json(get(value, "snap")?)?,
         z_index: as_f64(get(value, "z_index")?)? as i32,
         visible: as_bool(get(value, "visible")?)?,
+        locked: match value.get("locked") {
+            Some(value) => as_bool(value)?,
+            None => false,
+        },
     })
 }
 

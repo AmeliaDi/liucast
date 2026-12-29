@@ -48,10 +48,14 @@ fn descriptor(tag: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 fn video_sample_entry(kind: &[u8; 4], width: u16, height: u16, codec_box: &[u8]) -> Vec<u8> {
+    // ISO/IEC 14496-12 VisualSampleEntry: 8-byte SampleEntry header,
+    // pre_defined(2) + reserved(2) + pre_defined[3](12), width/height(4),
+    // resolutions(8), reserved(4), frame_count(2), compressorname(32),
+    // depth(2), pre_defined(-1)(2) = 78 bytes before child boxes.
     let mut payload = vec![0; 6];
     payload.extend_from_slice(&1_u16.to_be_bytes());
     payload.extend_from_slice(&0_u16.to_be_bytes());
-    payload.extend_from_slice(&0_u32.to_be_bytes());
+    payload.extend_from_slice(&0_u16.to_be_bytes());
     for _ in 0..3 {
         payload.extend_from_slice(&0_u32.to_be_bytes());
     }
@@ -401,8 +405,19 @@ impl Fmp4Track {
 pub struct Fmp4Muxer<W: Write> {
     writer: W,
     tracks: Vec<Fmp4Track>,
+    pending: Vec<Vec<Fmp4Sample>>,
     sequence_number: u32,
     bytes_written: u64,
+}
+
+#[derive(Clone, Debug)]
+struct Fmp4Sample {
+    decode_time: u64,
+    duration: u32,
+    size: u32,
+    sample_flags: u32,
+    composition_offset: i32,
+    data: Vec<u8>,
 }
 
 impl<W: Write> Fmp4Muxer<W> {
@@ -412,18 +427,30 @@ impl<W: Write> Fmp4Muxer<W> {
         }
         let init = build_init_segment(&tracks)?;
         writer.write_all(&init)?;
+        writer.flush()?;
         Ok(Self {
             writer,
+            pending: vec![Vec::new(); tracks.len()],
             tracks,
             sequence_number: 1,
             bytes_written: init.len() as u64,
         })
     }
 
+    #[cfg(test)]
     fn track(&self, id: u64) -> Result<&Fmp4Track, ContainerError> {
         self.tracks
             .iter()
             .find(|track| u64::from(track.track_id) == id)
+            .ok_or(ContainerError::Invalid(
+                "packet references an unknown fMP4 track",
+            ))
+    }
+
+    fn track_index(&self, id: u64) -> Result<usize, ContainerError> {
+        self.tracks
+            .iter()
+            .position(|track| u64::from(track.track_id) == id)
             .ok_or(ContainerError::Invalid(
                 "packet references an unknown fMP4 track",
             ))
@@ -434,15 +461,133 @@ impl<W: Write> Fmp4Muxer<W> {
         self.bytes_written += bytes.len() as u64;
         Ok(())
     }
+
+    fn has_pending(&self) -> bool {
+        self.pending.iter().any(|samples| !samples.is_empty())
+    }
+
+    /// Writes every buffered sample as one keyframe-aligned fragment
+    /// (`moof` + `mdat`) and flushes the underlying writer. Returns the number
+    /// of bytes written, or `0` when there is nothing pending.
+    ///
+    /// A fragment is self-contained after the init segment, so a recording
+    /// interrupted at any point after this returns keeps every earlier
+    /// fragment readable.
+    // TODO(opt-hw): samples are copied once into `packetize_for_container`
+    // buffers and then written one by one; switch to `write_vectored`/`io_uring`
+    // and reuse sample buffers when profiling shows muxing on the critical path.
+    pub fn flush_fragment(&mut self) -> Result<u64, ContainerError> {
+        if !self.has_pending() {
+            return Ok(0);
+        }
+        let mut mfhd_payload = Vec::with_capacity(4);
+        mfhd_payload.extend_from_slice(&self.sequence_number.to_be_bytes());
+        let mfhd = full_box(b"mfhd", 0, 0, &mfhd_payload);
+
+        // Compute the exact `moof` size first so every `trun::data_offset` can
+        // point at its samples inside `mdat` without a second serialization pass.
+        let mut traf_sizes = Vec::with_capacity(self.tracks.len());
+        for samples in &self.pending {
+            if samples.is_empty() {
+                continue;
+            }
+            let has_offsets = samples.iter().any(|sample| sample.composition_offset != 0);
+            let per_sample = if has_offsets { 16 } else { 12 };
+            let trun_size = 8 + 4 + 4 + 4 + samples.len() * per_sample;
+            // traf header + tfhd (16) + tfdt (20) + trun
+            traf_sizes.push(8 + 16 + 20 + trun_size);
+        }
+        let traf_total: usize = traf_sizes.iter().sum();
+        let moof_size = 8 + mfhd.len() + traf_total;
+        // Offset of the first sample inside `mdat` relative to the start of
+        // `moof`. Tracked as `usize` and narrowed per `trun` so large
+        // fragments fail cleanly instead of overflowing an intermediate.
+        let mut data_offset = moof_size + 8;
+
+        let mut moof_body = Vec::with_capacity(moof_size - 8);
+        moof_body.extend_from_slice(&mfhd);
+        let mut mdat_payload = 0_usize;
+        for (track_index, samples) in self.pending.iter().enumerate() {
+            if samples.is_empty() {
+                continue;
+            }
+            let track = &self.tracks[track_index];
+            let mut tfhd_payload = Vec::with_capacity(4);
+            tfhd_payload.extend_from_slice(&track.track_id.to_be_bytes());
+            let tfhd = full_box(b"tfhd", 0, 0x020000, &tfhd_payload);
+
+            let mut tfdt_payload = Vec::with_capacity(8);
+            tfdt_payload.extend_from_slice(&samples[0].decode_time.to_be_bytes());
+            let tfdt = full_box(b"tfdt", 1, 0, &tfdt_payload);
+
+            let has_offsets = samples.iter().any(|sample| sample.composition_offset != 0);
+            let mut trun_flags = 0x000001 | 0x000100 | 0x000200 | 0x000400;
+            if has_offsets {
+                trun_flags |= 0x000800;
+            }
+            let trun_offset = i32::try_from(data_offset)
+                .map_err(|_| ContainerError::Invalid("fMP4 fragment offset exceeds 32 bits"))?;
+            let mut trun_payload = Vec::with_capacity(12 + samples.len() * 16);
+            trun_payload.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+            trun_payload.extend_from_slice(&trun_offset.to_be_bytes());
+            for sample in samples {
+                trun_payload.extend_from_slice(&sample.duration.to_be_bytes());
+                trun_payload.extend_from_slice(&sample.size.to_be_bytes());
+                trun_payload.extend_from_slice(&sample.sample_flags.to_be_bytes());
+                if has_offsets {
+                    trun_payload.extend_from_slice(&sample.composition_offset.to_be_bytes());
+                }
+                data_offset = data_offset.checked_add(sample.size as usize).ok_or(
+                    ContainerError::Invalid("fMP4 fragment offset exceeds 32 bits"),
+                )?;
+                mdat_payload += sample.size as usize;
+            }
+            let trun = full_box(b"trun", u8::from(has_offsets), trun_flags, &trun_payload);
+            let mut traf_body = Vec::with_capacity(16 + 20 + trun.len());
+            traf_body.extend_from_slice(&tfhd);
+            traf_body.extend_from_slice(&tfdt);
+            traf_body.extend_from_slice(&trun);
+            moof_body.extend_from_slice(&plain_box(b"traf", &traf_body));
+        }
+        let moof = plain_box(b"moof", &moof_body);
+        if moof.len() != moof_size {
+            return Err(ContainerError::Invalid(
+                "fMP4 moof size calculation diverged",
+            ));
+        }
+
+        let mdat_total = u32::try_from(mdat_payload + 8)
+            .map_err(|_| ContainerError::Invalid("fMP4 mdat exceeds 32 bits"))?;
+        self.write_all(&moof)?;
+        let mut mdat_header = [0_u8; 8];
+        mdat_header[0..4].copy_from_slice(&mdat_total.to_be_bytes());
+        mdat_header[4..8].copy_from_slice(b"mdat");
+        self.write_all(&mdat_header)?;
+        // Take every buffered sample out so the borrow checker stays happy
+        // while `write_all` borrows `self` mutably.
+        let pending = std::mem::take(&mut self.pending);
+        for samples in &pending {
+            for sample in samples {
+                self.write_all(&sample.data)?;
+            }
+        }
+        self.pending = vec![Vec::new(); self.tracks.len()];
+        // Flush per fragment: the bytes written so far must survive a crash
+        // that happens while the next GOP is still being assembled.
+        self.writer.flush()?;
+        self.sequence_number = self.sequence_number.wrapping_add(1);
+        Ok((moof.len() + 8 + mdat_payload) as u64)
+    }
 }
 
 impl<W: Write> Muxer for Fmp4Muxer<W> {
     type Output = W;
 
-    // TODO(opt-hw): fragment construction copies packet payloads into moof/mdat.
-    // Use writev/ring buffers and zero-copy file/network writes after profiling.
+    // Keep packets grouped into keyframe-aligned fragments: a fragment is
+    // emitted lazily when the next video keyframe arrives or at `finish`.
     fn write_packet(&mut self, packet: &EncodedPacket) -> Result<(), ContainerError> {
-        let track = self.track(packet.track_id)?.clone();
+        let track_index = self.track_index(packet.track_id)?;
+        let track = self.tracks[track_index].clone();
         if track.spec.config.codec != packet.codec {
             return Err(ContainerError::Invalid(
                 "fMP4 packet codec differs from track",
@@ -461,72 +606,369 @@ impl<W: Write> Muxer for Fmp4Muxer<W> {
         let composition_offset = rescaled
             .composition_offset()
             .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-        let sample_size = u32::try_from(data.len())
+        let size = u32::try_from(data.len())
             .map_err(|_| ContainerError::Invalid("fMP4 sample exceeds 32 bits"))?;
         let sample_flags = if packet.keyframe {
             0x0200_0000_u32
         } else {
             0x0101_0000_u32
         };
-
-        let make_fragment = |data_offset: i32, sequence_number: u32| {
-            let mut mfhd = Vec::new();
-            mfhd.extend_from_slice(&sequence_number.to_be_bytes());
-            let mfhd = full_box(b"mfhd", 0, 0, &mfhd);
-
-            let mut tfhd = Vec::new();
-            tfhd.extend_from_slice(&track.track_id.to_be_bytes());
-            let tfhd = full_box(b"tfhd", 0, 0x020000, &tfhd);
-
-            let mut tfdt = Vec::new();
-            tfdt.extend_from_slice(&decode_time.to_be_bytes());
-            let tfdt = full_box(b"tfdt", 1, 0, &tfdt);
-
-            let mut trun = Vec::new();
-            trun.extend_from_slice(&1_u32.to_be_bytes());
-            trun.extend_from_slice(&data_offset.to_be_bytes());
-            trun.extend_from_slice(&duration.to_be_bytes());
-            trun.extend_from_slice(&sample_size.to_be_bytes());
-            trun.extend_from_slice(&sample_flags.to_be_bytes());
-            trun.extend_from_slice(&composition_offset.to_be_bytes());
-            let trun = full_box(
-                b"trun",
-                1,
-                0x000001 | 0x000100 | 0x000200 | 0x000400 | 0x001000,
-                &trun,
-            );
-
-            let mut traf = Vec::new();
-            traf.extend_from_slice(&tfhd);
-            traf.extend_from_slice(&tfdt);
-            traf.extend_from_slice(&trun);
-            let traf = plain_box(b"traf", &traf);
-
-            let mut moof = Vec::new();
-            moof.extend_from_slice(&mfhd);
-            moof.extend_from_slice(&traf);
-            plain_box(b"moof", &moof)
-        };
-
-        let mut moof = make_fragment(0, self.sequence_number);
-        let data_offset = i32::try_from(moof.len() + 8)
-            .map_err(|_| ContainerError::Invalid("fMP4 fragment offset exceeds 32 bits"))?;
-        moof = make_fragment(data_offset, self.sequence_number);
-        self.sequence_number = self.sequence_number.wrapping_add(1);
-        self.write_all(&moof)?;
-        let mut mdat_header = Vec::new();
-        push_box(&mut mdat_header, b"mdat", &data);
-        self.write_all(&mdat_header)?;
+        // A video keyframe closes the previous GOP so every fragment after the
+        // init segment starts with an IDR/sync sample.
+        if track.spec.config.codec.is_video() && packet.keyframe && self.has_pending() {
+            self.flush_fragment()?;
+        }
+        self.pending[track_index].push(Fmp4Sample {
+            decode_time,
+            duration,
+            size,
+            sample_flags,
+            composition_offset,
+            data,
+        });
         Ok(())
     }
 
     fn finish(mut self) -> Result<Self::Output, ContainerError> {
+        self.flush_fragment()?;
         self.writer.flush()?;
         Ok(self.writer)
     }
 
     fn bytes_written(&self) -> u64 {
         self.bytes_written
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fmp4SampleInfo {
+    pub track_id: u32,
+    pub decode_time: u64,
+    pub duration: u32,
+    pub size: u32,
+    pub sample_flags: u32,
+    pub composition_offset: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fmp4FragmentInfo {
+    pub sequence_number: u32,
+    pub moof_offset: usize,
+    pub mdat_payload_len: usize,
+    pub samples: Vec<Fmp4SampleInfo>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fmp4Summary {
+    pub has_ftyp: bool,
+    pub has_moov: bool,
+    /// `true` when the input ended mid-box or with a `moof` missing its
+    /// `mdat`; every fragment in `fragments` is fully complete.
+    pub truncated: bool,
+    pub fragments: Vec<Fmp4FragmentInfo>,
+}
+
+/// Parses a fragmented MP4 file tolerantly. Complete `moof`+`mdat` pairs are
+/// validated and returned; a truncated tail (power loss, killed process) is
+/// reported through `truncated` instead of failing the whole file.
+// TODO(opt-hw): the parser copies sample metadata and walks every box header
+// byte-wise; add zero-copy borrowing for summaries and buffered skipping if
+// it ever runs on the capture hot path.
+pub fn parse_fmp4(data: &[u8]) -> Result<Fmp4Summary, ContainerError> {
+    let mut summary = Fmp4Summary::default();
+    let mut offset = 0_usize;
+    let mut pending_moof: Option<(usize, u32, Vec<Fmp4SampleInfo>)> = None;
+    while offset + 8 <= data.len() {
+        let size = u32::from_be_bytes(match data[offset..offset + 4].try_into() {
+            Ok(bytes) => bytes,
+            Err(_) => unreachable!("slice length checked above"),
+        });
+        let kind: [u8; 4] = match data[offset + 4..offset + 8].try_into() {
+            Ok(bytes) => bytes,
+            Err(_) => unreachable!("slice length checked above"),
+        };
+        let (box_size, header_len) = if size == 1 {
+            if offset + 16 > data.len() {
+                summary.truncated = true;
+                break;
+            }
+            let large = u64::from_be_bytes(match data[offset + 8..offset + 16].try_into() {
+                Ok(bytes) => bytes,
+                Err(_) => unreachable!("slice length checked above"),
+            });
+            (
+                usize::try_from(large)
+                    .map_err(|_| ContainerError::Invalid("fMP4 box size exceeds address space"))?,
+                16,
+            )
+        } else if size == 0 {
+            (data.len() - offset, 8)
+        } else {
+            (size as usize, 8)
+        };
+        if box_size < header_len {
+            summary.truncated = true;
+            break;
+        }
+        let Some(end) = offset.checked_add(box_size) else {
+            summary.truncated = true;
+            break;
+        };
+        if end > data.len() {
+            summary.truncated = true;
+            break;
+        }
+        let payload = &data[offset + header_len..end];
+        match &kind {
+            b"ftyp" => summary.has_ftyp = true,
+            b"moov" => summary.has_moov = true,
+            b"moof" => {
+                if pending_moof.is_some() {
+                    summary.truncated = true;
+                }
+                let (sequence_number, samples) = parse_moof(payload)?;
+                pending_moof = Some((offset, sequence_number, samples));
+            }
+            b"mdat" => {
+                if let Some((moof_offset, sequence_number, samples)) = pending_moof.take() {
+                    let expected: u64 = samples.iter().map(|sample| u64::from(sample.size)).sum();
+                    if expected > payload.len() as u64 {
+                        summary.truncated = true;
+                        break;
+                    }
+                    summary.fragments.push(Fmp4FragmentInfo {
+                        sequence_number,
+                        moof_offset,
+                        mdat_payload_len: payload.len(),
+                        samples,
+                    });
+                }
+            }
+            _ => {}
+        }
+        offset = end;
+    }
+    if offset < data.len() || pending_moof.is_some() {
+        summary.truncated = true;
+    }
+    Ok(summary)
+}
+
+fn parse_moof(payload: &[u8]) -> Result<(u32, Vec<Fmp4SampleInfo>), ContainerError> {
+    let mut cursor = BoxCursor::new(payload);
+    let mut sequence_number = 0_u32;
+    let mut samples = Vec::new();
+    while cursor.remaining() > 0 {
+        let Some((kind, body)) = cursor.next_box()? else {
+            break;
+        };
+        match &kind {
+            b"mfhd" => {
+                let mut mfhd = BoxCursor::new(body);
+                mfhd.skip(4)?;
+                sequence_number = mfhd.u32()?;
+            }
+            b"traf" => parse_traf(body, &mut samples)?,
+            _ => {}
+        }
+    }
+    Ok((sequence_number, samples))
+}
+
+fn parse_traf(payload: &[u8], samples: &mut Vec<Fmp4SampleInfo>) -> Result<(), ContainerError> {
+    let mut cursor = BoxCursor::new(payload);
+    let mut track_id = 0_u32;
+    let mut base_decode_time = 0_u64;
+    let mut default_duration = 0_u32;
+    let mut default_size = 0_u32;
+    let mut default_flags = 0_u32;
+    while cursor.remaining() > 0 {
+        let Some((kind, body)) = cursor.next_box()? else {
+            break;
+        };
+        match &kind {
+            b"tfhd" => {
+                let mut tfhd = BoxCursor::new(body);
+                tfhd.skip(1)?;
+                let flags = tfhd.u24()?;
+                track_id = tfhd.u32()?;
+                if flags & 0x000001 != 0 {
+                    tfhd.skip(8)?;
+                }
+                if flags & 0x000002 != 0 {
+                    tfhd.skip(4)?;
+                }
+                if flags & 0x000008 != 0 {
+                    default_duration = tfhd.u32()?;
+                }
+                if flags & 0x000010 != 0 {
+                    default_size = tfhd.u32()?;
+                }
+                if flags & 0x000020 != 0 {
+                    default_flags = tfhd.u32()?;
+                }
+            }
+            b"tfdt" => {
+                let mut tfdt = BoxCursor::new(body);
+                let version = tfdt.u8()?;
+                tfdt.skip(3)?;
+                base_decode_time = if version == 1 {
+                    tfdt.u64()?
+                } else {
+                    u64::from(tfdt.u32()?)
+                };
+            }
+            b"trun" => {
+                let mut trun = BoxCursor::new(body);
+                // Low 8 bits are the signedness of `composition_offset`; the
+                // bit pattern is identical when reinterpreted as `i32`.
+                let _version = trun.u8()?;
+                let flags = trun.u24()?;
+                let count = trun.u32()? as usize;
+                if flags & 0x000001 != 0 {
+                    trun.skip(4)?;
+                }
+                let first_flags = if flags & 0x000004 != 0 {
+                    Some(trun.u32()?)
+                } else {
+                    None
+                };
+                // Every per-sample field is 4 bytes. `count` is attacker
+                // controlled, so reject impossible counts before looping:
+                // a malformed `trun` must never amplify a tiny box into
+                // millions of allocations.
+                let per_sample = 4
+                    * (usize::from(flags & 0x000100 != 0)
+                        + usize::from(flags & 0x000200 != 0)
+                        + usize::from(flags & 0x000400 != 0)
+                        + usize::from(flags & 0x000800 != 0));
+                if per_sample > 0 {
+                    if trun
+                        .remaining()
+                        .checked_div(per_sample)
+                        .is_none_or(|limit| count > limit)
+                    {
+                        return Err(ContainerError::Invalid(
+                            "trun sample count exceeds box payload",
+                        ));
+                    }
+                } else if count > 16_384 {
+                    // Defaults-only `trun` boxes consume no body bytes; bound
+                    // the implicit sample list so parsing stays O(input).
+                    return Err(ContainerError::Invalid(
+                        "trun default-only sample count exceeds limit",
+                    ));
+                }
+                let mut decode_time = base_decode_time;
+                for index in 0..count {
+                    let duration = if flags & 0x000100 != 0 {
+                        trun.u32()?
+                    } else {
+                        default_duration
+                    };
+                    let size = if flags & 0x000200 != 0 {
+                        trun.u32()?
+                    } else {
+                        default_size
+                    };
+                    let sample_flags = if flags & 0x000400 != 0 {
+                        trun.u32()?
+                    } else if index == 0 {
+                        first_flags.unwrap_or(default_flags)
+                    } else {
+                        default_flags
+                    };
+                    let composition_offset = if flags & 0x000800 != 0 {
+                        trun.u32()? as i32
+                    } else {
+                        0
+                    };
+                    samples.push(Fmp4SampleInfo {
+                        track_id,
+                        decode_time,
+                        duration,
+                        size,
+                        sample_flags,
+                        composition_offset,
+                    });
+                    decode_time = decode_time.saturating_add(u64::from(duration));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+type BoxView<'a> = ([u8; 4], &'a [u8]);
+
+struct BoxCursor<'a> {
+    data: &'a [u8],
+    position: usize,
+}
+
+impl<'a> BoxCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, position: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.position)
+    }
+
+    fn take(&mut self, count: usize) -> Result<&'a [u8], ContainerError> {
+        let end = self
+            .position
+            .checked_add(count)
+            .filter(|end| *end <= self.data.len())
+            .ok_or(ContainerError::Invalid("truncated fMP4 box field"))?;
+        let slice = &self.data[self.position..end];
+        self.position = end;
+        Ok(slice)
+    }
+
+    fn skip(&mut self, count: usize) -> Result<(), ContainerError> {
+        self.take(count).map(|_| ())
+    }
+
+    fn u8(&mut self) -> Result<u8, ContainerError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u24(&mut self) -> Result<u32, ContainerError> {
+        let bytes = self.take(3)?;
+        Ok((u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]))
+    }
+
+    fn u32(&mut self) -> Result<u32, ContainerError> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, ContainerError> {
+        let bytes = self.take(8)?;
+        Ok(u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    fn next_box(&mut self) -> Result<Option<BoxView<'a>>, ContainerError> {
+        if self.remaining() == 0 {
+            return Ok(None);
+        }
+        if self.remaining() < 8 {
+            return Err(ContainerError::Invalid("truncated fMP4 box header"));
+        }
+        let size = self.u32()? as usize;
+        let kind: [u8; 4] = match self.take(4)?.try_into() {
+            Ok(bytes) => bytes,
+            Err(_) => unreachable!("slice length checked above"),
+        };
+        let payload_len = size
+            .checked_sub(8)
+            .ok_or(ContainerError::Invalid("invalid fMP4 box size"))?;
+        let body = self.take(payload_len)?;
+        Ok(Some((kind, body)))
     }
 }
 
@@ -620,5 +1062,309 @@ mod tests {
         let mut muxer = Fmp4Muxer::new(Vec::new(), vec![track]).unwrap();
         let packet = EncodedPacket::new(Codec::Video(VideoCodec::H264), 0, vec![1]).with_track(9);
         assert!(muxer.write_packet(&packet).is_err());
+    }
+
+    fn h264_video_track(id: u64) -> Fmp4Track {
+        let config = CodecConfig::video(VideoParameters::new(
+            VideoCodec::H264,
+            1280,
+            720,
+            FrameRate::fps(30),
+        ))
+        .unwrap();
+        Fmp4Track::new(TrackSpec::new(id, config).named("video")).unwrap()
+    }
+
+    fn aac_audio_track(id: u64) -> Fmp4Track {
+        let config =
+            CodecConfig::audio(AudioParameters::new(AudioCodec::AacLc, 48_000, 2)).unwrap();
+        Fmp4Track::new(TrackSpec::new(id, config).named("audio")).unwrap()
+    }
+
+    /// Records 30 video frames (keyframes at 0, 10 and 20) with 3 AAC frames
+    /// per video frame, producing three keyframe-aligned fragments.
+    pub(super) fn keyframe_aligned_recording() -> Vec<u8> {
+        let video = h264_video_track(1);
+        let audio = aac_audio_track(2);
+        let video_timescale = video.spec.timescale;
+        let audio_timescale = audio.spec.timescale;
+        let mut muxer = Fmp4Muxer::new(Vec::new(), vec![video, audio]).unwrap();
+        let mut audio_index = 0_i64;
+        for frame in 0..30_i64 {
+            let keyframe = frame % 10 == 0;
+            let payload = if keyframe {
+                vec![0, 0, 0, 2, 0x65, 0x88]
+            } else {
+                vec![0, 0, 0, 2, 0x41, 0x9a]
+            };
+            let video_packet =
+                EncodedPacket::new(Codec::Video(VideoCodec::H264), frame * 3_000, payload)
+                    .with_track(1)
+                    .with_timebase(1, video_timescale)
+                    .with_duration(3_000)
+                    .with_keyframe(keyframe)
+                    .with_format(liucast_codec::BitstreamFormat::Avcc);
+            muxer.write_packet(&video_packet).unwrap();
+            for _ in 0..3 {
+                let audio_packet = EncodedPacket::new(
+                    Codec::Audio(AudioCodec::AacLc),
+                    audio_index * 1_024,
+                    vec![0x21, 0x10, 0x04, 0x60],
+                )
+                .with_track(2)
+                .with_timebase(1, audio_timescale)
+                .with_duration(1_024)
+                .with_keyframe(true)
+                .with_format(liucast_codec::BitstreamFormat::AacRaw);
+                muxer.write_packet(&audio_packet).unwrap();
+                audio_index += 1;
+            }
+        }
+        muxer.finish().unwrap()
+    }
+
+    #[test]
+    fn fragments_align_to_video_keyframes() {
+        let bytes = keyframe_aligned_recording();
+        let summary = parse_fmp4(&bytes).unwrap();
+        assert!(summary.has_ftyp);
+        assert!(summary.has_moov);
+        assert!(!summary.truncated);
+        assert_eq!(summary.fragments.len(), 3);
+
+        let expected_first_decode_times = [(0_u64, 0_u64), (30_000, 30_720), (60_000, 61_440)];
+        for (index, fragment) in summary.fragments.iter().enumerate() {
+            assert_eq!(fragment.sequence_number, index as u32 + 1);
+            let video: Vec<&Fmp4SampleInfo> = fragment
+                .samples
+                .iter()
+                .filter(|sample| sample.track_id == 1)
+                .collect();
+            let audio: Vec<&Fmp4SampleInfo> = fragment
+                .samples
+                .iter()
+                .filter(|sample| sample.track_id == 2)
+                .collect();
+            assert_eq!(video.len(), 10);
+            assert_eq!(audio.len(), 30);
+            let (video_dts, audio_dts) = expected_first_decode_times[index];
+            assert_eq!(video[0].decode_time, video_dts);
+            assert_eq!(audio[0].decode_time, audio_dts);
+            for (offset, sample) in video.iter().enumerate() {
+                assert_eq!(sample.duration, 3_000);
+                assert_eq!(sample.size, 6);
+                assert_eq!(sample.decode_time, video_dts + offset as u64 * 3_000);
+                let expected_flags = if offset == 0 {
+                    0x0200_0000
+                } else {
+                    0x0101_0000
+                };
+                assert_eq!(sample.sample_flags, expected_flags);
+            }
+            for (offset, sample) in audio.iter().enumerate() {
+                assert_eq!(sample.duration, 1_024);
+                assert_eq!(sample.size, 4);
+                assert_eq!(sample.decode_time, audio_dts + offset as u64 * 1_024);
+            }
+            let payload: usize = fragment
+                .samples
+                .iter()
+                .map(|sample| sample.size as usize)
+                .sum();
+            assert_eq!(fragment.mdat_payload_len, payload);
+        }
+
+        // Top-level boxes alternate `moof` and `mdat` after the init segment
+        // and each parsed fragment points at its real `moof` offset.
+        let boxes = crate::top_level_boxes(&bytes);
+        let kinds: Vec<[u8; 4]> = boxes.iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(
+            kinds,
+            [*b"ftyp", *b"moov", *b"moof", *b"mdat", *b"moof", *b"mdat", *b"moof", *b"mdat"]
+        );
+        let mut offset = 0_usize;
+        let mut moof_offsets = Vec::new();
+        for (kind, size) in &boxes {
+            if kind == b"moof" {
+                moof_offsets.push(offset);
+            }
+            offset += size;
+        }
+        let parsed_offsets: Vec<usize> = summary
+            .fragments
+            .iter()
+            .map(|fragment| fragment.moof_offset)
+            .collect();
+        assert_eq!(parsed_offsets, moof_offsets);
+    }
+
+    #[test]
+    fn truncated_fmp4_keeps_only_complete_fragments() {
+        let bytes = keyframe_aligned_recording();
+        let boxes = crate::top_level_boxes(&bytes);
+        let mut offset = 0_usize;
+        let mut moofs = Vec::new();
+        for (kind, size) in &boxes {
+            if kind == b"moof" {
+                moofs.push((offset, *size));
+            }
+            offset += size;
+        }
+        assert_eq!(offset, bytes.len());
+        assert_eq!(moofs.len(), 3);
+
+        for cut in (0..=bytes.len()).step_by(11) {
+            let summary = parse_fmp4(&bytes[..cut]).unwrap();
+            assert!(summary.fragments.len() <= 3);
+            for fragment in &summary.fragments {
+                let expected: usize = fragment
+                    .samples
+                    .iter()
+                    .map(|sample| sample.size as usize)
+                    .sum();
+                assert_eq!(fragment.mdat_payload_len, expected);
+                assert!(fragment.moof_offset + 8 <= cut);
+            }
+            if cut == bytes.len() {
+                assert!(!summary.truncated);
+                assert_eq!(summary.fragments.len(), 3);
+            }
+        }
+
+        // Cutting exactly on a box boundary yields a clean prefix.
+        let first_boundary = moofs[1].0;
+        let boundary = parse_fmp4(&bytes[..first_boundary]).unwrap();
+        assert!(!boundary.truncated);
+        assert_eq!(boundary.fragments.len(), 1);
+        assert_eq!(boundary.fragments[0].sequence_number, 1);
+
+        // Cutting one byte into the second `moof` keeps the first fragment
+        // and reports the tail as truncated.
+        let mid_moof = parse_fmp4(&bytes[..first_boundary + 5]).unwrap();
+        assert!(mid_moof.truncated);
+        assert_eq!(mid_moof.fragments.len(), 1);
+
+        // Cutting inside the second `mdat` drops the incomplete fragment.
+        let mid_mdat = first_boundary + moofs[1].1 + 3;
+        let partial = parse_fmp4(&bytes[..mid_mdat]).unwrap();
+        assert!(partial.truncated);
+        assert_eq!(partial.fragments.len(), 1);
+        assert_eq!(partial.fragments[0].sequence_number, 1);
+
+        // Cutting inside the last fragment keeps the two earlier ones.
+        let tail = parse_fmp4(&bytes[..bytes.len() - 1]).unwrap();
+        assert!(tail.truncated);
+        assert_eq!(tail.fragments.len(), 2);
+        assert_eq!(tail.fragments[1].sequence_number, 2);
+
+        // A cut inside the init segment leaves no fragments.
+        let early = parse_fmp4(&bytes[..16]).unwrap();
+        assert!(early.truncated);
+        assert!(early.fragments.is_empty());
+        assert!(!early.has_moov);
+    }
+}
+
+#[cfg(test)]
+mod fuzz_tests {
+    use super::*;
+
+    /// Deterministic 64-bit LCG so the malformed-input corpus is reproducible
+    /// across hosts without any external dependency.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 16
+        }
+
+        fn bytes(&mut self, len: usize) -> Vec<u8> {
+            (0..len).map(|_| self.next() as u8).collect()
+        }
+    }
+
+    fn raw_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut output = (body.len() as u32 + 8).to_be_bytes().to_vec();
+        output.extend_from_slice(kind);
+        output.extend_from_slice(body);
+        output
+    }
+
+    #[test]
+    fn trun_with_huge_sample_count_is_rejected_without_allocating() {
+        // `moof` -> `traf` -> `trun` with flags = 0 (no per-sample fields) and
+        // count = 0xFFFF_FFFF. Before the fix the parser would push ~4e9
+        // samples and exhaust memory.
+        let trun_body = [0_u8, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+        let traf = raw_box(b"traf", &raw_box(b"trun", &trun_body));
+        let moof = raw_box(b"moof", &traf);
+        let mut bytes = raw_box(b"ftyp", &[0, 0, 0, 0]);
+        bytes.extend_from_slice(&moof);
+        let error = parse_fmp4(&bytes).expect_err("impossible trun count must fail");
+        assert!(
+            matches!(error, ContainerError::Invalid(_)),
+            "unexpected error: {error:?}"
+        );
+
+        // Same attack with a per-sample field flag set.
+        let trun_filled = [0_u8, 0, 0, 0x01, 0xff, 0xff, 0xff, 0xff];
+        let traf = raw_box(b"traf", &raw_box(b"trun", &trun_filled));
+        let moof = raw_box(b"moof", &traf);
+        let mut bytes = raw_box(b"ftyp", &[0, 0, 0, 0]);
+        bytes.extend_from_slice(&moof);
+        assert!(parse_fmp4(&bytes).is_err());
+    }
+
+    #[test]
+    fn trun_with_feasible_count_still_parses() {
+        // flags 0x000100 (duration present) with one sample.
+        let trun_body = [0_u8, 0, 0x01, 0x00, 0, 0, 0, 1, 0, 0, 0, 42];
+        let traf = raw_box(b"traf", &raw_box(b"trun", &trun_body));
+        let moof = raw_box(b"moof", &traf);
+        let mdat = raw_box(b"mdat", &[0u8; 8]);
+        let mut bytes = raw_box(b"ftyp", &[0, 0, 0, 0]);
+        bytes.extend_from_slice(&moof);
+        bytes.extend_from_slice(&mdat);
+        let summary = parse_fmp4(&bytes).unwrap();
+        assert_eq!(summary.fragments.len(), 1);
+        assert_eq!(summary.fragments[0].samples.len(), 1);
+        assert_eq!(summary.fragments[0].samples[0].duration, 42);
+        assert_eq!(summary.fragments[0].samples[0].size, 0);
+    }
+
+    #[test]
+    fn random_bytes_never_panic() {
+        let mut rng = Lcg(0x1234_5678_9abc_def0);
+        for _ in 0..2_000 {
+            let len = (rng.next() % 64) as usize;
+            let data = rng.bytes(len);
+            let _ = parse_fmp4(&data);
+        }
+    }
+
+    #[test]
+    fn single_bit_flips_in_valid_fmp4_are_tolerated() {
+        let valid = super::tests::keyframe_aligned_recording();
+        let mut rng = Lcg(0xdead_beef_cafe_f00d);
+        for _ in 0..500 {
+            let mut mutated = valid.clone();
+            let index = (rng.next() as usize) % mutated.len();
+            mutated[index] ^= 1 << (rng.next() % 8);
+            let _ = parse_fmp4(&mutated);
+        }
+    }
+
+    #[test]
+    fn box_size_extremes_do_not_panic() {
+        for size in [0_u32, 1, 7, 8, 9, u32::MAX] {
+            let mut bytes = size.to_be_bytes().to_vec();
+            bytes.extend_from_slice(b"moof");
+            bytes.extend_from_slice(&[0xff; 32]);
+            let _ = parse_fmp4(&bytes);
+        }
     }
 }

@@ -1,9 +1,8 @@
 #[cfg(target_os = "linux")]
 use std::io::Read;
-
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 const MAX_BUNDLE_SIZE: usize = 16 * 1024 * 1024;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 const MAX_ROOTS: usize = 1024;
 
 #[cfg(target_os = "linux")]
@@ -50,11 +49,156 @@ pub(crate) fn load_system_roots() -> Result<Vec<Vec<u8>>, String> {
     Ok(roots)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
 pub(crate) fn load_system_roots() -> Result<Vec<Vec<u8>>, String> {
-    // Windows system trust roots are not implemented. There is deliberately
+    // Read the Windows ROOT certificate store through Crypt32. Like the Linux
+    // path, this never consults SSL_CERT_FILE-style overrides and never falls
+    // back to an empty or verification-disabled trust list.
+    windows_roots::load()
+}
+
+#[cfg(target_os = "windows")]
+mod windows_roots {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use super::{MAX_BUNDLE_SIZE, MAX_ROOTS};
+
+    const CERT_STORE_PROV_SYSTEM_W: *const u8 = 10 as *const u8;
+    const X509_ASN_ENCODING: u32 = 0x0000_0001;
+    const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000;
+    const CERT_SYSTEM_STORE_CURRENT_USER: u32 = 1 << 16;
+    const CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 2 << 16;
+    const CERT_STORE_READONLY_FLAG: u32 = 0x0000_8000;
+    const CERT_STORE_OPEN_EXISTING_FLAG: u32 = 0x0000_4000;
+    const MAX_CERTIFICATE_SIZE: usize = 65_536;
+
+    #[repr(C)]
+    struct CertContext {
+        dw_cert_encoding_type: u32,
+        pb_cert_encoded: *mut u8,
+        cb_cert_encoded: u32,
+        p_cert_info: *mut c_void,
+        h_cert_store: *mut c_void,
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CertOpenStore(
+            store_provider: *const u8,
+            dw_encoding_type: u32,
+            h_crypt_prov: *mut c_void,
+            dw_flags: u32,
+            pv_para: *const u16,
+        ) -> *mut c_void;
+        fn CertEnumCertificatesInStore(
+            h_cert_store: *mut c_void,
+            p_prev_cert_context: *const CertContext,
+        ) -> *const CertContext;
+        fn CertFreeCertificateContext(p_cert_context: *const CertContext) -> i32;
+        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
+    }
+
+    struct StoreHandle(*mut c_void);
+
+    impl Drop for StoreHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: this handle was returned by a successful CertOpenStore
+                // and is owned exclusively by this wrapper.
+                unsafe {
+                    let _ = CertCloseStore(self.0, 0);
+                }
+            }
+        }
+    }
+
+    const ROOT_NAME: [u16; 5] = [b'R' as u16, b'O' as u16, b'O' as u16, b'T' as u16, 0];
+
+    fn open_store(location: u32) -> Option<StoreHandle> {
+        // SAFETY: the provider constant and NUL-terminated "ROOT" UTF-16 string
+        // are static; the returned handle is checked for null before use.
+        let handle = unsafe {
+            CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W,
+                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                ptr::null_mut(),
+                location | CERT_STORE_READONLY_FLAG | CERT_STORE_OPEN_EXISTING_FLAG,
+                ROOT_NAME.as_ptr(),
+            )
+        };
+        if handle.is_null() {
+            None
+        } else {
+            Some(StoreHandle(handle))
+        }
+    }
+
+    fn collect(store: &StoreHandle, roots: &mut Vec<Vec<u8>>) -> Result<(), String> {
+        let mut current: *const CertContext = ptr::null();
+        loop {
+            // SAFETY: the store handle is live. Enum frees the previous context
+            // itself, so `current` is never freed by the caller while looping.
+            let next = unsafe { CertEnumCertificatesInStore(store.0, current) };
+            if next.is_null() {
+                return Ok(());
+            }
+            current = next;
+            // SAFETY: the API returned a non-null, valid CertContext.
+            let context = unsafe { &*next };
+            let len = context.cb_cert_encoded as usize;
+            if context.pb_cert_encoded.is_null()
+                || len == 0
+                || len > MAX_CERTIFICATE_SIZE
+                || len > MAX_BUNDLE_SIZE
+            {
+                // Skip malformed entries rather than trusting a truncated copy.
+                continue;
+            }
+            // SAFETY: the ASN.1 DER bytes are owned by the certificate context
+            // and valid for its lifetime.
+            let der = unsafe { std::slice::from_raw_parts(context.pb_cert_encoded, len) };
+            if roots.iter().any(|existing| existing.as_slice() == der) {
+                continue;
+            }
+            roots.push(der.to_vec());
+            if roots.len() > MAX_ROOTS {
+                // SAFETY: the enumeration returned this context; free it on early exit.
+                unsafe {
+                    let _ = CertFreeCertificateContext(next);
+                }
+                return Err("Windows ROOT store contains too many roots".into());
+            }
+        }
+    }
+
+    pub(super) fn load() -> Result<Vec<Vec<u8>>, String> {
+        let mut roots = Vec::new();
+        let mut opened = false;
+        for location in [
+            CERT_SYSTEM_STORE_LOCAL_MACHINE,
+            CERT_SYSTEM_STORE_CURRENT_USER,
+        ] {
+            if let Some(store) = open_store(location) {
+                opened = true;
+                collect(&store, &mut roots)?;
+            }
+        }
+        if !opened {
+            return Err("no Windows ROOT certificate store could be opened".into());
+        }
+        if roots.is_empty() {
+            return Err("Windows ROOT store contained no X.509 certificates".into());
+        }
+        Ok(roots)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub(crate) fn load_system_roots() -> Result<Vec<Vec<u8>>, String> {
+    // Other platforms have no system trust-root loader. There is deliberately
     // no bundled-root or verification-disabled fallback.
-    Err("system TLS roots are currently implemented only for Linux".into())
+    Err("system TLS roots are implemented only for Linux and Windows".into())
 }
 
 #[cfg(target_os = "linux")]
@@ -148,5 +292,22 @@ mod tests {
         assert!(roots
             .iter()
             .all(|root| !root.is_empty() && root.len() <= 65_536));
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn system_roots_are_available_for_windows_validation_tests() {
+        let roots = load_system_roots().unwrap();
+        assert!(!roots.is_empty());
+        assert!(roots
+            .iter()
+            .all(|root| !root.is_empty() && root.len() <= 65_536));
+        let first = &roots[0];
+        let duplicates = roots.iter().filter(|root| *root == first).count();
+        assert_eq!(duplicates, 1);
     }
 }

@@ -30,11 +30,16 @@ pub fn encode_amf(values: &[AmfValue], output: &mut ByteWriter) -> Result<(), Rt
     Ok(())
 }
 
+/// Maximum nesting depth of AMF0 objects accepted by the decoder. Each
+/// nested object costs three bytes on the wire, so an unbounded recursion
+/// would let a tiny payload overflow the stack.
+const MAX_AMF_DEPTH: usize = 32;
+
 pub fn decode_amf(input: &[u8]) -> Result<Vec<AmfValue>, RtmpError> {
     let mut reader = ByteReader::new(input);
     let mut values = Vec::new();
     while reader.remaining() > 0 {
-        values.push(decode_value(&mut reader)?);
+        values.push(decode_value(&mut reader, 0)?);
     }
     Ok(values)
 }
@@ -88,7 +93,10 @@ fn encode_key(value: &str, output: &mut ByteWriter) -> Result<(), RtmpError> {
 
 // TODO(opt-hw): AMF0 parsing uses per-value allocation; use borrowed strings
 // and reusable collections if profiling shows command parsing is hot.
-fn decode_value(reader: &mut ByteReader<'_>) -> Result<AmfValue, RtmpError> {
+fn decode_value(reader: &mut ByteReader<'_>, depth: usize) -> Result<AmfValue, RtmpError> {
+    if depth > MAX_AMF_DEPTH {
+        return Err(RtmpError::Amf("AMF nesting too deep"));
+    }
     let marker = reader.read_u8()?;
     match marker {
         0x00 => Ok(AmfValue::Number(f64::from_bits(reader.read_u64_be()?))),
@@ -114,7 +122,7 @@ fn decode_value(reader: &mut ByteReader<'_>) -> Result<AmfValue, RtmpError> {
                 let key = core::str::from_utf8(key)
                     .map_err(|_| RtmpError::Amf("invalid key"))?
                     .to_string();
-                entries.push((key, decode_value(reader)?));
+                entries.push((key, decode_value(reader, depth + 1)?));
             }
             Ok(AmfValue::Object(entries))
         }
@@ -153,5 +161,67 @@ mod tests {
         let decoded = decode_amf(writer.as_slice()).unwrap();
         assert_eq!(decoded, values);
         assert_eq!(decoded[2].get("answer"), Some(&AmfValue::Number(42.0)));
+    }
+
+    fn nested_objects(depth: usize) -> Vec<u8> {
+        let mut data = Vec::new();
+        for _ in 0..depth {
+            data.extend_from_slice(&[0x03, 0x00, 0x01, b'k']);
+        }
+        data.push(0x05);
+        for _ in 0..depth {
+            data.extend_from_slice(&[0x00, 0x00, 0x09]);
+        }
+        data
+    }
+
+    #[test]
+    fn nested_objects_within_limit_decode() {
+        let data = nested_objects(MAX_AMF_DEPTH);
+        let values = decode_amf(&data).unwrap();
+        assert_eq!(values.len(), 1);
+        let mut current = &values[0];
+        for _ in 0..MAX_AMF_DEPTH {
+            match current {
+                AmfValue::Object(entries) => {
+                    assert_eq!(entries.len(), 1);
+                    current = &entries[0].1;
+                }
+                other => panic!("expected object, got {other:?}"),
+            }
+        }
+        assert_eq!(current, &AmfValue::Null);
+    }
+
+    #[test]
+    fn deeply_nested_objects_fail_instead_of_overflowing_the_stack() {
+        let data = nested_objects(MAX_AMF_DEPTH + 1);
+        assert!(decode_amf(&data).is_err());
+        let data = nested_objects(10_000);
+        let error = decode_amf(&data).expect_err("deep nesting must fail");
+        assert_eq!(error, RtmpError::Amf("AMF nesting too deep"));
+    }
+
+    #[test]
+    fn malformed_amf_payloads_never_panic() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state >> 16
+        };
+        for _ in 0..2_000 {
+            let len = (next() % 64) as usize;
+            let data: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let _ = decode_amf(&data);
+        }
+        // Truncated strings, unknown markers, invalid UTF-8 and an object that
+        // never terminates must all return errors, never panic.
+        assert!(decode_amf(&[0x02, 0x00]).is_err());
+        assert!(decode_amf(&[0x02, 0x00, 0x02, 0xff, 0xfe]).is_err());
+        assert!(decode_amf(&[0x7f]).is_err());
+        assert!(decode_amf(&[0x03, 0x00, 0x01, b'k', 0x05]).is_err());
+        assert!(decode_amf(&[0x03, 0x00, 0x01, b'k', 0x05, 0x00, 0x00, 0x00]).is_err());
     }
 }

@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 
 use crate::CodecError;
 
+#[derive(Clone)]
 pub struct BitWriter {
     bytes: Vec<u8>,
     current: u8,
@@ -60,6 +61,11 @@ impl BitWriter {
             self.write_bit(false);
         }
         self.bytes
+    }
+
+    /// Number of bits written so far, including the pending partial byte.
+    pub fn bit_len(&self) -> usize {
+        self.bytes.len() * 8 + usize::from(self.used)
     }
 
     pub fn finish(self) -> Vec<u8> {

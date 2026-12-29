@@ -40,7 +40,7 @@
     <div class="system-bar">
       <div class="system-brand">
         <span class="led led--green" aria-hidden="true"></span>
-        LIUCAST/OS <span class="system-version">v0.1.1</span>
+        LIUCAST/OS <span class="system-version">v0.2.0</span>
       </div>
       <div class="system-readout" aria-hidden="true">NÚCLEO: BLOOD + RUST <span class="cursor-blink">_</span></div>
       <button class="system-toggle" id="noise-toggle" type="button" aria-pressed="true" aria-label="Activar o desactivar tramado y ruido">TRAMA/RUIDO: ON</button>
@@ -77,7 +77,7 @@
       <section class="hero" id="top">
         <div class="hero-grid">
           <div class="hero-copy">
-            <p class="eyebrow"><span class="led led--red" aria-hidden="true"></span> ESTUDIO DE TRANSMISIÓN // BUILD 0.1.1</p>
+            <p class="eyebrow"><span class="led led--red" aria-hidden="true"></span> ESTUDIO DE TRANSMISIÓN // BUILD 0.2.0</p>
             <h1>TU SEÑAL.<br><span>SIN INTERMEDIARIOS.</span></h1>
             <p class="hero-lead">
               LiuCast es el estudio de streaming y grabación construido con
@@ -370,8 +370,8 @@ pub fn roundtrip(
             </div>
             <p class="platform-note" id="platform-note">Linux x64 ejecuta tests, VA-API H.264, portal/PipeWire, ALSA, TLS 1.3 y llavero. Linux ARM64 pasa check y Clippy; la ejecución nativa sigue pendiente.</p>
             <div class="platform-downloads" id="platform-downloads" aria-label="Descargas de este sistema">
-              <a class="bevel-button bevel-button--dark platform-download-link" href="https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/liucast_0.1.1_amd64.deb" download="liucast_0.1.1_amd64.deb" rel="noopener noreferrer">DESCARGAR LINUX X64 (.DEB) (1.8 MB)</a>
-              <a class="bevel-button bevel-button--dark platform-download-link" href="https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/liucast_0.1.1_arm64.deb" download="liucast_0.1.1_arm64.deb" rel="noopener noreferrer">DESCARGAR LINUX ARM64 (.DEB) (1.7 MB)</a>
+              <a class="bevel-button bevel-button--dark platform-download-link" href="https://github.com/AmeliaDi/liucast/releases/download/v0.2.0/liucast_0.2.0_amd64.deb" download="liucast_0.2.0_amd64.deb" rel="noopener noreferrer">DESCARGAR LINUX X64 (.DEB) (2.7 MB)</a>
+              <a class="bevel-button bevel-button--dark platform-download-link" href="https://github.com/AmeliaDi/liucast/releases/download/v0.2.0/liucast_0.2.0_arm64.deb" download="liucast_0.2.0_arm64.deb" rel="noopener noreferrer">DESCARGAR LINUX ARM64 (.DEB) (2.4 MB)</a>
             </div>
           </div>
         </div>
@@ -381,7 +381,7 @@ pub fn roundtrip(
         <div class="section-heading">
           <p class="kicker">05 // DESCARGAS</p>
           <h2>BAJA EL PAQUETE.<br><span>ELIGE TU MÁQUINA.</span></h2>
-          <p>Binarios deterministas del release <strong>v0.1.1</strong>, compilados desde este mismo repositorio. Cada asset se verifica con su SHA-256.</p>
+          <p>Binarios deterministas del release <strong>v0.2.0</strong>, compilados desde este mismo repositorio. Cada asset se verifica con su SHA-256.</p>
         </div>
 
         <div class="download-grid">
@@ -392,9 +392,9 @@ pub fn roundtrip(
             </div>
             <div class="download-card__body">
               <span class="download-format">.DEB // AMD64</span>
-              <strong>liucast_0.1.1_amd64.deb</strong>
-              <p>glibc ≥ 2.34, runtime Blood real enlazado. Instala con <code>dpkg -i</code> o <code>apt install ./liucast_0.1.1_amd64.deb</code>.</p>
-              <a class="bevel-button bevel-button--primary download-button" href="https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/liucast_0.1.1_amd64.deb" download="liucast_0.1.1_amd64.deb" rel="noopener noreferrer">DESCARGAR X64 <span aria-hidden="true">↓</span></a>
+              <strong>liucast_0.2.0_amd64.deb</strong>
+              <p>glibc ≥ 2.34, runtime Blood real enlazado. Instala con <code>dpkg -i</code> o <code>apt install ./liucast_0.2.0_amd64.deb</code>.</p>
+              <a class="bevel-button bevel-button--primary download-button" href="https://github.com/AmeliaDi/liucast/releases/download/v0.2.0/liucast_0.2.0_amd64.deb" download="liucast_0.2.0_amd64.deb" rel="noopener noreferrer">DESCARGAR X64 <span aria-hidden="true">↓</span></a>
             </div>
           </article>
 
@@ -405,9 +405,9 @@ pub fn roundtrip(
             </div>
             <div class="download-card__body">
               <span class="download-format">.DEB // AARCH64</span>
-              <strong>liucast_0.1.1_arm64.deb</strong>
+              <strong>liucast_0.2.0_arm64.deb</strong>
               <p>Binario estático musl con runtime Blood real enlazado; corre en cualquier Linux ARM64.</p>
-              <a class="bevel-button bevel-button--primary download-button" href="https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/liucast_0.1.1_arm64.deb" download="liucast_0.1.1_arm64.deb" rel="noopener noreferrer">DESCARGAR ARM64 <span aria-hidden="true">↓</span></a>
+              <a class="bevel-button bevel-button--primary download-button" href="https://github.com/AmeliaDi/liucast/releases/download/v0.2.0/liucast_0.2.0_arm64.deb" download="liucast_0.2.0_arm64.deb" rel="noopener noreferrer">DESCARGAR ARM64 <span aria-hidden="true">↓</span></a>
             </div>
           </article>
 
@@ -418,9 +418,9 @@ pub fn roundtrip(
             </div>
             <div class="download-card__body">
               <span class="download-format">.EXE // MSVC</span>
-              <strong>liucast_0.1.1_windows_x64.exe</strong>
+              <strong>liucast_0.2.0_windows_x64.exe</strong>
               <p>Compilado con cargo-xwin. Incluye el loader dinámico de Blood; la DLL nativa queda pendiente.</p>
-              <a class="bevel-button bevel-button--primary download-button" href="https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/liucast_0.1.1_windows_x64.exe" download="liucast_0.1.1_windows_x64.exe" rel="noopener noreferrer">DESCARGAR X64 <span aria-hidden="true">↓</span></a>
+              <a class="bevel-button bevel-button--primary download-button" href="https://github.com/AmeliaDi/liucast/releases/download/v0.2.0/liucast_0.2.0_windows_x64.exe" download="liucast_0.2.0_windows_x64.exe" rel="noopener noreferrer">DESCARGAR X64 <span aria-hidden="true">↓</span></a>
             </div>
           </article>
 
@@ -431,16 +431,16 @@ pub fn roundtrip(
             </div>
             <div class="download-card__body">
               <span class="download-format">.EXE // ARM64</span>
-              <strong>liucast_0.1.1_windows_arm64.exe</strong>
+              <strong>liucast_0.2.0_windows_arm64.exe</strong>
               <p>Objetivo ARM64 de Windows con el mismo contrato de compilación y fallback seguro.</p>
-              <a class="bevel-button bevel-button--primary download-button" href="https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/liucast_0.1.1_windows_arm64.exe" download="liucast_0.1.1_windows_arm64.exe" rel="noopener noreferrer">DESCARGAR ARM64 <span aria-hidden="true">↓</span></a>
+              <a class="bevel-button bevel-button--primary download-button" href="https://github.com/AmeliaDi/liucast/releases/download/v0.2.0/liucast_0.2.0_windows_arm64.exe" download="liucast_0.2.0_windows_arm64.exe" rel="noopener noreferrer">DESCARGAR ARM64 <span aria-hidden="true">↓</span></a>
             </div>
           </article>
         </div>
 
         <div class="download-supplement">
-          <a class="bevel-button bevel-button--dark" href="https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/SHA256SUMS.txt" download="SHA256SUMS.txt" rel="noopener noreferrer">SHA256SUMS.TXT <span aria-hidden="true">↓</span></a>
-          <a class="bevel-button" href="https://github.com/AmeliaDi/liucast/releases/tag/v0.1.1" target="_blank" rel="noopener noreferrer">NOTAS DEL RELEASE v0.1.1 <span aria-hidden="true">↗</span></a>
+          <a class="bevel-button bevel-button--dark" href="https://github.com/AmeliaDi/liucast/releases/download/v0.2.0/SHA256SUMS.txt" download="SHA256SUMS.txt" rel="noopener noreferrer">SHA256SUMS.TXT <span aria-hidden="true">↓</span></a>
+          <a class="bevel-button" href="https://github.com/AmeliaDi/liucast/releases/tag/v0.2.0" target="_blank" rel="noopener noreferrer">NOTAS DEL RELEASE v0.2.0 <span aria-hidden="true">↗</span></a>
           <a class="bevel-button" href="https://github.com/AmeliaDi/liucast/releases" target="_blank" rel="noopener noreferrer">TODAS LAS VERSIONES <span aria-hidden="true">↗</span></a>
           <span class="download-hint">Verifica con: <code>sha256sum -c SHA256SUMS.txt</code></span>
         </div>
@@ -505,7 +505,7 @@ pub fn roundtrip(
         <p>TU SEÑAL. TU MÁQUINA. TU CÓDIGO.</p>
       </div>
       <div class="footer-meta">
-        <span>v0.1.1 // GPL-3.0-ONLY</span>
+        <span>v0.2.0 // GPL-3.0-ONLY</span>
         <span>HTML + CSS + JS // SERVIDO CON BUN</span>
         <a href="#descargas">DESCARGAS</a>
         <a href="https://github.com/AmeliaDi/liucast/releases/latest" target="_blank" rel="noopener noreferrer">RELEASES ↗</a>

@@ -47,6 +47,17 @@ pub enum UiModuleState {
     Unavailable,
 }
 
+impl UiModuleState {
+    /// Short Spanish label shown in the studio UI.
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::Live => "EN VIVO",
+            Self::Contract => "CONTRATO",
+            Self::Unavailable => "NO DISP.",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UiModuleStatus {
     pub kind: UiModuleKind,

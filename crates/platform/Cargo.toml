@@ -8,9 +8,13 @@ license.workspace = true
 [dependencies]
 liucast-auth = { path = "../auth" }
 liucast-codec = { path = "../codec" }
+liucast-encoding = { path = "../encoding" }
+liucast-log = { path = "../log" }
+liucast-net = { path = "../net" }
 liucast-rtmp = { path = "../rtmp" }
 liucast-secrets = { path = "../secrets" }
 liucast-stream = { path = "../stream" }
+liucast-widget = { path = "../widget" }
 
 [lib]
 name = "liucast_platform"

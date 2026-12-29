@@ -1,3 +1,7 @@
+pub mod tiktok_bridge;
+pub mod twitch_chat;
+pub mod youtube_chat;
+
 use std::fmt;
 
 use liucast_auth::OAuthProvider;
@@ -71,8 +75,8 @@ impl PlatformKind {
                 oauth_provider: None,
                 api_access: ApiAccess::Public,
                 supports_rtmps: true,
-                notes: if cfg!(target_os = "linux") {
-                    "RTMPS uses fail-closed TLS 1.3 with system roots on Linux; verify the ingest with `liucast preflight`."
+                notes: if cfg!(any(target_os = "linux", target_os = "windows")) {
+                    "RTMPS uses fail-closed TLS 1.3 with Linux/Windows system roots; verify the ingest with `liucast preflight`."
                 } else {
                     "RTMPS needs the native TLS 1.3 backend, unavailable on this target; it fails closed."
                 },
@@ -252,7 +256,7 @@ impl PlatformConnector for GenericConnector {
                             .push("RTMPS connector requires an rtmps:// URL".into());
                     }
                     if url.tls {
-                        if cfg!(target_os = "linux") {
+                        if cfg!(any(target_os = "linux", target_os = "windows")) {
                             report.warnings.push(
                                 "RTMPS uses TLS 1.3 fail-closed; verify the endpoint handshake with `liucast preflight` before emitting"
                                     .into(),
@@ -508,7 +512,7 @@ mod tests {
             .unwrap()
             .descriptor()
             .notes;
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "windows")) {
             assert!(notes.contains("TLS 1.3"));
             assert!(notes.contains("preflight"));
             assert!(!notes.contains("not live"));

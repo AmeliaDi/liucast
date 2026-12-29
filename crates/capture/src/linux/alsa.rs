@@ -179,22 +179,36 @@ impl Drop for AlsaAudioSource {
 pub(crate) fn open_alsa_audio(
     settings: &AudioCaptureSettings,
 ) -> Result<Box<dyn AudioCaptureSource>, CaptureError> {
-    let api = AlsaApi::load().map_err(CaptureError::Backend)?;
+    let api = AlsaApi::load().map_err(|error| {
+        liucast_log::error!("capture::alsa", "libasound load failed: {error}");
+        CaptureError::Backend(error)
+    })?;
     let device = settings
         .device
         .clone()
         .or_else(|| std::env::var("LIOCAST_ALSA_DEVICE").ok())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "default".into());
+    liucast_log::info!(
+        "capture::alsa",
+        "open device={device} rate={} channels={} format=s16le",
+        settings.sample_rate,
+        settings.channels
+    );
     let device_c = CString::new(device.as_str())
         .map_err(|_| CaptureError::InvalidConfig("ALSA device contains NUL".into()))?;
     let mut pcm: *mut c_void = ptr::null_mut();
     // SAFETY: device is NUL-terminated, pcm is writable, blocking capture mode.
     let status = unsafe { (api.open)(&mut pcm, device_c.as_ptr(), SND_PCM_STREAM_CAPTURE, 0) };
     if status < 0 || pcm.is_null() {
+        let message = api.error_text(status);
+        liucast_log::error!(
+            "capture::alsa",
+            "snd_pcm_open({device}) failed: {message} status={status}"
+        );
         return Err(CaptureError::NotLive {
             backend: crate::CaptureBackendKind::Alsa,
-            reason: format!("snd_pcm_open({device}) failed: {}", api.error_text(status)),
+            reason: format!("snd_pcm_open({device}) failed: {message}"),
         });
     }
     // SAFETY: pcm handle is live; params match S16_LE interleaved capture.
@@ -211,6 +225,10 @@ pub(crate) fn open_alsa_audio(
     };
     if status < 0 {
         let message = api.error_text(status);
+        liucast_log::error!(
+            "capture::alsa",
+            "snd_pcm_set_params({device}) failed: {message} status={status}"
+        );
         // SAFETY: pcm handle is live and not shared yet.
         unsafe {
             (api.close)(pcm);
@@ -219,6 +237,10 @@ pub(crate) fn open_alsa_audio(
             "snd_pcm_set_params({device}) failed: {message}"
         )));
     }
+    liucast_log::debug!(
+        "capture::alsa",
+        "snd_pcm_set_params ok latency_us={ALSA_LATENCY_US}"
+    );
 
     let shared = Arc::new(AudioShared {
         state: Mutex::new(AudioQueueState {
@@ -255,11 +277,11 @@ pub(crate) fn open_alsa_audio(
     let thread = thread::Builder::new()
         .name("liucast-alsa".into())
         .spawn(move || {
+            liucast_log::debug!("capture::alsa", "capture thread started");
             let pcm = pcm_addr as *mut c_void;
             let bytes_per_frame = usize::from(channels) * 2;
             let frames_per_chunk = ((sample_rate / 100).max(128) as usize).max(1);
             let byte_len = frames_per_chunk * bytes_per_frame;
-            let thread_start = Instant::now();
             let mut sample_index = 0_u64;
             let mut data = vec![0_u8; byte_len];
             while !thread_stop.load(Ordering::Acquire) {
@@ -277,27 +299,47 @@ pub(crate) fn open_alsa_audio(
                     // SAFETY: pcm handle live; recover handles EPIPE/EAGAIN.
                     let recovered = unsafe { (recover)(pcm, error, 1) };
                     if recovered < 0 {
+                        let message = error_text(recovered);
+                        liucast_log::error!(
+                            "capture::alsa",
+                            "snd_pcm_readi failed: {message} status={recovered}"
+                        );
                         if let Ok(mut state) = thread_shared.state.lock() {
                             state.error =
-                                Some(format!("snd_pcm_readi failed: {}", error_text(recovered)));
+                                Some(format!("snd_pcm_readi failed: {message}"));
                             state.closed = true;
                             thread_shared.ready.notify_all();
                         }
                         break;
                     }
+                    liucast_log::warn!(
+                        "capture::alsa",
+                        "snd_pcm_recover ok for read error {error} (xrun)"
+                    );
                     continue;
                 }
                 let read = read as usize;
                 if read == 0 {
                     continue;
                 }
+                if sample_index == 0 {
+                    liucast_log::info!(
+                        "capture::alsa",
+                        "first buffer frames={read} bytes={} rate={sample_rate} channels={channels}",
+                        read * bytes_per_frame
+                    );
+                }
                 let mut chunk = data.clone();
                 chunk.truncate(read * bytes_per_frame);
-                let start_instant = thread_start
-                    + Duration::from_nanos(
-                        (u128::from(sample_index) * 1_000_000_000 / u128::from(sample_rate.max(1)))
-                            as u64,
-                    );
+                // Stamp the buffer start with the real monotonic clock instead
+                // of the sample counter: `readi` returned when the block filled,
+                // so the first sample was captured one block-duration ago. This
+                // is what lets the drift tracker observe the capture crystal
+                // running fast/slow against `Instant`.
+                let done = Instant::now();
+                let elapsed_ns =
+                    (read as u128 * 1_000_000_000 / u128::from(sample_rate.max(1))) as u64;
+                let start_instant = done.checked_sub(Duration::from_nanos(elapsed_ns)).unwrap_or(done);
                 let buffer = RawAudioBuffer {
                     sample_rate,
                     channels,
@@ -314,6 +356,10 @@ pub(crate) fn open_alsa_audio(
                     }
                     if state.buffers.len() >= AUDIO_QUEUE_CAPACITY {
                         state.buffers.pop_front();
+                        liucast_log::warn!(
+                            "capture::alsa",
+                            "audio queue full (capacity={AUDIO_QUEUE_CAPACITY}): dropped oldest buffer"
+                        );
                     }
                     state.buffers.push_back(QueuedAudio {
                         buffer,
@@ -326,6 +372,10 @@ pub(crate) fn open_alsa_audio(
             unsafe {
                 (close_pcm)(pcm);
             }
+            liucast_log::debug!(
+                "capture::alsa",
+                "capture thread exiting after {sample_index} frames"
+            );
         })
         .map_err(|error| CaptureError::Backend(format!("spawn ALSA thread: {error}")))?;
     Ok(Box::new(AlsaAudioSource {

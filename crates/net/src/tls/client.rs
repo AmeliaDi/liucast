@@ -6,7 +6,10 @@ use crate::{NetError, TcpTransport, TlsConnector, Transport};
 use super::crypto::{derive_secret, hkdf_expand_label, hkdf_extract, hmac, sha256};
 use super::protocol::{handshake_bytes, Cursor, HandshakeBuffer, MAX_HANDSHAKE_MESSAGE};
 use super::random::fill_random;
-use super::record::{read_wire_record, send_encrypted, write_wire_record, TrafficState};
+use super::record::{
+    parse_wire_record, read_wire_record, send_encrypted, write_wire_record, TrafficState,
+    WIRE_HEADER_LEN,
+};
 use super::trust::load_system_roots;
 use super::x25519::x25519;
 use super::x509::validate_server_certificate;
@@ -33,13 +36,44 @@ impl SystemTls {
         port: u16,
         timeout: Duration,
     ) -> Result<TlsTransport, NetError> {
-        #[cfg(target_os = "linux")]
+        liucast_log::info!(
+            "net::tls",
+            "connect host={host} port={port} timeout_ms={}",
+            timeout.as_millis()
+        );
+        let result = self.connect_inner(host, port, timeout);
+        match &result {
+            Ok(_) => liucast_log::info!("net::tls", "handshake ok host={host} port={port}"),
+            Err(error) => liucast_log::warn!(
+                "net::tls",
+                "connect failed host={host} port={port}: {error}"
+            ),
+        }
+        result
+    }
+
+    fn connect_inner(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<TlsTransport, NetError> {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         let roots = load_system_roots().map_err(NetError::Tls)?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let roots = load_system_roots().map_err(|_| {
-            NetError::Unsupported("system TLS roots are currently implemented only for Linux")
+            NetError::Unsupported("system TLS roots are implemented only for Linux and Windows")
         })?;
+        liucast_log::debug!(
+            "net::tls",
+            "loaded {} system root certificate(s) for host={host}",
+            roots.len()
+        );
         let transport = TcpTransport::connect(host, port, timeout)?;
+        liucast_log::debug!(
+            "net::tls",
+            "TCP connected host={host} port={port}, starting TLS 1.3 handshake"
+        );
         TlsTransport::handshake(Box::new(transport), host, &roots)
     }
 }
@@ -60,6 +94,10 @@ pub struct TlsTransport {
     read_traffic: TrafficState,
     write_traffic: TrafficState,
     application_data: VecDeque<u8>,
+    /// Wire bytes received from the underlying transport that do not yet form
+    /// a complete TLS record. Keeping them lets callers poll with read
+    /// timeouts without losing partial records between calls.
+    pending: Vec<u8>,
     post_handshake: HandshakeBuffer,
     peer_closed: bool,
     sent_close_notify: bool,
@@ -204,6 +242,7 @@ impl TlsTransport {
             read_traffic: TrafficState::new(server_application_secret)?,
             write_traffic: TrafficState::new(client_application_secret)?,
             application_data: VecDeque::new(),
+            pending: Vec::new(),
             post_handshake: HandshakeBuffer::default(),
             peer_closed: false,
             sent_close_notify: false,
@@ -252,6 +291,67 @@ impl TlsTransport {
     }
 }
 
+impl TlsTransport {
+    /// Drains already-buffered wire bytes into application data without
+    /// touching the socket. Returns `Ok(true)` when a full record was handled.
+    fn drain_pending(&mut self) -> Result<bool, NetError> {
+        let Some((record, consumed)) = parse_wire_record(&self.pending)? else {
+            if self.pending.len() > WIRE_HEADER_LEN + super::record::MAX_PLAINTEXT_RECORD + 256 {
+                return Err(NetError::Tls("pending TLS record exceeds its limit".into()));
+            }
+            return Ok(false);
+        };
+        self.pending.drain(..consumed);
+        if record.content_type == 20 {
+            if record.payload != [1] {
+                return Err(NetError::Tls(
+                    "invalid compatibility ChangeCipherSpec".into(),
+                ));
+            }
+            return Ok(true);
+        }
+        let (content_type, content) = self.read_traffic.open(&record)?;
+        match content_type {
+            23 => self.application_data.extend(content),
+            22 => self.process_post_handshake(&content)?,
+            21 => {
+                if content.len() != 2 {
+                    return Err(NetError::Tls("malformed TLS alert".into()));
+                }
+                if content[1] == 0 {
+                    self.peer_closed = true;
+                } else {
+                    return Err(NetError::Tls(format!(
+                        "server TLS alert: level {}, description {}",
+                        content[0], content[1]
+                    )));
+                }
+            }
+            _ => {
+                return Err(NetError::Tls(
+                    "unexpected encrypted TLS content type".into(),
+                ))
+            }
+        }
+        Ok(true)
+    }
+
+    /// Appends raw bytes from the transport into the pending record buffer.
+    /// Reports `Ok(0)` at EOF, `Err(NetError::Timeout)` when the caller's read
+    /// timeout expired.
+    fn fill_pending(&mut self) -> Result<usize, NetError> {
+        let mut chunk = [0_u8; 4096];
+        match self.transport.read(&mut chunk) {
+            Ok(0) => Ok(0),
+            Ok(read) => {
+                self.pending.extend_from_slice(&chunk[..read]);
+                Ok(read)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 impl Transport for TlsTransport {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, NetError> {
         if buffer.is_empty() {
@@ -268,37 +368,22 @@ impl Transport for TlsTransport {
             if self.peer_closed {
                 return Ok(0);
             }
-            let record = read_wire_record(&mut *self.transport)?;
-            if record.content_type == 20 {
-                if record.payload != [1] {
-                    return Err(NetError::Tls(
-                        "invalid compatibility ChangeCipherSpec".into(),
-                    ));
+            // Process any complete record already buffered from an earlier
+            // read before asking the socket for more bytes.
+            while self.drain_pending()? {
+                if !self.application_data.is_empty() || self.peer_closed {
+                    break;
                 }
+            }
+            if !self.application_data.is_empty() {
                 continue;
             }
-            let (content_type, content) = self.read_traffic.open(&record)?;
-            match content_type {
-                23 => self.application_data.extend(content),
-                22 => self.process_post_handshake(&content)?,
-                21 => {
-                    if content.len() != 2 {
-                        return Err(NetError::Tls("malformed TLS alert".into()));
-                    }
-                    if content[1] == 0 {
-                        self.peer_closed = true;
-                        return Ok(0);
-                    }
-                    return Err(NetError::Tls(format!(
-                        "server TLS alert: level {}, description {}",
-                        content[0], content[1]
-                    )));
-                }
-                _ => {
-                    return Err(NetError::Tls(
-                        "unexpected encrypted TLS content type".into(),
-                    ))
-                }
+            if self.peer_closed {
+                return Ok(0);
+            }
+            let read = self.fill_pending()?;
+            if read == 0 {
+                return Err(NetError::Tls("unexpected EOF inside a TLS record".into()));
             }
         }
     }
@@ -315,6 +400,10 @@ impl Transport for TlsTransport {
 
     fn flush(&mut self) -> Result<(), NetError> {
         self.transport.flush()
+    }
+
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> Result<(), NetError> {
+        self.transport.set_read_timeout(timeout)
     }
 }
 
@@ -626,6 +715,7 @@ mod tests {
             read_traffic: TrafficState::new([7; 32]).unwrap(),
             write_traffic: TrafficState::new([8; 32]).unwrap(),
             application_data: VecDeque::new(),
+            pending: Vec::new(),
             post_handshake: HandshakeBuffer::default(),
             peer_closed: false,
             sent_close_notify: false,
@@ -693,7 +783,7 @@ mod tests {
         transport.close_notify().unwrap();
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     #[test]
     fn unsupported_platform_never_falls_back_to_plaintext() {
         assert!(matches!(

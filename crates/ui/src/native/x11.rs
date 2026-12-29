@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 
-use super::interaction::{Interaction, Key};
+use super::interaction::{Interaction, Key, Modifiers};
 use super::{render_ui, HitMap, NATIVE_HEIGHT, NATIVE_WIDTH};
 use crate::{UiError, UiEvent, UiSnapshot};
 
@@ -25,8 +25,10 @@ impl Library {
         // SAFETY: the name is NUL-terminated and the handle is owned by Library.
         let handle = unsafe { dlopen(name.as_ptr(), 1) };
         if handle.is_null() {
+            liucast_log::warn!("ui::x11", "dlopen libX11.so.6 failed");
             Err(UiError::Unsupported("libX11.so.6 is unavailable"))
         } else {
+            liucast_log::debug!("ui::x11", "dlopen libX11.so.6 ok");
             Ok(Self(handle))
         }
     }
@@ -36,6 +38,7 @@ impl Library {
         // requests the exact C function-pointer type declared by X11.
         let pointer = unsafe { dlsym(self.0, name.as_ptr()) };
         if pointer.is_null() {
+            liucast_log::warn!("ui::x11", "X11 symbol missing: {}", name.to_string_lossy());
             return Err(UiError::Unsupported("libX11 is missing required symbols"));
         }
         debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
@@ -50,6 +53,7 @@ impl Drop for Library {
         unsafe {
             let _ = dlclose(self.0);
         }
+        liucast_log::debug!("ui::x11", "dlclose libX11.so.6");
     }
 }
 
@@ -259,8 +263,13 @@ impl X11Backend {
             api.library.symbol(c"XOpenDisplay")?;
         let display = unsafe { open_display(std::ptr::null()) };
         if display.is_null() {
+            liucast_log::warn!(
+                "ui::x11",
+                "XOpenDisplay returned null (DISPLAY unavailable)"
+            );
             return Err(UiError::Unsupported("no X11 DISPLAY is available"));
         }
+        liucast_log::debug!("ui::x11", "XOpenDisplay ok");
         let mut backend = Self {
             api,
             display,
@@ -290,6 +299,7 @@ impl X11Backend {
                 0x0000_8080,
             );
             if backend.window == 0 {
+                liucast_log::error!("ui::x11", "XCreateSimpleWindow returned 0");
                 return Err(UiError::Unsupported("X11 window creation failed"));
             }
             (backend.api.select_input)(
@@ -301,6 +311,14 @@ impl X11Backend {
                     | POINTER_MOTION_MASK
                     | EXPOSURE_MASK
                     | STRUCTURE_NOTIFY_MASK,
+            );
+            liucast_log::info!(
+                "ui::x11",
+                "window created: display={:p} screen={screen} root=0x{root:x} window=0x{:x} {}x{}",
+                display,
+                backend.window,
+                NATIVE_WIDTH,
+                NATIVE_HEIGHT
             );
             // A fixed-size window keeps the software framebuffer 1:1 with the
             // client area; without hints a window manager could resize it.
@@ -325,20 +343,23 @@ impl X11Backend {
                 win_gravity: 0,
             };
             (backend.api.set_wm_normal_hints)(display, backend.window, &mut hints);
-            let title = c"LiuCast - local studio";
+            let title = c"LiuCast - estudio local";
             (backend.api.store_name)(display, backend.window, title.as_ptr());
             backend.wm_delete = (backend.api.intern_atom)(display, c"WM_DELETE_WINDOW".as_ptr(), 0);
             if backend.wm_delete == 0 {
+                liucast_log::warn!("ui::x11", "WM_DELETE_WINDOW atom unavailable");
                 return Err(UiError::Unsupported("X11 WM_DELETE_WINDOW is unavailable"));
             }
             (backend.api.set_wm_protocols)(display, backend.window, &mut backend.wm_delete, 1);
             backend.gc = (backend.api.create_gc)(display, backend.window, 0, std::ptr::null_mut());
             if backend.gc.is_null() {
+                liucast_log::error!("ui::x11", "XCreateGC returned null");
                 return Err(UiError::Unsupported("X11 graphics context creation failed"));
             }
             let bytes = NATIVE_WIDTH * NATIVE_HEIGHT * std::mem::size_of::<u32>();
             let data = malloc(bytes).cast::<u32>();
             if data.is_null() {
+                liucast_log::error!("ui::x11", "framebuffer malloc({bytes}) failed");
                 return Err(UiError::Unsupported("X11 framebuffer allocation failed"));
             }
             let image = (backend.api.create_image)(
@@ -354,13 +375,22 @@ impl X11Backend {
                 0,
             );
             if image.is_null() {
+                liucast_log::error!("ui::x11", "XCreateImage returned null");
                 free(data.cast());
                 return Err(UiError::Unsupported("X11 image creation failed"));
             }
             backend.pixels = data;
             backend.image = image;
+            liucast_log::debug!(
+                "ui::x11",
+                "framebuffer allocated: {bytes} bytes pixels={:p} align64={} image={:p}",
+                data,
+                (data as usize) % 64,
+                image
+            );
             (backend.api.map_window)(display, backend.window);
             (backend.api.flush)(display);
+            liucast_log::info!("ui::x11", "window mapped");
         }
         Ok(backend)
     }
@@ -380,21 +410,49 @@ impl X11Backend {
                         // SAFETY: event is a KeyPress with the standard XKeyEvent layout.
                         let keysym = (self.api.lookup_keysym)(&event, 0);
                         if let Some(key) = Key::from_x11_keysym(keysym) {
+                            liucast_log::debug!("ui::x11", "event KeyPress keysym=0x{keysym:x}");
                             self.interaction.key(key, &mut self.events);
+                        } else {
+                            liucast_log::trace!(
+                                "ui::x11",
+                                "event KeyPress ignored keysym=0x{keysym:x}"
+                            );
                         }
                     }
                     BUTTON_PRESS => {
                         let input = event.input;
-                        self.interaction.pointer_down(
+                        liucast_log::debug!(
+                            "ui::x11",
+                            "event ButtonPress x={} y={} button={}",
+                            input.x,
+                            input.y,
+                            input.state
+                        );
+                        let mods = Modifiers {
+                            shift: input.state & 0x1 != 0,
+                            ctrl: input.state & 0x4 != 0,
+                            alt: input.state & 0x8 != 0,
+                        };
+                        self.interaction.pointer_down_with(
                             &self.hitmap,
                             input.x,
                             input.y,
+                            mods,
                             &mut self.events,
                         );
                     }
-                    BUTTON_RELEASE => self.interaction.pointer_up(&mut self.events),
+                    BUTTON_RELEASE => {
+                        liucast_log::debug!("ui::x11", "event ButtonRelease");
+                        self.interaction.pointer_up(&mut self.events);
+                    }
                     MOTION_NOTIFY => {
                         let input = event.input;
+                        liucast_log::trace!(
+                            "ui::x11",
+                            "event MotionNotify x={} y={}",
+                            input.x,
+                            input.y
+                        );
                         self.interaction.pointer_move(
                             &self.hitmap,
                             input.x,
@@ -402,10 +460,14 @@ impl X11Backend {
                             &mut self.events,
                         );
                     }
-                    EXPOSE | CONFIGURE_NOTIFY => self.interaction.request_redraw(),
+                    EXPOSE | CONFIGURE_NOTIFY => {
+                        liucast_log::trace!("ui::x11", "event redraw kind={}", event.kind);
+                        self.interaction.request_redraw();
+                    }
                     CLIENT_MESSAGE => {
                         let client = event.client;
                         if client.data.longs[0] as Atom == self.wm_delete {
+                            liucast_log::info!("ui::x11", "event WM_DELETE_WINDOW -> Quit");
                             self.events.push_back(UiEvent::Quit);
                         }
                     }
@@ -413,27 +475,58 @@ impl X11Backend {
                 }
             }
         }
-        Ok(self.events.pop_front())
+        let event = self.events.pop_front();
+        if let Some(event) = &event {
+            liucast_log::debug!("ui::x11", "emitting UiEvent: {event:?}");
+        }
+        Ok(event)
     }
 
     pub(super) fn present(&mut self, snapshot: &UiSnapshot) -> Result<(), UiError> {
+        static PRESENT_LOGGED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
         let rendered = render_ui(snapshot);
+        if !PRESENT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            liucast_log::info!(
+                "ui::x11",
+                "first present: {} pixels ({} bytes) src_align64={} dst_align64={} widgets={} recording={} status={:?}",
+                rendered.pixels.len(),
+                rendered.pixels.len() * std::mem::size_of::<u32>(),
+                (rendered.pixels.as_ptr() as usize) % 64,
+                (self.pixels as usize) % 64,
+                snapshot.layout.widgets.len(),
+                snapshot.recording,
+                snapshot.status
+            );
+        }
         self.hitmap = rendered.hitmap;
-        self.interaction.sync(snapshot.recording);
+        self.interaction.sync(
+            snapshot.recording,
+            snapshot.streaming,
+            snapshot.config.is_some(),
+            snapshot
+                .config
+                .map(|config| config.text_focus)
+                .unwrap_or(false),
+            snapshot.view_mode,
+        );
+        self.interaction
+            .sync_flags(snapshot.palette_open, snapshot.inspector_text_focus);
         let title = format!(
-            "LiuCast | {} | NOISE {} | DITHER {} | MOCK {}",
+            "LiuCast | {} | MODO {} | RUIDO {} | TRAMA {} | MOCK {}",
             snapshot.status,
+            snapshot.view_mode.label_es(),
             if snapshot.chrome.noise_enabled {
-                "ON"
+                "SI"
             } else {
-                "OFF"
+                "NO"
             },
             if snapshot.chrome.dither_enabled {
-                "ON"
+                "SI"
             } else {
-                "OFF"
+                "NO"
             },
-            if snapshot.mock_enabled { "ON" } else { "OFF" },
+            if snapshot.mock_enabled { "SI" } else { "NO" },
         );
         // SAFETY: the XImage owns a malloc allocation of exactly this size;
         // X11 copies the framebuffer during XPutImage.
@@ -446,6 +539,7 @@ impl X11Backend {
             if title != self.last_title {
                 if let Ok(c_string) = CString::new(title.as_str()) {
                     (self.api.store_name)(self.display, self.window, c_string.as_ptr());
+                    liucast_log::debug!("ui::x11", "window title changed: {title}");
                     self.last_title = title;
                 }
             }
@@ -470,6 +564,13 @@ impl X11Backend {
 
 impl Drop for X11Backend {
     fn drop(&mut self) {
+        liucast_log::debug!(
+            "ui::x11",
+            "closing X11 window=0x{:x} image={:p} gc={:p}",
+            self.window,
+            self.image,
+            self.gc
+        );
         // SAFETY: XDestroyImage frees the malloc-backed pixel array; remaining
         // resources are released exactly once against the still-open display.
         unsafe {
@@ -486,5 +587,6 @@ impl Drop for X11Backend {
                 (self.api.close_display)(self.display);
             }
         }
+        liucast_log::debug!("ui::x11", "X11 backend closed");
     }
 }

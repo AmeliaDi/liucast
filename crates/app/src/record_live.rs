@@ -3,33 +3,42 @@
 
 use std::collections::HashMap;
 use std::ffi::c_int;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use liucast_audio::{reusable_audio_buffer, AudioPipeline, AudioPipelineConfig, DspSettings};
 use liucast_capture::{
-    AudioCaptureSettings, AudioMixer, CaptureBackendKind, CaptureError, CaptureRegistry,
-    VideoCaptureSettings,
+    AudioCaptureSettings, AudioCaptureSource, CaptureBackendInfo, CaptureBackendKind, CaptureError,
+    CaptureRegistry, VideoCaptureSettings, VideoCaptureSource,
 };
 use liucast_codec::{
-    AudioCodec, AudioParameters, Codec, CodecConfig, EncodedPacket, FrameRate, RawAudioBuffer,
-    VideoCodec, VideoParameters,
+    AudioCodec, AudioParameters, Codec, CodecConfig, EncodedPacket, FrameRate, PixelFormat,
+    RawAudioBuffer, RawVideoFrame, VideoCodec, VideoParameters,
 };
 use liucast_container::TrackSpec;
 use liucast_encoder::{
     Availability, EncoderBackend as _, EncoderSession, EncoderSettings, RateControl,
     SoftwareBackend, VaapiBackend,
 };
+use liucast_graph::{BranchPlan, DegradeReason, Graph, NodeAvailability};
 use liucast_media::{EncodedRecordingConfig, PacketRecorder, RecordingContainer};
 use liucast_mkv::parse_mkv;
 use liucast_stream::{
     Canvas, DropPolicy, MultiStream, OutputConfig, PacketSink, SinkError, TransportKind,
 };
+use liucast_video::{CompositeConfig, Compositor};
 
 const TIMELINE_TIMEBASE_NUM: u32 = 1;
 const TIMELINE_TIMEBASE_DEN: u32 = 1_000_000_000;
+
+/// Output nodes of the `local-mkv-1min` preset that this pipeline maps to
+/// concrete lanes: node 4 is the 16:9 MKV recording and node 6 is the 9:16
+/// portrait canvas (modelled as the TikTok output node, recorded locally).
+const GRAPH_RECORD_NODE: u64 = 4;
+const GRAPH_PORTRAIT_NODE: u64 = 6;
 
 #[derive(Clone, Debug)]
 struct RecordLiveOptions {
@@ -40,6 +49,8 @@ struct RecordLiveOptions {
     keyframe_interval: u32,
     sample_rate: u32,
     channels: u16,
+    audio_codec: AudioCodec,
+    audio_bitrate_bps: u32,
     width: u32,
     height: u32,
     video_source: String,
@@ -47,6 +58,15 @@ struct RecordLiveOptions {
     audio_device: Option<String>,
     device: Option<PathBuf>,
     queue_capacity: usize,
+    dual_output: Option<PathBuf>,
+    dual_width: u32,
+    dual_height: u32,
+    dual_bitrate_kbps: u32,
+    audio_capture: String,
+    bypass_nodes: Vec<u64>,
+    mute_nodes: Vec<u64>,
+    solo_nodes: Vec<u64>,
+    graph: Option<PathBuf>,
 }
 
 impl Default for RecordLiveOptions {
@@ -59,6 +79,8 @@ impl Default for RecordLiveOptions {
             keyframe_interval: 30,
             sample_rate: 48_000,
             channels: 2,
+            audio_codec: AudioCodec::AacLc,
+            audio_bitrate_bps: 160_000,
             width: 0,
             height: 0,
             video_source: "auto".into(),
@@ -66,6 +88,15 @@ impl Default for RecordLiveOptions {
             audio_device: None,
             device: None,
             queue_capacity: 2_048,
+            dual_output: None,
+            dual_width: 1_080,
+            dual_height: 1_920,
+            dual_bitrate_kbps: 6_000,
+            audio_capture: "alsa".into(),
+            bypass_nodes: Vec::new(),
+            mute_nodes: Vec::new(),
+            solo_nodes: Vec::new(),
+            graph: None,
         }
     }
 }
@@ -88,14 +119,46 @@ fn parse_record_live_options(arguments: &[String]) -> Result<RecordLiveOptions, 
             "--keyframe-interval" => options.keyframe_interval = parse_number(value, option)?,
             "--sample-rate" => options.sample_rate = parse_number(value, option)?,
             "--channels" => options.channels = parse_number(value, option)?,
+            "--audio-codec" => {
+                options.audio_codec = match value.as_str() {
+                    "aac" | "aac-lc" => AudioCodec::AacLc,
+                    "pcm" | "pcm-s16le" => AudioCodec::PcmS16Le,
+                    "opus" | "flac" => {
+                        return Err(format!(
+                            "record-live --audio-codec {value} is not live yet (contract only)"
+                        ))
+                    }
+                    _ => return Err("--audio-codec must be aac, pcm, opus or flac".into()),
+                }
+            }
+            "--audio-bitrate" => options.audio_bitrate_bps = parse_number(value, option)?,
             "--width" => options.width = parse_number(value, option)?,
             "--height" => options.height = parse_number(value, option)?,
             "--video-source" => {
-                if !matches!(value.as_str(), "auto" | "portal" | "pipewire" | "drm") {
-                    return Err("--video-source must be auto, portal, pipewire or drm".into());
+                if !matches!(
+                    value.as_str(),
+                    "auto" | "portal" | "pipewire" | "drm" | "synthetic"
+                ) {
+                    return Err(
+                        "--video-source must be auto, portal, pipewire, drm or synthetic".into(),
+                    );
                 }
                 options.video_source = value.clone();
             }
+            "--audio-capture" => {
+                if !matches!(value.as_str(), "alsa" | "synthetic") {
+                    return Err("--audio-capture must be alsa or synthetic".into());
+                }
+                options.audio_capture = value.clone();
+            }
+            "--dual-output" => options.dual_output = Some(PathBuf::from(value)),
+            "--dual-width" => options.dual_width = parse_number(value, option)?,
+            "--dual-height" => options.dual_height = parse_number(value, option)?,
+            "--dual-bitrate" => options.dual_bitrate_kbps = parse_number(value, option)?,
+            "--bypass-node" => options.bypass_nodes.push(parse_number(value, option)?),
+            "--mute-node" => options.mute_nodes.push(parse_number(value, option)?),
+            "--solo-node" => options.solo_nodes.push(parse_number(value, option)?),
+            "--graph" => options.graph = Some(PathBuf::from(value)),
             "--pipewire-target" => options.pipewire_target = Some(value.clone()),
             "--audio-device" => options.audio_device = Some(value.clone()),
             "--device" => options.device = Some(PathBuf::from(value)),
@@ -119,6 +182,20 @@ fn parse_record_live_options(arguments: &[String]) -> Result<RecordLiveOptions, 
     if options.sample_rate == 0 || options.channels == 0 || options.channels > 8 {
         return Err("--sample-rate must be non-zero and --channels must be 1..=8".into());
     }
+    if options.audio_codec == AudioCodec::AacLc {
+        if !matches!(options.sample_rate, 44_100 | 48_000) {
+            return Err("record-live AAC-LC requires --sample-rate 44100 or 48000".into());
+        }
+        if !(1..=2).contains(&options.channels) {
+            return Err("record-live AAC-LC requires --channels 1 or 2".into());
+        }
+        if !(liucast_codec::aac::AAC_LC_MIN_BITRATE_BPS
+            ..=liucast_codec::aac::AAC_LC_MAX_BITRATE_BPS)
+            .contains(&options.audio_bitrate_bps)
+        {
+            return Err("record-live --audio-bitrate must be between 16000 and 320000".into());
+        }
+    }
     if (options.width == 0) != (options.height == 0) {
         return Err("--width and --height must be specified together".into());
     }
@@ -131,6 +208,26 @@ fn parse_record_live_options(arguments: &[String]) -> Result<RecordLiveOptions, 
     if let Some(output) = &options.output {
         if output.extension().and_then(|value| value.to_str()) != Some("mkv") {
             return Err("record-live --output must use the .mkv extension".into());
+        }
+    }
+    if options.video_source == "synthetic" && (options.width == 0 || options.height == 0) {
+        return Err("record-live --video-source synthetic requires --width and --height".into());
+    }
+    if options.dual_width == 0 || options.dual_height == 0 {
+        return Err("--dual-width and --dual-height must be non-zero".into());
+    }
+    if options.dual_width % 2 != 0 || options.dual_height % 2 != 0 {
+        return Err("--dual-width and --dual-height must be even for 4:2:0".into());
+    }
+    if options.dual_bitrate_kbps == 0 {
+        return Err("--dual-bitrate must be non-zero".into());
+    }
+    if let Some(dual_output) = &options.dual_output {
+        if dual_output.extension().and_then(|value| value.to_str()) != Some("mkv") {
+            return Err("record-live --dual-output must use the .mkv extension".into());
+        }
+        if options.output.as_ref() == Some(dual_output) {
+            return Err("record-live --dual-output must differ from --output".into());
         }
     }
     Ok(options)
@@ -162,7 +259,8 @@ fn choose_video_backend(
             .filter(|info| info.availability == liucast_capture::CaptureAvailability::Live)
             .cloned()
     };
-    match requested {
+    let result = match requested {
+        "synthetic" => Ok(CaptureBackendKind::Synthetic),
         "portal" => find_live(CaptureBackendKind::WaylandPortal)
             .map(|info| info.kind)
             .ok_or_else(|| "Wayland portal capture is not live".into()),
@@ -183,10 +281,114 @@ fn choose_video_backend(
                 }
             }
             Err(
-                "no live Linux video capture backend (Wayland portal, DRM/KMS or PipeWire target)"
+                "no live Linux video capture backend (Wayland portal, DRM/KMS or PipeWire target; use --video-source synthetic for an offline test pattern)"
                     .into(),
             )
         }
+    };
+    match &result {
+        Ok(kind) => liucast_log::debug!(
+            "app::record_live",
+            "capture backend selection: requested={requested} selected={:?}",
+            kind
+        ),
+        Err(error) => liucast_log::warn!(
+            "app::record_live",
+            "capture backend selection failed: requested={requested}: {error}"
+        ),
+    }
+    result
+}
+
+/// Paces the untimed synthetic video source to the requested frame cadence so
+/// the recording pipeline sees realistic wall-clock instants without burning
+/// CPU in a busy loop.
+struct PacedVideoSource {
+    inner: Box<dyn VideoCaptureSource>,
+    period: Duration,
+    next_due: Instant,
+    last_instant: Option<Instant>,
+}
+
+impl PacedVideoSource {
+    fn new(inner: Box<dyn VideoCaptureSource>, fps: u32) -> Self {
+        let period_ns = (1_000_000_000_u64 / u64::from(fps.max(1))).max(1);
+        Self {
+            inner,
+            period: Duration::from_nanos(period_ns),
+            next_due: Instant::now(),
+            last_instant: None,
+        }
+    }
+}
+
+impl VideoCaptureSource for PacedVideoSource {
+    fn info(&self) -> CaptureBackendInfo {
+        self.inner.info()
+    }
+
+    fn next_frame(&mut self) -> Result<RawVideoFrame, CaptureError> {
+        let now = Instant::now();
+        if now < self.next_due {
+            thread::sleep(self.next_due - now);
+        }
+        let frame = self.inner.next_frame()?;
+        let now = Instant::now();
+        self.last_instant = Some(now);
+        let next = self.next_due + self.period;
+        self.next_due = if next > now { next } else { now + self.period };
+        Ok(frame)
+    }
+
+    fn last_frame_instant(&self) -> Option<Instant> {
+        self.last_instant
+    }
+}
+
+/// Paces the synthetic audio source to 20 ms blocks with real wall-clock start
+/// instants so the audio pipeline can track the monotonic clock.
+struct PacedAudioSource {
+    inner: Box<dyn AudioCaptureSource>,
+    period: Duration,
+    next_due: Instant,
+    last_start: Option<Instant>,
+}
+
+impl PacedAudioSource {
+    fn new(inner: Box<dyn AudioCaptureSource>, period: Duration) -> Self {
+        Self {
+            inner,
+            period,
+            next_due: Instant::now(),
+            last_start: None,
+        }
+    }
+}
+
+impl AudioCaptureSource for PacedAudioSource {
+    fn info(&self) -> CaptureBackendInfo {
+        self.inner.info()
+    }
+
+    fn next_buffer(&mut self) -> Result<RawAudioBuffer, CaptureError> {
+        let now = Instant::now();
+        if now < self.next_due {
+            thread::sleep(self.next_due - now);
+        }
+        let start = Instant::now();
+        let buffer = self.inner.next_buffer()?;
+        self.last_start = Some(start);
+        let next = self.next_due + self.period;
+        self.next_due = if next > start {
+            next
+        } else {
+            start + self.period
+        };
+        Ok(buffer)
+    }
+
+    fn last_buffer_start_instant(&self) -> Option<Instant> {
+        self.last_start
     }
 }
 
@@ -254,9 +456,11 @@ fn record_error(
     stop: &Arc<AtomicBool>,
     message: impl Into<String>,
 ) {
+    let message = message.into();
     if let Ok(mut error) = slot.lock() {
         if error.is_none() {
-            *error = Some(message.into());
+            liucast_log::error!("app::record_live", "pipeline error: {message}");
+            *error = Some(message);
         }
     }
     stop.store(true, Ordering::Release);
@@ -264,9 +468,11 @@ fn record_error(
 
 struct WorkerShared {
     stream: Arc<Mutex<MultiStream>>,
+    portrait_stream: Option<Arc<Mutex<MultiStream>>>,
     metrics: Arc<Mutex<PipelineMetrics>>,
     stop: Arc<AtomicBool>,
     error_slot: Arc<Mutex<Option<String>>>,
+    portrait_error: Arc<Mutex<Option<String>>>,
     origin: Instant,
 }
 
@@ -274,17 +480,309 @@ impl WorkerShared {
     fn error(&self, message: impl Into<String>) {
         record_error(&self.error_slot, &self.stop, message);
     }
+
+    /// Records the first 9:16 failure without stopping the pipeline: the
+    /// optional portrait lane degrades while the 16:9 MKV recording continues.
+    fn portrait_error(&self, message: impl Into<String>) {
+        let message = message.into();
+        if let Ok(mut slot) = self.portrait_error.lock() {
+            if slot.is_none() {
+                liucast_log::error!("app::record_live", "9:16 lane degraded: {message}");
+                *slot = Some(message);
+            }
+        }
+    }
+}
+
+/// Audio packets are shared by both MKV recorders (track 2), so every audio
+/// packet is broadcast to the landscape stream and, when enabled, to the
+/// portrait stream.
+fn broadcast_all(shared: &WorkerShared, packet: &EncodedPacket) -> Result<(), String> {
+    broadcast(&shared.stream, packet)?;
+    if let Some(stream) = &shared.portrait_stream {
+        if let Err(error) = broadcast(stream, packet) {
+            // The 9:16 lane is optional: a slow or failed portrait sink must
+            // never stop the 16:9 recording.
+            shared.portrait_error(format!("portrait audio broadcast: {error}"));
+        }
+    }
+    Ok(())
+}
+
+/// Compiles the `local-mkv-1min` preset with the CLI `--bypass-node`,
+/// `--mute-node` and `--solo-node` flags applied. Availability is an oracle
+/// `Live` because the portrait lane writes a local MKV: the TikTok node models
+/// that 9:16 lane even though live TikTok ingest is contract-only.
+fn pipeline_graph(options: &RecordLiveOptions) -> Result<Graph, String> {
+    let mut graph = match &options.graph {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|error| format!("--graph {}: {error}", path.display()))?;
+            Graph::from_lcg(&text)
+                .map_err(|error| format!("--graph {}: {error}", path.display()))?
+        }
+        None => Graph::preset_local_mkv_1min(),
+    };
+    for id in &options.bypass_nodes {
+        graph
+            .set_node_bypass(*id, true)
+            .map_err(|error| format!("--bypass-node {id}: {error}"))?;
+    }
+    for id in &options.mute_nodes {
+        graph
+            .set_node_muted(*id, true)
+            .map_err(|error| format!("--mute-node {id}: {error}"))?;
+    }
+    for id in &options.solo_nodes {
+        graph
+            .set_node_solo(*id, true)
+            .map_err(|error| format!("--solo-node {id}: {error}"))?;
+    }
+    Ok(graph)
+}
+
+#[derive(Debug)]
+struct PipelineGraphGate {
+    plan: BranchPlan,
+    record_active: bool,
+    record_reason: Option<DegradeReason>,
+    portrait_active: bool,
+    portrait_reason: Option<DegradeReason>,
+}
+
+/// Compiles the graph and extracts which concrete lanes stay active. The 16:9
+/// MKV branch is mandatory; the 9:16 lane is optional and degrades cleanly
+/// when the graph mutes, solos or bypasses it away.
+fn pipeline_graph_gate(options: &RecordLiveOptions) -> Result<PipelineGraphGate, String> {
+    let graph = pipeline_graph(options)?;
+    let plan = graph
+        .compile_with_availability(|_| NodeAvailability::Live)
+        .map_err(|error| format!("grafo: {error}"))?;
+    let branch = |node: u64| {
+        plan.branches
+            .iter()
+            .find(|branch| branch.output_node == Some(node))
+    };
+    let record = branch(GRAPH_RECORD_NODE);
+    let portrait = branch(GRAPH_PORTRAIT_NODE);
+    Ok(PipelineGraphGate {
+        record_active: record.is_some_and(|branch| branch.active),
+        record_reason: record.and_then(|branch| branch.reason),
+        portrait_active: portrait.is_some_and(|branch| branch.active),
+        portrait_reason: portrait.and_then(|branch| branch.reason),
+        plan,
+    })
+}
+
+/// The 9:16 encode lane: a second VA-API session encoding a portrait canvas
+/// composed from the same captured frames.
+struct PortraitSetup {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    params: VideoParameters,
+    session: Box<dyn EncoderSession>,
+    compositor: Compositor,
+    nv12: Vec<u8>,
+}
+
+fn open_portrait_setup(
+    options: &RecordLiveOptions,
+    vaapi: &VaapiBackend,
+    device_label: &str,
+) -> Result<PortraitSetup, String> {
+    let dual_path = options
+        .dual_output
+        .as_ref()
+        .ok_or_else(|| "dual output not requested".to_string())?;
+    let dual_w = options.dual_width;
+    let dual_h = options.dual_height;
+    if dual_w == 0 || dual_h == 0 || !dual_w.is_multiple_of(2) || !dual_h.is_multiple_of(2) {
+        return Err(format!(
+            "dual dimensions {dual_w}x{dual_h} are not even/non-zero for H.264 4:2:0"
+        ));
+    }
+    let portrait_config = CompositeConfig {
+        width: dual_w,
+        height: dual_h,
+        ..CompositeConfig::default()
+    };
+    let compositor = Compositor::new(portrait_config)
+        .map_err(|error| format!("portrait compositor: {error}"))?;
+    let mut portrait_params = VideoParameters::new(
+        VideoCodec::H264,
+        dual_w,
+        dual_h,
+        FrameRate::fps(options.fps),
+    );
+    portrait_params.bitrate_kbps = options.dual_bitrate_kbps;
+    portrait_params.max_b_frames = 0;
+    let mut portrait_encoder_settings = EncoderSettings::new(Some(portrait_params.clone()), None);
+    portrait_encoder_settings.rate_control = RateControl::Cbr {
+        bitrate_kbps: options.dual_bitrate_kbps,
+    };
+    portrait_encoder_settings.keyframe_interval = options.keyframe_interval;
+    portrait_encoder_settings.max_b_frames = 0;
+    portrait_encoder_settings.low_latency = true;
+    let portrait_session = vaapi.open(&portrait_encoder_settings).map_err(|error| {
+        liucast_log::error!(
+            "app::record_live",
+            "open VA-API portrait session failed: {error}"
+        );
+        format!("open VA-API portrait session: {error}")
+    })?;
+    liucast_log::info!(
+        "app::record_live",
+        "portrait encoder session opened: VA-API device={device_label} {}x{}@{} bitrate={}kbps keyframe={}",
+        dual_w,
+        dual_h,
+        options.fps,
+        options.dual_bitrate_kbps,
+        options.keyframe_interval
+    );
+    let nv12 = vec![0_u8; (dual_w as usize) * (dual_h as usize) * 3 / 2];
+    Ok(PortraitSetup {
+        path: dual_path.clone(),
+        width: dual_w,
+        height: dual_h,
+        params: portrait_params,
+        session: portrait_session,
+        compositor,
+        nv12,
+    })
+}
+
+fn encode_first_portrait_frame(
+    setup: &mut PortraitSetup,
+    source: &RawVideoFrame,
+    pts_ns: i64,
+) -> Result<Vec<EncodedPacket>, String> {
+    setup
+        .compositor
+        .compose_nv12(source, &[], &mut setup.nv12)
+        .map_err(|error| format!("portrait compose first frame: {error}"))?;
+    let mut portrait_frame = RawVideoFrame {
+        width: setup.width,
+        height: setup.height,
+        format: PixelFormat::Nv12,
+        stride: setup.width as usize,
+        pts: pts_ns,
+        dts: pts_ns,
+        timebase_num: TIMELINE_TIMEBASE_NUM,
+        timebase_den: TIMELINE_TIMEBASE_DEN,
+        data: std::mem::take(&mut setup.nv12),
+    };
+    let packets = setup
+        .session
+        .encode_video(&portrait_frame)
+        .map_err(|error| format!("VA-API encode first portrait frame: {error}"))?;
+    // Hand the composed buffer back to the setup so the worker reuses it.
+    setup.nv12 = std::mem::take(&mut portrait_frame.data);
+    Ok(packets)
+}
+
+/// Independent 9:16 encode lane: composes the captured frame into the portrait
+/// canvas, converts it to NV12 and encodes it on its own VA-API session.
+///
+/// TODO(opt-hw): the portrait crop/scale/bilinear resize and NV12 conversion
+/// currently run on the CPU in this thread before every encode; move it to a
+/// dedicated worker with a frame pool and a GPU/DMA-BUF zero-copy path so the
+/// capture thread shares one upload between both outputs.
+struct PortraitVideoLane {
+    session: Box<dyn EncoderSession>,
+    compositor: Compositor,
+    nv12: Vec<u8>,
+    metrics: Arc<Mutex<PipelineMetrics>>,
+    width: u32,
+    height: u32,
+}
+
+impl PortraitVideoLane {
+    fn encode(
+        &mut self,
+        source: &RawVideoFrame,
+        pts_ns: i64,
+        capture_instant: Instant,
+        shared: &WorkerShared,
+    ) -> Result<(), String> {
+        let total = (self.width as usize) * (self.height as usize) * 3 / 2;
+        let mut data = std::mem::take(&mut self.nv12);
+        data.clear();
+        data.resize(total, 0);
+        if let Err(error) = self.compositor.compose_nv12(source, &[], &mut data) {
+            self.nv12 = data;
+            return Err(format!("portrait compose: {error}"));
+        }
+        let mut portrait_frame = RawVideoFrame {
+            width: self.width,
+            height: self.height,
+            format: PixelFormat::Nv12,
+            stride: self.width as usize,
+            pts: pts_ns,
+            dts: pts_ns,
+            timebase_num: TIMELINE_TIMEBASE_NUM,
+            timebase_den: TIMELINE_TIMEBASE_DEN,
+            data,
+        };
+        if let Ok(mut metrics) = self.metrics.lock() {
+            metrics.register(1, pts_ns, capture_instant);
+        }
+        let result = match self.session.encode_video(&portrait_frame) {
+            Ok(packets) => {
+                let mut send_error = None;
+                match &shared.portrait_stream {
+                    Some(stream) => {
+                        for packet in &packets {
+                            if let Err(error) = broadcast(stream, packet) {
+                                send_error = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    None => send_error = Some("portrait stream missing".into()),
+                }
+                match send_error {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                }
+            }
+            Err(error) => Err(format!("VA-API portrait encode: {error}")),
+        };
+        self.nv12 = std::mem::take(&mut portrait_frame.data);
+        result
+    }
+
+    fn flush(&mut self, shared: &WorkerShared) -> Result<(), String> {
+        match self.session.flush() {
+            Ok(packets) => {
+                if let Some(stream) = &shared.portrait_stream {
+                    for packet in &packets {
+                        broadcast(stream, packet)?;
+                    }
+                }
+                Ok(())
+            }
+            Err(error) => Err(format!("VA-API portrait flush: {error}")),
+        }
+    }
 }
 
 fn video_worker(
     mut source: Box<dyn liucast_capture::VideoCaptureSource>,
     mut session: Box<dyn EncoderSession>,
+    mut portrait: Option<PortraitVideoLane>,
     initial_due_ns: Option<i64>,
     shared: WorkerShared,
     fps: u32,
 ) -> Result<(), String> {
     let period_ns = 1_000_000_000_u64 / u64::from(fps.max(1));
     let mut next_due_ns: Option<i64> = initial_due_ns;
+    let mut last_pts_ns: Option<i64> = None;
+    let mut encoded_frames = 0_u64;
+    liucast_log::debug!(
+        "app::record_live",
+        "video worker started fps={fps} period_ns={period_ns}"
+    );
     loop {
         if shared.stop.load(Ordering::Acquire) {
             break;
@@ -331,14 +829,43 @@ fn video_worker(
         frame.dts = pts_ns;
         frame.timebase_num = TIMELINE_TIMEBASE_NUM;
         frame.timebase_den = TIMELINE_TIMEBASE_DEN;
+        if let Some(last) = last_pts_ns {
+            let delta = pts_ns - last;
+            if delta <= 0 || delta > 1_000_000_000 {
+                liucast_log::warn!(
+                    "app::record_live",
+                    "video PTS anomaly frame={encoded_frames} prev_pts_ns={last} pts_ns={pts_ns} delta_ns={delta}"
+                );
+            }
+        }
+        last_pts_ns = Some(pts_ns);
         if let Ok(mut metrics) = shared.metrics.lock() {
             metrics.register(1, pts_ns, capture_instant);
         }
         match session.encode_video(&frame) {
             Ok(packets) => {
+                if encoded_frames == 0 {
+                    liucast_log::info!(
+                        "app::record_live",
+                        "first video encode: {}x{} format={:?} pts_ns={} packets={}",
+                        frame.width,
+                        frame.height,
+                        frame.format,
+                        pts_ns,
+                        packets.len()
+                    );
+                }
                 for packet in packets {
                     broadcast(&shared.stream, &packet)?;
                 }
+                if let Some(lane) = portrait.as_mut() {
+                    if let Err(error) = lane.encode(&frame, pts_ns, capture_instant, &shared) {
+                        // Optional 9:16 lane: drop it and keep recording 16:9.
+                        shared.portrait_error(error);
+                        portrait = None;
+                    }
+                }
+                encoded_frames += 1;
             }
             Err(error) => {
                 let message = format!("VA-API encode: {error}");
@@ -347,9 +874,18 @@ fn video_worker(
             }
         }
     }
+    liucast_log::debug!(
+        "app::record_live",
+        "video worker stopping after {encoded_frames} encoded frame(s)"
+    );
     if let Ok(packets) = session.flush() {
         for packet in packets {
             broadcast(&shared.stream, &packet)?;
+        }
+    }
+    if let Some(lane) = portrait.as_mut() {
+        if let Err(error) = lane.flush(&shared) {
+            shared.portrait_error(error);
         }
     }
     Ok(())
@@ -357,14 +893,27 @@ fn video_worker(
 
 fn audio_worker(
     mut source: Box<dyn liucast_capture::AudioCaptureSource>,
-    mut mixer: AudioMixer,
+    mut pipeline: AudioPipeline,
     mut session: Box<dyn EncoderSession>,
     mut pending_audio: Option<(RawAudioBuffer, Instant)>,
     shared: WorkerShared,
     sample_rate: u32,
     channels: u16,
 ) -> Result<(), String> {
-    let mut anchor_instant: Option<Instant> = pending_audio.as_ref().map(|(_, start)| *start);
+    // Audio timeline anchor: instant of the first sample of the stream. Output
+    // blocks are emitted strictly on the monotonic clock cadence counted from
+    // this anchor, while the pipeline resamples the capture clock onto it.
+    let mut audio_anchor: Option<Instant> = None;
+    let mut cumulative_input_frames = 0_u64;
+    let mut emitted_frames = 0_u64;
+    let mut last_pts_ns: Option<i64> = None;
+    let mut encoded_buffers = 0_u64;
+    let mut mixed = reusable_audio_buffer(sample_rate, channels, 0);
+    liucast_log::debug!(
+        "app::record_live",
+        "audio worker started sample_rate={sample_rate} channels={channels} block_frames={}",
+        pipeline.block_frames()
+    );
     loop {
         if shared.stop.load(Ordering::Acquire) {
             break;
@@ -398,45 +947,112 @@ fn audio_worker(
             shared.error(message.clone());
             return Err(message);
         }
-        if anchor_instant.is_none() {
-            anchor_instant = Some(buffer_start);
-        }
         let frames = buffer.data.len() / (usize::from(channels) * 2);
         if frames == 0 {
             continue;
         }
-        mixer
+        pipeline
             .push_s16le(1, &buffer.data)
-            .map_err(|error| format!("audio mixer push: {error}"))?;
-        let mut mixed = mixer
-            .mix(frames)
-            .map_err(|error| format!("audio mixer mix: {error}"))?;
-        let anchor = anchor_instant.unwrap_or(buffer_start);
-        let buffer_pts_samples = mixed.pts.max(0) as u128;
-        let offset_ns =
-            buffer_pts_samples.saturating_mul(1_000_000_000) / u128::from(sample_rate.max(1));
-        let instant = anchor + Duration::from_nanos(offset_ns as u64);
-        let pts_ns = instant
+            .map_err(|error| format!("audio pipeline push: {error}"))?;
+        let anchor = *audio_anchor.get_or_insert(buffer_start);
+        let buffer_duration_ns =
+            (frames as u128 * 1_000_000_000 / u128::from(sample_rate.max(1))) as u64;
+        let buffer_end = buffer_start + Duration::from_nanos(buffer_duration_ns);
+        let capture_end_ns = buffer_end
+            .saturating_duration_since(anchor)
+            .as_nanos()
+            .min(i64::MAX as u128) as i64;
+        cumulative_input_frames = cumulative_input_frames.saturating_add(frames as u64);
+        pipeline.notify_capture_time(capture_end_ns, cumulative_input_frames);
+        let due_total = (capture_end_ns as u128 * u128::from(sample_rate) / 1_000_000_000) as u64;
+        let due = due_total.saturating_sub(emitted_frames);
+        if due == 0 {
+            continue;
+        }
+        let pts_base = anchor
             .saturating_duration_since(shared.origin)
             .as_nanos()
             .min(i64::MAX as u128) as i64;
-        mixed.pts = pts_ns;
-        mixed.timebase_num = TIMELINE_TIMEBASE_NUM;
-        mixed.timebase_den = TIMELINE_TIMEBASE_DEN;
-        if let Ok(mut metrics) = shared.metrics.lock() {
-            metrics.register(2, pts_ns, instant);
+        let pts_offset =
+            (emitted_frames as u128 * 1_000_000_000 / u128::from(sample_rate.max(1))) as i64;
+        let pts_ns = pts_base.saturating_add(pts_offset);
+        pipeline
+            .process_into(due as usize, &mut mixed, pts_ns)
+            .map_err(|error| format!("audio pipeline process: {error}"))?;
+        if let Some(last) = last_pts_ns {
+            let delta = pts_ns - last;
+            if delta <= 0 || delta > 1_000_000_000 {
+                liucast_log::warn!(
+                    "app::record_live",
+                    "audio PTS anomaly buffer={encoded_buffers} prev_pts_ns={last} pts_ns={pts_ns} delta_ns={delta}"
+                );
+            }
         }
+        last_pts_ns = Some(pts_ns);
+        let capture_instant = anchor
+            + Duration::from_nanos(
+                (emitted_frames as u128 * 1_000_000_000 / u128::from(sample_rate.max(1))) as u64,
+            );
+        if let Ok(mut metrics) = shared.metrics.lock() {
+            metrics.register(2, pts_ns, capture_instant);
+        }
+        emitted_frames = emitted_frames.saturating_add(due);
         match session.encode_audio(&mixed) {
             Ok(packets) => {
-                for packet in packets {
-                    broadcast(&shared.stream, &packet)?;
+                if encoded_buffers == 0 {
+                    liucast_log::info!(
+                        "app::record_live",
+                        "first audio encode: frames={} pts_ns={} packets={}",
+                        due,
+                        pts_ns,
+                        packets.len()
+                    );
                 }
+                for packet in packets {
+                    broadcast_all(&shared, &packet)?;
+                }
+                encoded_buffers += 1;
             }
             Err(error) => {
                 let message = format!("audio encode: {error}");
                 shared.error(message.clone());
                 return Err(message);
             }
+        }
+    }
+    let stats = pipeline.stats();
+    liucast_log::info!(
+        "app::record_live",
+        "audio pipeline stats: blocks={} frames={} dropped_samples={} underrun={} overrun={} drift_ppm={:.1} measured_ppm={:.1} step={:.6} peak={:.3} rms={:.3}",
+        stats.output_blocks,
+        stats.output_frames,
+        stats.mixer_dropped_samples,
+        stats.resampler_underrun_frames,
+        stats.resampler_overrun_frames,
+        stats.drift_correction_ppm,
+        stats.measured_clock_ppm,
+        stats.resample_step,
+        stats.last_peak,
+        stats.last_rms
+    );
+    liucast_log::debug!(
+        "app::record_live",
+        "audio worker stopping after {encoded_buffers} encoded buffer(s)"
+    );
+    match session.flush() {
+        Ok(packets) => {
+            let count = packets.len();
+            for packet in packets {
+                broadcast_all(&shared, &packet)?;
+            }
+            if count > 0 {
+                liucast_log::info!("app::record_live", "audio flush emitted {count} packet(s)");
+            }
+        }
+        Err(error) => {
+            let message = format!("audio flush: {error}");
+            shared.error(message.clone());
+            return Err(message);
         }
     }
     Ok(())
@@ -505,25 +1121,94 @@ fn gpu_busy_percent_max() -> Option<(f64, usize)> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn read_rss_kb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|value| value.parse::<u64>().ok());
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_rss_kb() -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_vram_used_bytes() -> Option<u64> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    let mut total = 0_u64;
+    let mut found = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("card") || name[4..].parse::<u32>().is_err() {
+            continue;
+        }
+        let path = entry.path().join("device/mem_info_vram_used");
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(value) = raw.trim().parse::<u64>() {
+                total = total.saturating_add(value);
+                found = true;
+            }
+        }
+    }
+    found.then_some(total)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_vram_used_bytes() -> Option<u64> {
+    None
+}
+
 struct ProcessSampler {
     last_wall: Instant,
+    last_memory: Instant,
     last_cpu: Option<f64>,
     next_sample: Instant,
     cpu_samples: Vec<f64>,
     gpu_samples: Vec<f64>,
+    rss_samples_kb: Vec<u64>,
+    vram_samples_bytes: Vec<u64>,
     gpu_count: usize,
 }
 
 impl ProcessSampler {
     fn new() -> Self {
         let now = Instant::now();
-        Self {
+        let mut sampler = Self {
             last_wall: now,
+            last_memory: now,
             last_cpu: process_cpu_seconds(),
             next_sample: now,
             cpu_samples: Vec::new(),
             gpu_samples: Vec::new(),
+            rss_samples_kb: Vec::new(),
+            vram_samples_bytes: Vec::new(),
             gpu_count: 0,
+        };
+        sampler.record_memory();
+        sampler
+    }
+
+    fn record_memory(&mut self) {
+        if let Some(rss) = read_rss_kb() {
+            if self.rss_samples_kb.last().copied() != Some(rss) || self.rss_samples_kb.is_empty() {
+                self.rss_samples_kb.push(rss);
+            }
+        }
+        if let Some(vram) = read_vram_used_bytes() {
+            if self.vram_samples_bytes.last().copied() != Some(vram)
+                || self.vram_samples_bytes.is_empty()
+            {
+                self.vram_samples_bytes.push(vram);
+            }
         }
     }
 
@@ -545,9 +1230,33 @@ impl ProcessSampler {
             self.gpu_samples.push(gpu_percent);
             self.gpu_count = cards;
         }
+        // Memory is sampled at 1 Hz rather than on every 100 ms tick to keep
+        // the /proc and /sys reads off the steady-state sampling path.
+        if now.duration_since(self.last_memory) >= Duration::from_secs(1) {
+            self.record_memory();
+            self.last_memory = now;
+        }
         self.last_wall = now;
         self.last_cpu = process_cpu_seconds();
         self.next_sample = now + Duration::from_millis(100);
+    }
+
+    fn memory_summary(&mut self) -> (u64, u64, u64, u64, u64, u64) {
+        self.record_memory();
+        let rss_summary = |samples: &[u64]| -> (u64, u64, u64) {
+            match (samples.first(), samples.last()) {
+                (Some(first), Some(last)) => {
+                    let peak = samples.iter().copied().max().unwrap_or(*first);
+                    (*first, peak, *last)
+                }
+                _ => (0, 0, 0),
+            }
+        };
+        let (rss_start, rss_peak, rss_end) = rss_summary(&self.rss_samples_kb);
+        let (vram_start, vram_peak, vram_end) = rss_summary(&self.vram_samples_bytes);
+        (
+            rss_start, rss_peak, rss_end, vram_start, vram_peak, vram_end,
+        )
     }
 
     fn cpu_summary(&self) -> (f64, f64) {
@@ -596,13 +1305,37 @@ impl RecordLiveHandle {
         let join = thread::Builder::new()
             .name("liucast-record-live".into())
             .spawn(move || {
+                liucast_log::info!(
+                    "app::record_live",
+                    "background pipeline starting output={}",
+                    thread_output.display()
+                );
                 let result = run_pipeline(&options, &thread_output, &thread_cancel);
                 match result {
-                    Err(_) if thread_cancel.load(Ordering::Acquire) => Ok(format!(
-                        "grabacion cancelada antes de completar: {}",
-                        thread_output.display()
-                    )),
-                    other => other,
+                    Err(_) if thread_cancel.load(Ordering::Acquire) => {
+                        liucast_log::info!(
+                            "app::record_live",
+                            "background pipeline cancelled output={}",
+                            thread_output.display()
+                        );
+                        Ok(format!(
+                            "grabacion cancelada antes de completar: {}",
+                            thread_output.display()
+                        ))
+                    }
+                    other => {
+                        match &other {
+                            Ok(message) => liucast_log::info!(
+                                "app::record_live",
+                                "background pipeline finished ok: {message}"
+                            ),
+                            Err(error) => liucast_log::error!(
+                                "app::record_live",
+                                "background pipeline failed: {error}"
+                            ),
+                        }
+                        other
+                    }
                 }
             })
             .map_err(|error| format!("spawn recorder thread: {error}"))?;
@@ -636,56 +1369,300 @@ impl RecordLiveHandle {
     }
 }
 
+struct MkvValidation {
+    bytes_len: usize,
+    blocks: usize,
+    video_blocks: usize,
+    audio_blocks: usize,
+    keyframes: usize,
+    first_video_ms: u64,
+    first_audio_ms: u64,
+    last_video_ms: u64,
+    last_audio_ms: u64,
+}
+
+impl MkvValidation {
+    fn av_first_offset_ms(&self) -> i64 {
+        self.first_video_ms as i64 - self.first_audio_ms as i64
+    }
+
+    fn av_last_offset_ms(&self) -> i64 {
+        self.last_video_ms as i64 - self.last_audio_ms as i64
+    }
+
+    /// Drift between the first and last video/audio offsets. A value above
+    /// 100 ms (~3 frames at 30 fps) means the two clocks are walking apart.
+    fn av_drift_ms(&self) -> i64 {
+        self.av_last_offset_ms() - self.av_first_offset_ms()
+    }
+}
+
+/// Validates one recorded MKV: track layout, codec private data, monotonic
+/// timestamps, packet accounting and accumulated A/V drift.
+fn validate_recorded_mkv(
+    path: &Path,
+    expected_video_private: &[u8],
+    audio_codec: AudioCodec,
+    expected_audio_private: &[u8],
+    expected_packets_sent: u64,
+) -> Result<MkvValidation, String> {
+    let bytes =
+        std::fs::read(path).map_err(|error| format!("read output {}: {error}", path.display()))?;
+    let parsed = parse_mkv(&bytes).map_err(|error| format!("parse output MKV: {error}"))?;
+    if parsed.tracks.len() != 2 {
+        return Err(format!(
+            "record-live expected 2 MKV tracks, got {}",
+            parsed.tracks.len()
+        ));
+    }
+    let video_track = parsed
+        .tracks
+        .iter()
+        .find(|track| track.id == 1)
+        .ok_or_else(|| "record-live MKV is missing video track 1".to_string())?;
+    let audio_track = parsed
+        .tracks
+        .iter()
+        .find(|track| track.id == 2)
+        .ok_or_else(|| "record-live MKV is missing audio track 2".to_string())?;
+    if video_track.codec_id != "V_MPEG4/ISO/AVC"
+        || video_track.codec_private != expected_video_private
+    {
+        return Err("record-live MKV video track does not match H.264 avcC".into());
+    }
+    if audio_codec == AudioCodec::PcmS16Le {
+        if audio_track.codec_id != "A_PCM/INT/LIT" || audio_track.codec_private != Vec::<u8>::new()
+        {
+            return Err("record-live MKV audio track is not PCM S16_LE".into());
+        }
+    } else if audio_track.codec_id != "A_AAC" || audio_track.codec_private != expected_audio_private
+    {
+        return Err(format!(
+            "record-live MKV audio track does not match {} codec private data",
+            Codec::Audio(audio_codec).name()
+        ));
+    }
+    let video_blocks: Vec<_> = parsed.blocks.iter().filter(|b| b.track_id == 1).collect();
+    let audio_blocks: Vec<_> = parsed.blocks.iter().filter(|b| b.track_id == 2).collect();
+    if video_blocks.is_empty() || audio_blocks.is_empty() {
+        return Err(format!(
+            "record-live MKV has no media blocks (video={}, audio={})",
+            video_blocks.len(),
+            audio_blocks.len()
+        ));
+    }
+    let keyframes = video_blocks.iter().filter(|block| block.keyframe).count();
+    if keyframes == 0 {
+        return Err("record-live MKV has no H.264 keyframes".into());
+    }
+    for blocks in [&video_blocks, &audio_blocks] {
+        for pair in blocks.windows(2) {
+            if pair[1].timestamp_ms < pair[0].timestamp_ms {
+                return Err("record-live MKV timestamps are not monotonic".into());
+            }
+        }
+    }
+    if parsed.blocks.len() as u64 != expected_packets_sent {
+        return Err(format!(
+            "liucast-stream sent {expected_packets_sent} packets but MKV contains {} blocks",
+            parsed.blocks.len()
+        ));
+    }
+    let validation = MkvValidation {
+        bytes_len: bytes.len(),
+        blocks: parsed.blocks.len(),
+        video_blocks: video_blocks.len(),
+        audio_blocks: audio_blocks.len(),
+        keyframes,
+        first_video_ms: video_blocks[0].timestamp_ms,
+        first_audio_ms: audio_blocks[0].timestamp_ms,
+        last_video_ms: video_blocks[video_blocks.len() - 1].timestamp_ms,
+        last_audio_ms: audio_blocks[audio_blocks.len() - 1].timestamp_ms,
+    };
+    if validation.av_first_offset_ms().unsigned_abs() > 2_000 {
+        return Err(format!(
+            "video/audio start offset {} ms exceeds sync bound",
+            validation.av_first_offset_ms()
+        ));
+    }
+    if validation.av_drift_ms().unsigned_abs() > 100 {
+        return Err(format!(
+            "video/audio drift {} ms exceeds 100 ms bound (first_offset={} ms last_offset={} ms)",
+            validation.av_drift_ms(),
+            validation.av_first_offset_ms(),
+            validation.av_last_offset_ms()
+        ));
+    }
+    Ok(validation)
+}
+
 fn run_pipeline(
     options: &RecordLiveOptions,
-    output: &PathBuf,
+    output: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
-    let expected_output = output.clone();
+    let started = Instant::now();
+    let expected_output = output.to_path_buf();
+    let graph_gate = pipeline_graph_gate(options)?;
+    if !graph_gate.record_active {
+        let reason = graph_gate
+            .record_reason
+            .map(DegradeReason::label_es)
+            .unwrap_or("SIN RAMA");
+        return Err(format!(
+            "grafo: la rama de grabacion 16:9 (nodo {GRAPH_RECORD_NODE}) no esta activa: {reason}"
+        ));
+    }
+    let mut portrait_enabled = options.dual_output.is_some();
+    if portrait_enabled && !graph_gate.portrait_active {
+        let reason = graph_gate
+            .portrait_reason
+            .map(DegradeReason::label_es)
+            .unwrap_or("SIN RAMA");
+        liucast_log::warn!(
+            "app::record_live",
+            "grafo: rama 9:16 (nodo {GRAPH_PORTRAIT_NODE}) inactiva: {reason}; se graba solo 16:9"
+        );
+        portrait_enabled = false;
+    }
+    liucast_log::info!(
+        "app::record_live",
+        "grafo compilado: ramas_activas={} ramas={} nodos_inactivos={}",
+        graph_gate.plan.active_order.len(),
+        graph_gate.plan.branches.len(),
+        graph_gate.plan.inactive.len()
+    );
 
     let capture_registry = CaptureRegistry::platform();
     let video_kind = choose_video_backend(&capture_registry, &options.video_source)?;
+    let audio_kind = if options.audio_capture == "synthetic" {
+        CaptureBackendKind::Synthetic
+    } else {
+        CaptureBackendKind::Alsa
+    };
+    liucast_log::info!(
+        "app::record_live",
+        "pipeline start output={} capture={:?} audio_capture={:?} dual_output={:?} requested_size={}x{}@{} bitrate={}kbps keyframe={} audio={}Hz/{}ch duration_ms={}",
+        output.display(),
+        video_kind,
+        audio_kind,
+        options.dual_output.as_ref().map(|path| path.display().to_string()),
+        options.width,
+        options.height,
+        options.fps,
+        options.bitrate_kbps,
+        options.keyframe_interval,
+        options.sample_rate,
+        options.channels,
+        options.duration.as_millis()
+    );
     let mut video_settings = VideoCaptureSettings::new(options.width, options.height, options.fps);
     if let Some(target) = &options.pipewire_target {
         video_settings.source = Some(target.clone());
     }
-    let mut video_source = capture_registry
+    let opened_video = capture_registry
         .open_video(video_kind, &video_settings)
-        .map_err(|error| format!("open {video_kind:?} video capture: {error}"))?;
+        .map_err(|error| {
+            liucast_log::error!(
+                "app::record_live",
+                "open {video_kind:?} video capture failed: {error}"
+            );
+            format!("open {video_kind:?} video capture: {error}")
+        })?;
+    let mut video_source: Box<dyn VideoCaptureSource> =
+        if video_kind == CaptureBackendKind::Synthetic {
+            Box::new(PacedVideoSource::new(opened_video, options.fps))
+        } else {
+            opened_video
+        };
+    liucast_log::info!(
+        "app::record_live",
+        "video capture opened: backend={} kind={:?}",
+        video_source.info().name,
+        video_kind
+    );
 
-    let audio_kind = CaptureBackendKind::Alsa;
     let mut audio_settings = AudioCaptureSettings::new(options.sample_rate, options.channels);
     if let Some(device) = &options.audio_device {
         audio_settings.device = Some(device.clone());
     }
-    let mut audio_source = capture_registry
+    let opened_audio = capture_registry
         .open_audio(audio_kind, &audio_settings)
-        .map_err(|error| format!("open ALSA audio capture: {error}"))?;
+        .map_err(|error| {
+            liucast_log::error!(
+                "app::record_live",
+                "open {audio_kind:?} audio capture failed: {error}"
+            );
+            format!("open {audio_kind:?} audio capture: {error}")
+        })?;
+    let mut audio_source: Box<dyn AudioCaptureSource> =
+        if audio_kind == CaptureBackendKind::Synthetic {
+            Box::new(PacedAudioSource::new(
+                opened_audio,
+                Duration::from_millis(20),
+            ))
+        } else {
+            opened_audio
+        };
+    liucast_log::debug!(
+        "app::record_live",
+        "audio capture opened: backend={} kind={:?}",
+        audio_source.info().name,
+        audio_kind
+    );
 
     // Fetch the first real frame to learn negotiated dimensions/format.
     let first_deadline = Instant::now() + Duration::from_secs(10);
     let first_frame = loop {
         if Instant::now() >= first_deadline {
+            liucast_log::error!(
+                "app::record_live",
+                "video capture startup timed out after 10 s"
+            );
             return Err("video capture startup timed out".into());
         }
         if cancel.load(Ordering::Acquire) {
+            liucast_log::info!(
+                "app::record_live",
+                "cancelled while waiting for first video frame"
+            );
             return Err("cancelled before first video frame".into());
         }
         match video_source.next_frame() {
             Ok(frame) => break frame,
             Err(CaptureError::Timeout) => continue,
-            Err(error) => return Err(format!("first video frame failed: {error}")),
+            Err(error) => {
+                liucast_log::error!("app::record_live", "first video frame failed: {error}");
+                return Err(format!("first video frame failed: {error}"));
+            }
         }
     };
     let first_instant = video_source
         .last_frame_instant()
         .unwrap_or_else(Instant::now);
+    liucast_log::info!(
+        "app::record_live",
+        "first video frame {}x{} format={:?} stride={} bytes={}",
+        first_frame.width,
+        first_frame.height,
+        first_frame.format,
+        first_frame.stride,
+        first_frame.data.len()
+    );
     let first_audio_deadline = Instant::now() + Duration::from_secs(10);
     let first_audio = loop {
         if Instant::now() >= first_audio_deadline {
+            liucast_log::error!(
+                "app::record_live",
+                "audio capture startup timed out after 10 s"
+            );
             return Err("audio capture startup timed out".into());
         }
         if cancel.load(Ordering::Acquire) {
+            liucast_log::info!(
+                "app::record_live",
+                "cancelled while waiting for first audio buffer"
+            );
             return Err("cancelled before first audio buffer".into());
         }
         match audio_source.next_buffer() {
@@ -696,9 +1673,20 @@ fn run_pipeline(
                 break (buffer, start);
             }
             Err(CaptureError::Timeout) => continue,
-            Err(error) => return Err(format!("first audio buffer failed: {error}")),
+            Err(error) => {
+                liucast_log::error!("app::record_live", "first audio buffer failed: {error}");
+                return Err(format!("first audio buffer failed: {error}"));
+            }
         }
     };
+    liucast_log::info!(
+        "app::record_live",
+        "first audio buffer bytes={} rate={} channels={} format={:?}",
+        first_audio.0.data.len(),
+        first_audio.0.sample_rate,
+        first_audio.0.channels,
+        first_audio.0.format
+    );
     // Anchor the shared timeline at the earliest captured media instant so the
     // segment starts near 0 ms instead of the portal permission setup delay.
     let origin = first_instant.min(first_audio.1);
@@ -727,6 +1715,11 @@ fn run_pipeline(
         None => VaapiBackend::new(),
     };
     if vaapi.info().availability != Availability::Live {
+        liucast_log::error!(
+            "app::record_live",
+            "VA-API encoder is not live: {}",
+            vaapi.info().reason
+        );
         return Err(format!(
             "VA-API encoder is not live: {}",
             vaapi.info().reason
@@ -737,9 +1730,45 @@ fn run_pipeline(
         .as_ref()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "auto".into());
-    let mut video_session = vaapi
-        .open(&video_encoder_settings)
-        .map_err(|error| format!("open VA-API H.264 session: {error}"))?;
+    let mut video_session = vaapi.open(&video_encoder_settings).map_err(|error| {
+        liucast_log::error!(
+            "app::record_live",
+            "open VA-API H.264 session failed: {error}"
+        );
+        format!("open VA-API H.264 session: {error}")
+    })?;
+    liucast_log::info!(
+        "app::record_live",
+        "video encoder session opened: VA-API device={device_label} {}x{}@{} bitrate={}kbps keyframe={}",
+        width,
+        height,
+        options.fps,
+        options.bitrate_kbps,
+        options.keyframe_interval
+    );
+
+    // Optional 9:16 lane: a second VA-API session encodes a portrait canvas
+    // composed from the same captured frames. Both outputs write to independent
+    // `MultiStream` queues and MKV recorders, so a stall in one never blocks
+    // the other. Any failure opening this lane degrades to 16:9-only instead of
+    // aborting the recording.
+    //
+    // TODO(opt-hw): the portrait crop/scale/NV12 path is CPU-only today; share
+    // one GPU/DMA-BUF upload between the 16:9 and 9:16 encoders.
+    let mut portrait_setup = if portrait_enabled {
+        match open_portrait_setup(options, &vaapi, &device_label) {
+            Ok(setup) => Some(setup),
+            Err(error) => {
+                liucast_log::warn!(
+                    "app::record_live",
+                    "9:16 lane disabled after setup failure: {error}"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let first_video_pts_ns = first_instant
         .saturating_duration_since(origin)
@@ -754,12 +1783,33 @@ fn run_pipeline(
         .encode_video(&first_frame)
         .map_err(|error| format!("VA-API encode first frame: {error}"))?;
 
-    let audio_params =
-        AudioParameters::new(AudioCodec::PcmS16Le, options.sample_rate, options.channels);
+    let first_portrait_packets = match portrait_setup.as_mut() {
+        Some(setup) => match encode_first_portrait_frame(setup, &first_frame, first_video_pts_ns) {
+            Ok(packets) => packets,
+            Err(error) => {
+                liucast_log::warn!(
+                    "app::record_live",
+                    "9:16 lane disabled after first-frame failure: {error}"
+                );
+                portrait_setup = None;
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+
+    let mut audio_params =
+        AudioParameters::new(options.audio_codec, options.sample_rate, options.channels);
+    audio_params.bitrate_bps = options.audio_bitrate_bps;
     let audio_encoder_settings = EncoderSettings::new(None, Some(audio_params.clone()));
     let audio_session = SoftwareBackend
         .open(&audio_encoder_settings)
-        .map_err(|error| format!("open PCM audio session: {error}"))?;
+        .map_err(|error| {
+            format!(
+                "open {} audio session: {error}",
+                Codec::Audio(options.audio_codec).name()
+            )
+        })?;
 
     let mut video_config = CodecConfig::video(video_params.clone()).map_err(|e| e.to_string())?;
     if let Some(keyframe) = first_packets.iter().find(|packet| packet.keyframe) {
@@ -768,29 +1818,108 @@ fn run_pipeline(
                 .map_err(|error| error.to_string())?;
     }
     let audio_config = CodecConfig::audio(audio_params.clone()).map_err(|e| e.to_string())?;
+    let portrait_config = match portrait_setup.as_ref() {
+        Some(setup) => {
+            let mut config = CodecConfig::video(setup.params.clone()).map_err(|e| e.to_string())?;
+            if let Some(keyframe) = first_portrait_packets.iter().find(|packet| packet.keyframe) {
+                config = liucast_codec::video::h264_config_from_keyframe(
+                    setup.params.clone(),
+                    &keyframe.data,
+                )
+                .map_err(|error| error.to_string())?;
+            }
+            Some(config)
+        }
+        None => None,
+    };
     let mut recorder = PacketRecorder::new(EncodedRecordingConfig {
-        output_path: output.clone(),
+        output_path: output.to_path_buf(),
         container: RecordingContainer::Mkv,
         tracks: vec![
             TrackSpec::new(1, video_config.clone()).named("video"),
-            TrackSpec::new(2, audio_config).named("audio"),
+            TrackSpec::new(2, audio_config.clone()).named("audio"),
         ],
     });
-    recorder
-        .start()
-        .map_err(|error| format!("start MKV recorder {}: {error}", output.display()))?;
+    recorder.start().map_err(|error| {
+        liucast_log::error!(
+            "app::record_live",
+            "start MKV recorder {} failed: {error}",
+            output.display()
+        );
+        format!("start MKV recorder {}: {error}", output.display())
+    })?;
+    liucast_log::info!(
+        "app::record_live",
+        "MKV recorder started path={} tracks=2 (video H.264 avcC={} bytes, audio {} {}Hz/{}ch private={} bytes)",
+        output.display(),
+        video_config.codec_private.len(),
+        Codec::Audio(options.audio_codec).name(),
+        options.sample_rate,
+        options.channels,
+        audio_config.codec_private.len()
+    );
     let recorder = Arc::new(Mutex::new(recorder));
     let metrics = Arc::new(Mutex::new(PipelineMetrics::default()));
 
+    // Independent recorder for the optional 9:16 canvas. Its own queue means
+    // a slow portrait write never stalls the landscape MKV and vice versa.
+    let portrait_path = portrait_setup.as_ref().map(|setup| setup.path.clone());
+    let (portrait_recorder, portrait_metrics) = match (&portrait_path, &portrait_config) {
+        (Some(dual_path), Some(dual_config)) => {
+            let mut dual_recorder = PacketRecorder::new(EncodedRecordingConfig {
+                output_path: dual_path.clone(),
+                container: RecordingContainer::Mkv,
+                tracks: vec![
+                    TrackSpec::new(1, dual_config.clone()).named("video"),
+                    TrackSpec::new(2, audio_config.clone()).named("audio"),
+                ],
+            });
+            match dual_recorder.start() {
+                Ok(()) => {
+                    liucast_log::info!(
+                        "app::record_live",
+                        "portrait MKV recorder started path={} tracks=2 (video H.264 avcC={} bytes, audio private={} bytes)",
+                        dual_path.display(),
+                        dual_config.codec_private.len(),
+                        audio_config.codec_private.len()
+                    );
+                    (
+                        Some(Arc::new(Mutex::new(dual_recorder))),
+                        Some(Arc::new(Mutex::new(PipelineMetrics::default()))),
+                    )
+                }
+                Err(error) => {
+                    liucast_log::warn!(
+                        "app::record_live",
+                        "9:16 lane disabled: start portrait MKV recorder {} failed: {error}",
+                        dual_path.display()
+                    );
+                    portrait_setup = None;
+                    (None, None)
+                }
+            }
+        }
+        _ => (None, None),
+    };
+
+    let audio_output_bitrate = if options.audio_codec == AudioCodec::PcmS16Le {
+        options.sample_rate * u32::from(options.channels) * 16
+    } else {
+        options.audio_bitrate_bps
+    };
     let mut output_config =
         OutputConfig::new(1, "local-mkv", Canvas::new(width, height, options.fps));
     output_config.destination = output.display().to_string();
     output_config.transport = TransportKind::File;
     output_config.video_codec = Codec::Video(VideoCodec::H264);
-    output_config.audio_codec = Codec::Audio(AudioCodec::PcmS16Le);
+    output_config.audio_codec = Codec::Audio(options.audio_codec);
     output_config.video_bitrate_kbps = options.bitrate_kbps;
-    output_config.audio_bitrate_bps = options.sample_rate * u32::from(options.channels) * 16;
+    output_config.audio_bitrate_bps = audio_output_bitrate;
     output_config.queue_capacity = options.queue_capacity;
+    // Local MKV recordings use DropNewest: the file sink must never diverge
+    // from the recorded block count (`validate_recorded_mkv` asserts it). The
+    // bounded DropOldest + keyframe/IDR resync policy is reserved for external
+    // outputs (`BranchDropPolicy::DropOldestResyncKeyframe` in liucast-graph).
     output_config.drop_policy = DropPolicy::DropNewest;
     let stream = MultiStream::start(vec![(
         output_config,
@@ -799,9 +1928,11 @@ fn run_pipeline(
             metrics: Arc::clone(&metrics),
         }),
     )])
-    .map_err(|error| format!("start liucast-stream: {error}"))?;
+    .map_err(|error| {
+        liucast_log::error!("app::record_live", "start liucast-stream failed: {error}");
+        format!("start liucast-stream: {error}")
+    })?;
     let stream = Arc::new(Mutex::new(stream));
-
     if let Ok(mut guard) = metrics.lock() {
         guard.register(1, first_video_pts_ns, first_instant);
     }
@@ -809,23 +1940,125 @@ fn run_pipeline(
         broadcast(&stream, packet)?;
     }
 
+    let portrait_stream = match (
+        &portrait_path,
+        &portrait_recorder,
+        &portrait_metrics,
+        portrait_setup
+            .as_ref()
+            .map(|setup| (setup.width, setup.height)),
+    ) {
+        (Some(dual_path), Some(dual_recorder), Some(dual_metrics), Some((dual_w, dual_h))) => {
+            let mut dual_config = OutputConfig::new(
+                2,
+                "local-mkv-portrait",
+                Canvas::new(dual_w, dual_h, options.fps),
+            );
+            dual_config.destination = dual_path.display().to_string();
+            dual_config.transport = TransportKind::File;
+            dual_config.video_codec = Codec::Video(VideoCodec::H264);
+            dual_config.audio_codec = Codec::Audio(options.audio_codec);
+            dual_config.video_bitrate_kbps = options.dual_bitrate_kbps;
+            dual_config.audio_bitrate_bps = audio_output_bitrate;
+            dual_config.queue_capacity = options.queue_capacity;
+            // Same local-recording policy as the 16:9 lane: keep the file
+            // sink in lockstep with the recorded blocks (DropNewest).
+            dual_config.drop_policy = DropPolicy::DropNewest;
+            match MultiStream::start(vec![(
+                dual_config,
+                Box::new(FilePacketSink {
+                    recorder: Arc::clone(dual_recorder),
+                    metrics: Arc::clone(dual_metrics),
+                }),
+            )]) {
+                Ok(dual_stream) => {
+                    let dual_stream = Arc::new(Mutex::new(dual_stream));
+                    if let Ok(mut guard) = dual_metrics.lock() {
+                        guard.register(1, first_video_pts_ns, first_instant);
+                    }
+                    let mut degraded = false;
+                    for packet in &first_portrait_packets {
+                        if let Err(error) = broadcast(&dual_stream, packet) {
+                            liucast_log::warn!(
+                                "app::record_live",
+                                "9:16 lane disabled: portrait broadcast failed: {error}"
+                            );
+                            degraded = true;
+                            break;
+                        }
+                    }
+                    if degraded {
+                        portrait_setup = None;
+                        None
+                    } else {
+                        Some(dual_stream)
+                    }
+                }
+                Err(error) => {
+                    liucast_log::warn!(
+                        "app::record_live",
+                        "9:16 lane disabled: start portrait liucast-stream failed: {error}"
+                    );
+                    portrait_setup = None;
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    liucast_log::info!(
+        "app::record_live",
+        "pipeline threads starting: first_video_packets={} first_portrait_packets={} dual_output={:?} origin_offset_video_us={} origin_offset_audio_us={}",
+        first_packets.len(),
+        first_portrait_packets.len(),
+        portrait_path.as_ref().map(|path| path.display().to_string()),
+        first_instant.saturating_duration_since(origin).as_micros(),
+        first_audio.1.saturating_duration_since(origin).as_micros()
+    );
+
     let stop = Arc::new(AtomicBool::new(false));
     let error_slot = Arc::new(Mutex::new(None));
-    let mut mixer = AudioMixer::new(options.sample_rate, options.channels)
-        .map_err(|error| format!("audio mixer: {error}"))?;
-    mixer
+    let portrait_error_slot = Arc::new(Mutex::new(None));
+    let first_audio_frames = first_audio.0.data.len() / (usize::from(options.channels) * 2);
+    let block_frames = first_audio_frames.max(16);
+    let mut pipeline = AudioPipeline::new(AudioPipelineConfig {
+        sample_rate: options.sample_rate,
+        channels: options.channels,
+        block_frames,
+        ring_capacity_frames: block_frames.saturating_mul(8).max(4_800),
+        max_drift_ppm: 1_500.0,
+        dsp: DspSettings::default(),
+        sidechain_source: None,
+        clock_source: Some(1),
+    })
+    .map_err(|error| format!("audio pipeline: {error}"))?;
+    pipeline
         .add_source(1, 1.0, false)
-        .map_err(|error| format!("audio mixer source: {error}"))?;
+        .map_err(|error| format!("audio pipeline source: {error}"))?;
 
     let video_handle = {
         let stop = Arc::clone(&stop);
         let error_slot = Arc::clone(&error_slot);
+        let portrait_error = Arc::clone(&portrait_error_slot);
         let shared = WorkerShared {
             stream: Arc::clone(&stream),
+            portrait_stream: portrait_stream.clone(),
             metrics: Arc::clone(&metrics),
             stop: Arc::clone(&stop),
             error_slot: Arc::clone(&error_slot),
+            portrait_error: Arc::clone(&portrait_error),
             origin,
+        };
+        let portrait_lane = match (portrait_setup.take(), &portrait_stream, &portrait_metrics) {
+            (Some(setup), Some(_), Some(dual_metrics)) => Some(PortraitVideoLane {
+                session: setup.session,
+                compositor: setup.compositor,
+                nv12: setup.nv12,
+                metrics: Arc::clone(dual_metrics),
+                width: setup.width,
+                height: setup.height,
+            }),
+            _ => None,
         };
         let fps = options.fps;
         let period_ns = 1_000_000_000_u64 / u64::from(fps.max(1));
@@ -833,7 +2066,14 @@ fn run_pipeline(
         thread::Builder::new()
             .name("liucast-record-video".into())
             .spawn(move || {
-                let result = video_worker(video_source, video_session, initial_due_ns, shared, fps);
+                let result = video_worker(
+                    video_source,
+                    video_session,
+                    portrait_lane,
+                    initial_due_ns,
+                    shared,
+                    fps,
+                );
                 if let Err(error) = &result {
                     record_error(&error_slot, &stop, error.clone());
                 }
@@ -844,11 +2084,14 @@ fn run_pipeline(
     let audio_handle = {
         let stop = Arc::clone(&stop);
         let error_slot = Arc::clone(&error_slot);
+        let portrait_error = Arc::clone(&portrait_error_slot);
         let shared = WorkerShared {
             stream: Arc::clone(&stream),
+            portrait_stream: portrait_stream.clone(),
             metrics: Arc::clone(&metrics),
             stop: Arc::clone(&stop),
             error_slot: Arc::clone(&error_slot),
+            portrait_error: Arc::clone(&portrait_error),
             origin,
         };
         let sample_rate = options.sample_rate;
@@ -859,7 +2102,7 @@ fn run_pipeline(
             .spawn(move || {
                 let result = audio_worker(
                     audio_source,
-                    mixer,
+                    pipeline,
                     audio_session,
                     pending_audio,
                     shared,
@@ -882,6 +2125,16 @@ fn run_pipeline(
     {
         thread::sleep(Duration::from_millis(10));
         sampler.sample();
+    }
+    if cancel.load(Ordering::Acquire) {
+        liucast_log::info!("app::record_live", "pipeline stop requested: cancel");
+    } else if stop.load(Ordering::Acquire) {
+        liucast_log::warn!("app::record_live", "pipeline stop requested: worker error");
+    } else {
+        liucast_log::info!(
+            "app::record_live",
+            "pipeline stop requested: duration elapsed"
+        );
     }
     stop.store(true, Ordering::Release);
 
@@ -911,81 +2164,139 @@ fn run_pipeline(
         .into_inner()
         .map_err(|_| "liucast-stream mutex poisoned".to_string())?;
     let stats = stream.stop();
+    let portrait_stats = match portrait_stream {
+        Some(portrait_stream) => {
+            let stopped = Arc::try_unwrap(portrait_stream)
+                .map_err(|_| "portrait stream still has worker references".to_string())?
+                .into_inner()
+                .map_err(|_| "portrait stream mutex poisoned".to_string())?;
+            Some(stopped.stop())
+        }
+        None => None,
+    };
+    liucast_log::info!(
+        "app::record_live",
+        "workers joined: video/audio stopped, stream stopped (recorders pending flush)"
+    );
     let summary = recorder
         .lock()
         .map_err(|_| "recorder mutex poisoned".to_string())?
         .finish()
         .map_err(|error| format!("finish MKV: {error}"))?;
+    liucast_log::info!(
+        "app::record_live",
+        "recorder finished: bytes={} duration={:?}",
+        summary.bytes_written,
+        summary.duration
+    );
+    let portrait_summary = match &portrait_recorder {
+        Some(recorder) => match recorder.lock() {
+            Ok(mut recorder) => match recorder.finish() {
+                Ok(summary) => {
+                    liucast_log::info!(
+                        "app::record_live",
+                        "portrait recorder finished: bytes={} duration={:?}",
+                        summary.bytes_written,
+                        summary.duration
+                    );
+                    Some(summary)
+                }
+                Err(error) => {
+                    liucast_log::warn!(
+                        "app::record_live",
+                        "9:16 lane degraded: finish portrait MKV failed: {error}"
+                    );
+                    None
+                }
+            },
+            Err(_) => {
+                liucast_log::warn!(
+                    "app::record_live",
+                    "9:16 lane degraded: portrait recorder mutex poisoned"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    if let Some(output_stats) = stats.first() {
+        liucast_log::info!(
+            "app::record_live",
+            "stream stats: packets_sent={} bytes_sent={} packets_dropped={} drop_reasons={{queue_full={},awaiting_keyframe={},sink_failed={},output_closed={},synthetic_blocked={}}} resyncs={} reconnects={} awaiting_keyframe={} bitrate_bps={}",
+            output_stats.packets_sent,
+            output_stats.bytes_sent,
+            output_stats.packets_dropped,
+            output_stats.drop_reasons.queue_full,
+            output_stats.drop_reasons.awaiting_keyframe,
+            output_stats.drop_reasons.sink_failed,
+            output_stats.drop_reasons.output_closed,
+            output_stats.drop_reasons.synthetic_blocked,
+            output_stats.resyncs,
+            output_stats.reconnects,
+            output_stats.awaiting_keyframe,
+            output_stats.bitrate_bps
+        );
+    }
+    if let Some(portrait_stats) = portrait_stats.as_ref().and_then(|stats| stats.first()) {
+        liucast_log::info!(
+            "app::record_live",
+            "portrait stream stats: packets_sent={} bytes_sent={} packets_dropped={} drop_reasons={{queue_full={},awaiting_keyframe={},sink_failed={},output_closed={},synthetic_blocked={}}} resyncs={} reconnects={}",
+            portrait_stats.packets_sent,
+            portrait_stats.bytes_sent,
+            portrait_stats.packets_dropped,
+            portrait_stats.drop_reasons.queue_full,
+            portrait_stats.drop_reasons.awaiting_keyframe,
+            portrait_stats.drop_reasons.sink_failed,
+            portrait_stats.drop_reasons.output_closed,
+            portrait_stats.drop_reasons.synthetic_blocked,
+            portrait_stats.resyncs,
+            portrait_stats.reconnects
+        );
+    }
     if let Some(error) = worker_errors.first() {
         return Err(format!("recording worker failed: {error}"));
     }
 
-    let bytes = std::fs::read(output)
-        .map_err(|error| format!("read output {}: {error}", output.display()))?;
-    let parsed = parse_mkv(&bytes).map_err(|error| format!("parse output MKV: {error}"))?;
-    if parsed.tracks.len() != 2 {
-        return Err(format!(
-            "record-live expected 2 MKV tracks, got {}",
-            parsed.tracks.len()
-        ));
-    }
-    let video_track = parsed
-        .tracks
-        .iter()
-        .find(|track| track.id == 1)
-        .ok_or_else(|| "record-live MKV is missing video track 1".to_string())?;
-    let audio_track = parsed
-        .tracks
-        .iter()
-        .find(|track| track.id == 2)
-        .ok_or_else(|| "record-live MKV is missing audio track 2".to_string())?;
-    if video_track.codec_id != "V_MPEG4/ISO/AVC"
-        || video_track.codec_private != video_config.codec_private
-    {
-        return Err("record-live MKV video track does not match H.264 avcC".into());
-    }
-    if audio_track.codec_id != "A_PCM/INT/LIT" || audio_track.codec_private != Vec::<u8>::new() {
-        return Err("record-live MKV audio track is not PCM S16_LE".into());
-    }
-    let video_blocks: Vec<_> = parsed.blocks.iter().filter(|b| b.track_id == 1).collect();
-    let audio_blocks: Vec<_> = parsed.blocks.iter().filter(|b| b.track_id == 2).collect();
-    if video_blocks.is_empty() || audio_blocks.is_empty() {
-        return Err(format!(
-            "record-live MKV has no media blocks (video={}, audio={})",
-            video_blocks.len(),
-            audio_blocks.len()
-        ));
-    }
-    let keyframes = video_blocks.iter().filter(|block| block.keyframe).count();
-    if keyframes == 0 {
-        return Err("record-live MKV has no H.264 keyframes".into());
-    }
-    for blocks in [&video_blocks, &audio_blocks] {
-        for pair in blocks.windows(2) {
-            if pair[1].timestamp_ms < pair[0].timestamp_ms {
-                return Err("record-live MKV timestamps are not monotonic".into());
-            }
-        }
-    }
     let output_stats = stats
         .first()
         .ok_or_else(|| "liucast-stream returned no output stats".to_string())?;
-    if parsed.blocks.len() as u64 != output_stats.packets_sent {
-        return Err(format!(
-            "liucast-stream sent {} packets but MKV contains {} blocks",
-            output_stats.packets_sent,
-            parsed.blocks.len()
-        ));
+    let validation = validate_recorded_mkv(
+        &expected_output,
+        &video_config.codec_private,
+        options.audio_codec,
+        &audio_config.codec_private,
+        output_stats.packets_sent,
+    )?;
+    let av_offset_ms = validation.av_first_offset_ms();
+    let av_last_offset_ms = validation.av_last_offset_ms();
+    let av_drift_ms = validation.av_drift_ms();
+    let bytes_len = validation.bytes_len;
+    let video_blocks = validation.video_blocks;
+    let audio_blocks = validation.audio_blocks;
+    let keyframes = validation.keyframes;
+    let mut portrait_validation = None;
+    if let (Some(dual_path), Some(dual_config), Some(dual_stats)) = (
+        portrait_path.as_ref(),
+        portrait_config.as_ref(),
+        portrait_stats.as_ref().and_then(|stats| stats.first()),
+    ) {
+        match validate_recorded_mkv(
+            dual_path,
+            &dual_config.codec_private,
+            options.audio_codec,
+            &audio_config.codec_private,
+            dual_stats.packets_sent,
+        ) {
+            Ok(dual) => portrait_validation = Some(dual),
+            Err(error) => {
+                liucast_log::warn!(
+                    "app::record_live",
+                    "9:16 lane degraded: portrait MKV {} validation failed: {error}",
+                    dual_path.display()
+                );
+            }
+        }
     }
-    let first_video_ms = video_blocks[0].timestamp_ms;
-    let first_audio_ms = audio_blocks[0].timestamp_ms;
-    let av_offset_ms = first_video_ms as i64 - first_audio_ms as i64;
-    if av_offset_ms.unsigned_abs() > 2_000 {
-        return Err(format!(
-            "video/audio start offset {av_offset_ms} ms exceeds sync bound"
-        ));
-    }
-
     let (video_avg_ms, video_p95_ms, video_max_ms) =
         summarize_latency(&metrics.lock().unwrap().video_latency_us);
     let (audio_avg_ms, audio_p95_ms, audio_max_ms) =
@@ -998,9 +2309,44 @@ fn run_pipeline(
         .lock()
         .map(|metrics| metrics.capture_skipped)
         .unwrap_or(0);
+    let (rss_start_kb, rss_peak_kb, rss_end_kb, vram_start_bytes, vram_peak_bytes, vram_end_bytes) =
+        sampler.memory_summary();
+    let elapsed_ms = started.elapsed().as_millis();
+    let duration_secs = (validation.last_video_ms.max(validation.last_audio_ms) as f64) / 1_000.0;
+    let fps_effective = if duration_secs > 0.0 {
+        video_blocks as f64 / duration_secs
+    } else {
+        0.0
+    };
+    liucast_log::info!(
+        "app::record_live",
+        "validation ok: mkv_bytes={} mkv_blocks={} (video={} audio={}) keyframes={} capture_skipped={} av_first_offset_ms={} av_last_offset_ms={} av_drift_ms={} latency_ms video_p95={:.2} audio_p95={:.2} sink_p95={:.2} cpu_avg={:.1}% gpu_max={:.1}% rss_kb={{start={},peak={},end={}}} vram_bytes={{start={},peak={},end={}}} elapsed_ms={} fps_effective={:.2}",
+        bytes_len,
+        validation.blocks,
+        video_blocks,
+        audio_blocks,
+        keyframes,
+        capture_skipped,
+        av_offset_ms,
+        av_last_offset_ms,
+        av_drift_ms,
+        video_p95_ms,
+        audio_p95_ms,
+        sink_p95_ms,
+        cpu_avg,
+        gpu_max,
+        rss_start_kb,
+        rss_peak_kb,
+        rss_end_kb,
+        vram_start_bytes,
+        vram_peak_bytes,
+        vram_end_bytes,
+        elapsed_ms,
+        fps_effective
+    );
     let drop_reasons = &output_stats.drop_reasons;
     println!(
-        "record-live: ok (capture={} device={} {}x{}@{} bitrate={}kbps keyframe={} format={:?} audio=alsa {}Hz/{}ch pcm mkv_bytes={} bytes duration={:?} video_packets={} audio_packets={} keyframes={} capture_skipped={} packets_sent={} stream_bytes={} av_first_offset_ms={} latency_ms video_avg={:.2} video_p95={:.2} video_max={:.2} audio_avg={:.2} audio_p95={:.2} audio_max={:.2} sink_p95={:.2} sink_max={:.2} cpu_avg={:.1}% cpu_max={:.1}% gpu_avg={:.1}% gpu_max={:.1}% gpus={} drop_reasons={{queue_full={},awaiting_keyframe={},sink_failed={},output_closed={},total={}}} resyncs={} reconnects={})",
+        "record-live: ok (capture={} device={} {}x{}@{} bitrate={}kbps keyframe={} format={:?} audio={} {}Hz/{}ch {} mkv_bytes={} bytes duration={:?} video_packets={} audio_packets={} keyframes={} capture_skipped={} packets_sent={} stream_bytes={} av_first_offset_ms={} av_last_offset_ms={} av_drift_ms={} latency_ms video_avg={:.2} video_p95={:.2} video_max={:.2} audio_avg={:.2} audio_p95={:.2} audio_max={:.2} sink_p95={:.2} sink_max={:.2} cpu_avg={:.1}% cpu_max={:.1}% gpu_avg={:.1}% gpu_max={:.1}% gpus={} drop_reasons={{queue_full={},awaiting_keyframe={},sink_failed={},output_closed={},total={}}} resyncs={} reconnects={} rss_kb={{start={},peak={},end={}}} vram_bytes={{start={},peak={},end={}}} elapsed_ms={} fps_effective={:.2})",
         video_kind.name(),
         device_label,
         width,
@@ -1009,17 +2355,21 @@ fn run_pipeline(
         options.bitrate_kbps,
         options.keyframe_interval,
         capture_format,
+        audio_kind.name(),
         options.sample_rate,
         options.channels,
+        Codec::Audio(options.audio_codec).name(),
         summary.bytes_written,
         summary.duration,
-        video_blocks.len(),
-        audio_blocks.len(),
+        video_blocks,
+        audio_blocks,
         keyframes,
         capture_skipped,
         output_stats.packets_sent,
         output_stats.bytes_sent,
         av_offset_ms,
+        av_last_offset_ms,
+        av_drift_ms,
         video_avg_ms,
         video_p95_ms,
         video_max_ms,
@@ -1039,20 +2389,91 @@ fn run_pipeline(
         drop_reasons.output_closed,
         drop_reasons.total(),
         output_stats.resyncs,
-        output_stats.reconnects
+        output_stats.reconnects,
+        rss_start_kb,
+        rss_peak_kb,
+        rss_end_kb,
+        vram_start_bytes,
+        vram_peak_bytes,
+        vram_end_bytes,
+        elapsed_ms,
+        fps_effective
     );
     println!("mkv: {}", expected_output.display());
-    Ok(format!(
+    let mut message = format!(
         "grabacion guardada: {} ({:.1} MB, {:?})",
         expected_output.display(),
         summary.bytes_written as f64 / 1_048_576.0,
         summary.duration
-    ))
+    );
+    if let (Some(dual_path), Some(dual), Some(dual_summary), Some(dual_stats)) = (
+        portrait_path.as_ref(),
+        portrait_validation.as_ref(),
+        portrait_summary.as_ref(),
+        portrait_stats.as_ref().and_then(|stats| stats.first()),
+    ) {
+        let dual_drop = &dual_stats.drop_reasons;
+        println!(
+            "dual-live: ok (output={} {}x{}@{} bitrate={}kbps mkv_bytes={} duration={:?} video_packets={} audio_packets={} keyframes={} av_first_offset_ms={} av_last_offset_ms={} av_drift_ms={} packets_sent={} drop_reasons={{queue_full={},awaiting_keyframe={},sink_failed={},output_closed={},total={}}} resyncs={} reconnects={})",
+            dual_path.display(),
+            options.dual_width,
+            options.dual_height,
+            options.fps,
+            options.dual_bitrate_kbps,
+            dual_summary.bytes_written,
+            dual_summary.duration,
+            dual.video_blocks,
+            dual.audio_blocks,
+            dual.keyframes,
+            dual.av_first_offset_ms(),
+            dual.av_last_offset_ms(),
+            dual.av_drift_ms(),
+            dual_stats.packets_sent,
+            dual_drop.queue_full,
+            dual_drop.awaiting_keyframe,
+            dual_drop.sink_failed,
+            dual_drop.output_closed,
+            dual_drop.total(),
+            dual_stats.resyncs,
+            dual_stats.reconnects
+        );
+        println!("dual-mkv: {}", dual_path.display());
+        message.push_str(&format!(
+            "; dual: {} ({:.1} MB, {:?})",
+            dual_path.display(),
+            dual_summary.bytes_written as f64 / 1_048_576.0,
+            dual_summary.duration
+        ));
+    } else if options.dual_output.is_some() {
+        let detail = portrait_error_slot
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        match detail {
+            Some(error) => {
+                liucast_log::warn!("app::record_live", "9:16 lane omitted: {error}");
+                message.push_str(&format!("; 9:16 fallo: {error}"));
+            }
+            None => {
+                liucast_log::warn!(
+                    "app::record_live",
+                    "9:16 lane omitted by graph plan or setup failure"
+                );
+                message.push_str("; 9:16 omitido");
+            }
+        }
+    }
+    Ok(message)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use liucast_capture::CaptureAvailability;
+    use liucast_encoder::{
+        AudioBuffer as EncoderAudioBuffer, EncoderBackendKind, EncoderError,
+        VideoFrame as EncoderVideoFrame,
+    };
 
     #[test]
     fn parser_defaults_and_validation() {
@@ -1076,6 +2497,105 @@ mod tests {
         assert!(parse_record_live_options(&["--duration-ms".into(), "0".into()]).is_err());
         assert!(parse_record_live_options(&["--width".into(), "640".into()]).is_err());
         assert!(parse_record_live_options(&["--output".into(), "clip.mp4".into()]).is_err());
+        // Audio codec defaults to AAC-LC at 160 kbps and can be overridden.
+        let defaults = parse_record_live_options(&[]).unwrap();
+        assert_eq!(defaults.audio_codec, AudioCodec::AacLc);
+        assert_eq!(defaults.audio_bitrate_bps, 160_000);
+        let aac = parse_record_live_options(&[
+            "--audio-codec".into(),
+            "aac".into(),
+            "--audio-bitrate".into(),
+            "128000".into(),
+        ])
+        .unwrap();
+        assert_eq!(aac.audio_codec, AudioCodec::AacLc);
+        assert_eq!(aac.audio_bitrate_bps, 128_000);
+        let pcm = parse_record_live_options(&[
+            "--audio-codec".into(),
+            "pcm".into(),
+            "--sample-rate".into(),
+            "22050".into(),
+            "--channels".into(),
+            "6".into(),
+        ])
+        .unwrap();
+        assert_eq!(pcm.audio_codec, AudioCodec::PcmS16Le);
+        assert_eq!(pcm.sample_rate, 22_050);
+        assert_eq!(pcm.channels, 6);
+        // AAC-LC validates its live range and rejects contract-only codecs.
+        assert!(parse_record_live_options(&[
+            "--audio-codec".into(),
+            "aac".into(),
+            "--sample-rate".into(),
+            "22050".into(),
+        ])
+        .is_err());
+        assert!(parse_record_live_options(&[
+            "--audio-codec".into(),
+            "aac".into(),
+            "--channels".into(),
+            "6".into(),
+        ])
+        .is_err());
+        assert!(parse_record_live_options(&[
+            "--audio-codec".into(),
+            "aac".into(),
+            "--audio-bitrate".into(),
+            "1000".into(),
+        ])
+        .is_err());
+        assert!(parse_record_live_options(&["--audio-codec".into(), "opus".into(),]).is_err());
+        assert!(parse_record_live_options(&["--audio-codec".into(), "flac".into(),]).is_err());
+        // Synthetic capture requires explicit dimensions; audio capture is
+        // selectable and the dual 9:16 output is validated independently.
+        assert!(
+            parse_record_live_options(&["--video-source".into(), "synthetic".into(),]).is_err()
+        );
+        let synthetic = parse_record_live_options(&[
+            "--video-source".into(),
+            "synthetic".into(),
+            "--width".into(),
+            "640".into(),
+            "--height".into(),
+            "360".into(),
+            "--audio-capture".into(),
+            "synthetic".into(),
+        ])
+        .unwrap();
+        assert_eq!(synthetic.video_source, "synthetic");
+        assert_eq!(synthetic.audio_capture, "synthetic");
+        assert!(parse_record_live_options(&["--audio-capture".into(), "pulse".into(),]).is_err());
+        let dual = parse_record_live_options(&[
+            "--output".into(),
+            "landscape.mkv".into(),
+            "--dual-output".into(),
+            "portrait.mkv".into(),
+            "--dual-width".into(),
+            "720".into(),
+            "--dual-height".into(),
+            "1280".into(),
+            "--dual-bitrate".into(),
+            "4000".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            dual.dual_output.as_deref(),
+            Some(std::path::Path::new("portrait.mkv"))
+        );
+        assert_eq!(dual.dual_width, 720);
+        assert_eq!(dual.dual_height, 1280);
+        assert_eq!(dual.dual_bitrate_kbps, 4000);
+        assert!(
+            parse_record_live_options(&["--dual-output".into(), "portrait.mp4".into()]).is_err()
+        );
+        assert!(parse_record_live_options(&[
+            "--output".into(),
+            "same.mkv".into(),
+            "--dual-output".into(),
+            "same.mkv".into(),
+        ])
+        .is_err());
+        assert!(parse_record_live_options(&["--dual-width".into(), "3".into()]).is_err());
     }
 
     #[test]
@@ -1092,5 +2612,378 @@ mod tests {
         assert!((p95 - 95.0).abs() < 0.01);
         assert!((max - 100.0).abs() < 0.01);
         assert_eq!(summarize_latency(&[]), (0.0, 0.0, 0.0));
+    }
+
+    struct CollectAudioSink(Arc<Mutex<Vec<EncodedPacket>>>);
+
+    impl PacketSink for CollectAudioSink {
+        fn send(&mut self, packet: &EncodedPacket) -> Result<(), SinkError> {
+            if let Ok(mut packets) = self.0.lock() {
+                packets.push(packet.clone());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn audio_worker_aac_lc_with_flush_produces_valid_mkv() {
+        let sample_rate = 48_000;
+        let channels = 2;
+        let audio_params = AudioParameters {
+            codec: AudioCodec::AacLc,
+            sample_rate,
+            channels,
+            bitrate_bps: 128_000,
+        };
+        let settings = EncoderSettings::new(None, Some(audio_params.clone()));
+        let session = SoftwareBackend.open(&settings).unwrap();
+        let capture = CaptureRegistry::platform();
+        let source = capture
+            .open_audio(
+                CaptureBackendKind::Synthetic,
+                &AudioCaptureSettings::new(sample_rate, channels),
+            )
+            .unwrap();
+        let mut pipeline = AudioPipeline::new(AudioPipelineConfig {
+            sample_rate,
+            channels,
+            block_frames: (sample_rate / 50) as usize,
+            ring_capacity_frames: 4_800,
+            max_drift_ppm: 1_500.0,
+            dsp: DspSettings::default(),
+            sidechain_source: None,
+            clock_source: Some(1),
+        })
+        .unwrap();
+        pipeline.add_source(1, 1.0, false).unwrap();
+        let output = temporary_output_path();
+        let audio_config = CodecConfig::audio(audio_params).unwrap();
+        let mut recorder = PacketRecorder::new(EncodedRecordingConfig {
+            output_path: output.clone(),
+            container: RecordingContainer::Mkv,
+            tracks: vec![TrackSpec::new(2, audio_config).named("audio")],
+        });
+        recorder.start().unwrap();
+        let recorder = Arc::new(Mutex::new(recorder));
+        let metrics = Arc::new(Mutex::new(PipelineMetrics::default()));
+        let packets = Arc::new(Mutex::new(Vec::new()));
+        let mut output_config = OutputConfig::new(2, "audio-mkv", Canvas::new(64, 36, 30));
+        output_config.destination = output.display().to_string();
+        output_config.transport = TransportKind::File;
+        output_config.video_codec = Codec::Video(VideoCodec::RawRgba);
+        output_config.audio_codec = Codec::Audio(AudioCodec::AacLc);
+        output_config.audio_bitrate_bps = 128_000;
+        output_config.queue_capacity = 64;
+        output_config.drop_policy = DropPolicy::DropNewest;
+        let stream = MultiStream::start(vec![(
+            output_config,
+            Box::new(CollectAudioSink(Arc::clone(&packets))),
+        )])
+        .unwrap();
+        let stream = Arc::new(Mutex::new(stream));
+        let stop = Arc::new(AtomicBool::new(false));
+        let error_slot = Arc::new(Mutex::new(None));
+        let origin = Instant::now();
+        let shared = WorkerShared {
+            stream: Arc::clone(&stream),
+            portrait_stream: None,
+            metrics: Arc::clone(&metrics),
+            stop: Arc::clone(&stop),
+            error_slot: Arc::clone(&error_slot),
+            portrait_error: Arc::new(Mutex::new(None)),
+            origin,
+        };
+        // Feed the synthetic source through the real audio_worker on its own thread.
+        let worker = thread::spawn(move || {
+            audio_worker(
+                source,
+                pipeline,
+                session,
+                None,
+                shared,
+                sample_rate,
+                channels,
+            )
+        });
+        thread::sleep(Duration::from_millis(1_050));
+        stop.store(true, Ordering::Release);
+        let worker_result = worker.join().unwrap();
+        assert!(worker_result.is_ok(), "{worker_result:?}");
+        let stats = match Arc::try_unwrap(stream) {
+            Ok(stream) => stream.into_inner().unwrap().stop(),
+            Err(_) => panic!("stream still shared"),
+        };
+        assert!(packets.lock().unwrap().len() >= 2);
+        assert!(stats[0].packets_sent >= 2);
+        // The flush packet must be broadcast before the stream stops.
+        let last = packets.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last.codec, Codec::Audio(AudioCodec::AacLc));
+        assert_eq!(last.format, liucast_codec::BitstreamFormat::AacAdts);
+        assert_eq!(&last.data[..2], &[0xff, 0xf1]);
+        // Replay the collected packets into an MKV to validate the container path.
+        {
+            let mut guard = recorder.lock().unwrap();
+            for packet in packets.lock().unwrap().iter() {
+                guard.write_packet(packet).unwrap();
+            }
+        }
+        let mut recorder = match Arc::try_unwrap(recorder) {
+            Ok(recorder) => recorder.into_inner().unwrap(),
+            Err(_) => panic!("recorder still shared"),
+        };
+        let summary = recorder.finish().unwrap();
+        assert!(summary.bytes_written > 0);
+        let bytes = std::fs::read(&output).unwrap();
+        let parsed = parse_mkv(&bytes).unwrap();
+        assert_eq!(parsed.tracks.len(), 1);
+        assert_eq!(parsed.tracks[0].codec_id, "A_AAC");
+        assert_eq!(parsed.tracks[0].codec_private, vec![0x11, 0x90]);
+        assert_eq!(parsed.blocks.len(), packets.lock().unwrap().len());
+        let _ = std::fs::remove_file(output);
+        assert!(error_slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn parser_accepts_graph_node_flags_and_rejects_bad_values() {
+        let options = parse_record_live_options(&[
+            "--bypass-node".into(),
+            "3".into(),
+            "--mute-node".into(),
+            "6".into(),
+            "--solo-node".into(),
+            "4".into(),
+            "--bypass-node".into(),
+            "5".into(),
+        ])
+        .unwrap();
+        assert_eq!(options.bypass_nodes, vec![3, 5]);
+        assert_eq!(options.mute_nodes, vec![6]);
+        assert_eq!(options.solo_nodes, vec![4]);
+        assert!(parse_record_live_options(&["--bypass-node".into(), "abc".into()]).is_err());
+        assert!(parse_record_live_options(&["--mute-node".into(), "-1".into()]).is_err());
+        let missing = parse_record_live_options(&["--solo-node".into()]).unwrap_err();
+        assert!(missing.contains("missing value"), "{missing}");
+    }
+
+    fn gate_for(arguments: &[&str]) -> Result<PipelineGraphGate, String> {
+        let owned: Vec<String> = arguments.iter().map(|value| (*value).to_string()).collect();
+        let options = parse_record_live_options(&owned)?;
+        pipeline_graph_gate(&options)
+    }
+
+    #[test]
+    fn pipeline_graph_gate_maps_node_flags_to_concrete_lanes() {
+        let base = gate_for(&[]).unwrap();
+        assert!(base.record_active);
+        assert!(base.portrait_active);
+        assert_eq!(base.record_reason, None);
+        assert_eq!(base.portrait_reason, None);
+        assert_eq!(base.plan.branches.len(), 2);
+
+        // Muting the 9:16 output (node 6) keeps the 16:9 recording alive.
+        let muted = gate_for(&["--mute-node", "6"]).unwrap();
+        assert!(muted.record_active);
+        assert!(!muted.portrait_active);
+        assert_eq!(muted.portrait_reason, Some(DegradeReason::Muted(6)));
+
+        // Soloing node 4 restricts the plan to the 16:9 lane.
+        let solo = gate_for(&["--solo-node", "4"]).unwrap();
+        assert!(solo.record_active);
+        assert!(!solo.portrait_active);
+        assert_eq!(solo.portrait_reason, Some(DegradeReason::NotSolo(6)));
+
+        // Muting node 4 disables the mandatory recording lane.
+        let muted_record = gate_for(&["--mute-node", "4"]).unwrap();
+        assert!(!muted_record.record_active);
+        assert_eq!(muted_record.record_reason, Some(DegradeReason::Muted(4)));
+
+        // Bypassing the color filter (node 3) rewires both outputs to the
+        // capture source without degrading either lane.
+        let bypassed = gate_for(&["--bypass-node", "3"]).unwrap();
+        assert!(bypassed.record_active);
+        assert!(bypassed.portrait_active);
+        assert_eq!(bypassed.portrait_reason, None);
+
+        // Unknown node ids surface the flag name and the graph error.
+        let error = gate_for(&["--bypass-node", "99"]).unwrap_err();
+        assert!(error.contains("--bypass-node 99"), "{error}");
+        assert!(error.contains("nodo 99"), "{error}");
+    }
+
+    #[test]
+    fn graph_option_loads_lcg_preset_for_the_gate() {
+        let path = temporary_output_path().with_extension("lcg");
+        let archive = Graph::preset_local_mkv_1min().to_lcg().unwrap();
+        std::fs::write(&path, archive).unwrap();
+        let path_string = path.to_string_lossy().into_owned();
+        let options = parse_record_live_options(&["--graph".into(), path_string.clone()]).unwrap();
+        assert_eq!(options.graph.as_deref(), Some(path.as_path()));
+        let gate = pipeline_graph_gate(&options).unwrap();
+        assert!(gate.record_active);
+        assert!(gate.portrait_active);
+        assert_eq!(gate.plan.branches.len(), 2);
+        // Node flags still apply on top of a loaded graph.
+        let gate = gate_for(&["--graph", &path_string, "--mute-node", "6"]).unwrap();
+        assert!(gate.record_active);
+        assert!(!gate.portrait_active);
+        let _ = std::fs::remove_file(&path);
+
+        // Missing or malformed archives fail with the flag name.
+        let missing = path.to_string_lossy().into_owned();
+        let error = gate_for(&["--graph", &missing]).unwrap_err();
+        assert!(error.contains("--graph"), "{error}");
+        let broken = temporary_output_path().with_extension("lcg");
+        std::fs::write(&broken, "LIUCAST-GRAPH 99\n{}").unwrap();
+        let broken_string = broken.to_string_lossy().into_owned();
+        let error = gate_for(&["--graph", &broken_string]).unwrap_err();
+        assert!(error.contains("--graph"), "{error}");
+        assert!(error.contains("version de esquema 99"), "{error}");
+        let _ = std::fs::remove_file(&broken);
+    }
+
+    struct FailingPortraitSession;
+
+    impl EncoderSession for FailingPortraitSession {
+        fn backend(&self) -> EncoderBackendKind {
+            EncoderBackendKind::Vaapi
+        }
+
+        fn encode_video(
+            &mut self,
+            _frame: &EncoderVideoFrame,
+        ) -> Result<Vec<EncodedPacket>, EncoderError> {
+            Err(EncoderError::Backend("forced portrait failure".into()))
+        }
+
+        fn encode_audio(
+            &mut self,
+            _audio: &EncoderAudioBuffer,
+        ) -> Result<Vec<EncodedPacket>, EncoderError> {
+            Err(EncoderError::Backend("portrait audio unused".into()))
+        }
+
+        fn flush(&mut self) -> Result<Vec<EncodedPacket>, EncoderError> {
+            Err(EncoderError::Backend(
+                "forced portrait flush failure".into(),
+            ))
+        }
+    }
+
+    struct StubVideo {
+        origin: Instant,
+        frames: u64,
+    }
+
+    impl VideoCaptureSource for StubVideo {
+        fn info(&self) -> CaptureBackendInfo {
+            CaptureBackendInfo {
+                kind: CaptureBackendKind::Synthetic,
+                name: "stub-video".into(),
+                video: true,
+                audio: false,
+                availability: CaptureAvailability::Live,
+                reason: "test stub".into(),
+            }
+        }
+
+        fn next_frame(&mut self) -> Result<RawVideoFrame, CaptureError> {
+            thread::sleep(Duration::from_millis(4));
+            self.frames += 1;
+            Ok(RawVideoFrame {
+                width: 64,
+                height: 36,
+                format: PixelFormat::Rgba8,
+                stride: 64 * 4,
+                pts: 0,
+                dts: 0,
+                timebase_num: 1,
+                timebase_den: 1,
+                data: vec![128; 64 * 36 * 4],
+            })
+        }
+
+        fn last_frame_instant(&self) -> Option<Instant> {
+            Some(self.origin + Duration::from_millis(self.frames * 33))
+        }
+    }
+
+    #[test]
+    fn video_worker_degrades_portrait_lane_and_keeps_16x9_recording() {
+        let (width, height, fps) = (64_u32, 36_u32, 30_u32);
+        let mut output_config = OutputConfig::new(1, "local-mkv", Canvas::new(width, height, fps));
+        output_config.destination = "collect".into();
+        output_config.transport = TransportKind::File;
+        output_config.video_codec = Codec::Video(VideoCodec::RawRgba);
+        output_config.audio_codec = Codec::Audio(AudioCodec::PcmS16Le);
+        output_config.queue_capacity = 256;
+        output_config.drop_policy = DropPolicy::DropNewest;
+        let packets = Arc::new(Mutex::new(Vec::new()));
+        let stream = MultiStream::start(vec![(
+            output_config,
+            Box::new(CollectAudioSink(Arc::clone(&packets))),
+        )])
+        .unwrap();
+        let stream = Arc::new(Mutex::new(stream));
+
+        let portrait = PortraitVideoLane {
+            session: Box::new(FailingPortraitSession),
+            compositor: Compositor::new(CompositeConfig {
+                width,
+                height,
+                ..CompositeConfig::default()
+            })
+            .unwrap(),
+            nv12: vec![0_u8; (width as usize) * (height as usize) * 3 / 2],
+            metrics: Arc::new(Mutex::new(PipelineMetrics::default())),
+            width,
+            height,
+        };
+
+        let video_params =
+            VideoParameters::new(VideoCodec::RawRgba, width, height, FrameRate::fps(fps));
+        let settings = EncoderSettings::new(Some(video_params), None);
+        let session = SoftwareBackend.open(&settings).unwrap();
+
+        let origin = Instant::now();
+        let source = Box::new(StubVideo { origin, frames: 0 });
+        let stop = Arc::new(AtomicBool::new(false));
+        let error_slot = Arc::new(Mutex::new(None));
+        let portrait_error = Arc::new(Mutex::new(None));
+        let shared = WorkerShared {
+            stream: Arc::clone(&stream),
+            portrait_stream: None,
+            metrics: Arc::new(Mutex::new(PipelineMetrics::default())),
+            stop: Arc::clone(&stop),
+            error_slot: Arc::clone(&error_slot),
+            portrait_error: Arc::clone(&portrait_error),
+            origin,
+        };
+
+        let worker =
+            thread::spawn(move || video_worker(source, session, Some(portrait), None, shared, fps));
+        thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::Release);
+        let result = worker.join().unwrap();
+        assert!(result.is_ok(), "16:9 lane must survive: {result:?}");
+        assert!(error_slot.lock().unwrap().is_none());
+        let portrait_message = portrait_error.lock().unwrap().clone();
+        assert!(
+            portrait_message
+                .as_deref()
+                .is_some_and(|message| message.contains("VA-API portrait encode")),
+            "portrait error not recorded: {portrait_message:?}"
+        );
+        let stats = match Arc::try_unwrap(stream) {
+            Ok(stream) => stream.into_inner().unwrap().stop(),
+            Err(_) => panic!("stream still shared"),
+        };
+        let video_packets = packets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|packet| packet.track_id == 1)
+            .count();
+        assert!(video_packets >= 1, "no 16:9 video packets reached the sink");
+        assert!(stats[0].packets_sent >= 1);
     }
 }

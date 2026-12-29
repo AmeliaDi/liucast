@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use liucast_codec::{Codec, EncodedPacket, PixelFormat, RawVideoFrame};
+use liucast_codec::{Codec, EncodedPacket, RawVideoFrame};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ScaleMode {
@@ -485,6 +485,13 @@ impl OutputHandle {
                 }
                 if evicted_packets > 0 {
                     self.stats.needs_keyframe.store(true, Ordering::Release);
+                    liucast_log::debug!(
+                        "stream",
+                        "output {} queue full (policy={:?}): evicted {evicted_packets} oldest packet(s), requesting resync on next keyframe (queue_full_total={})",
+                        self.id,
+                        self.drop_policy,
+                        self.stats.queue_full_drops.load(Ordering::Relaxed)
+                    );
                 }
                 OutputSendResult {
                     output_id: self.id,
@@ -494,6 +501,13 @@ impl OutputHandle {
             }
             PushOutcome::Full => {
                 self.stats.record_drop(DropReason::QueueFull);
+                liucast_log::debug!(
+                    "stream",
+                    "output {} queue full (policy={:?}): dropped new packet (queue_full_total={})",
+                    self.id,
+                    self.drop_policy,
+                    self.stats.queue_full_drops.load(Ordering::Relaxed)
+                );
                 OutputSendResult {
                     output_id: self.id,
                     accepted: false,
@@ -502,6 +516,11 @@ impl OutputHandle {
             }
             PushOutcome::Closed => {
                 self.stats.record_drop(DropReason::OutputClosed);
+                liucast_log::debug!(
+                    "stream",
+                    "output {} rejected packet: worker disconnected",
+                    self.id
+                );
                 OutputSendResult {
                     output_id: self.id,
                     accepted: false,
@@ -555,11 +574,38 @@ impl MultiStream {
             let worker_stats = Arc::clone(&stats);
             let output_id = config.id;
             let policy = config.reconnect.clone();
-            let worker = thread::spawn(move || {
+            let output_name = config.name.clone();
+            let transport = config.transport;
+            let drop_policy = config.drop_policy;
+            let queue_capacity = config.queue_capacity;
+            let video_codec = config.video_codec;
+            let audio_codec = config.audio_codec;
+            liucast_log::info!(
+                "stream",
+                "spawning output worker id={} name={:?} transport={:?} canvas={}x{}@{} video_codec={:?} audio_codec={:?} queue_capacity={} drop_policy={:?} external={} reconnect(max_attempts={}, initial_ms={}, max_ms={})",
+                output_id,
+                output_name,
+                transport,
+                config.canvas.width,
+                config.canvas.height,
+                config.canvas.fps,
+                video_codec,
+                audio_codec,
+                queue_capacity,
+                drop_policy,
+                external,
+                policy.max_attempts,
+                policy.initial_delay.as_millis(),
+                policy.max_delay.as_millis()
+            );
+            let worker = thread::Builder::new()
+                .name(format!("liucast-stream-{output_id}"))
+                .spawn(move || {
                 let _closer = CloseOnDrop(Arc::clone(&worker_queue));
                 let mut sink = sink;
                 let mut backoff_attempt = 0_u32;
                 let mut awaiting_keyframe = false;
+                liucast_log::debug!("stream", "worker started output={output_id}");
                 while let Some(command) = worker_queue.pop_blocking() {
                     match command {
                         WorkerCommand::Packet(packet) => {
@@ -570,10 +616,25 @@ impl MultiStream {
                                 worker_stats
                                     .awaiting_keyframe
                                     .store(true, Ordering::Release);
-                                worker_stats.resyncs.fetch_add(1, Ordering::Relaxed);
+                                let resyncs =
+                                    worker_stats.resyncs.fetch_add(1, Ordering::Relaxed) + 1;
+                                liucast_log::info!(
+                                    "stream",
+                                    "output {output_id} resync: awaiting_keyframe=true (resyncs={resyncs}); discarding until next valid video keyframe"
+                                );
                             }
                             if awaiting_keyframe && !is_valid_keyframe(&packet) {
                                 worker_stats.record_drop(DropReason::AwaitingKeyframe);
+                                let dropped =
+                                    worker_stats.awaiting_keyframe_drops.load(Ordering::Relaxed);
+                                if dropped <= 3 || dropped.is_multiple_of(100) {
+                                    liucast_log::debug!(
+                                        "stream",
+                                        "output {output_id} drop reason=AwaitingKeyframe codec={:?} keyframe={} (awaiting_keyframe_total={dropped})",
+                                        packet.codec,
+                                        packet.keyframe
+                                    );
+                                }
                                 continue;
                             }
                             let mut delivered = false;
@@ -591,23 +652,54 @@ impl MultiStream {
                                         break;
                                     }
                                     Err(error) => {
-                                        worker_stats.connected.store(false, Ordering::Relaxed);
+                                        let was_connected = worker_stats
+                                            .connected
+                                            .swap(false, Ordering::Relaxed);
                                         worker_stats.set_error(error.message.clone());
+                                        if was_connected || attempts == 0 {
+                                            liucast_log::warn!(
+                                                "stream",
+                                                "output {output_id} sink error (retryable={}, attempt={attempts}): {}",
+                                                error.retryable,
+                                                error.message
+                                            );
+                                        }
                                         if !error.retryable || attempts >= policy.max_attempts {
+                                            liucast_log::error!(
+                                                "stream",
+                                                "output {output_id} giving up on packet after {attempts} reconnect attempt(s): {}",
+                                                error.message
+                                            );
                                             break;
                                         }
                                         let delay = policy.delay_for(backoff_attempt);
                                         backoff_attempt = backoff_attempt.saturating_add(1);
                                         attempts += 1;
+                                        liucast_log::debug!(
+                                            "stream",
+                                            "output {output_id} reconnect attempt {attempts}/{} in {} ms",
+                                            policy.max_attempts,
+                                            delay.as_millis()
+                                        );
                                         thread::sleep(delay);
                                         match sink.reconnect() {
                                             Ok(()) => {
-                                                worker_stats
+                                                let reconnects = worker_stats
                                                     .reconnects
-                                                    .fetch_add(1, Ordering::Relaxed);
+                                                    .fetch_add(1, Ordering::Relaxed)
+                                                    + 1;
+                                                liucast_log::info!(
+                                                    "stream",
+                                                    "output {output_id} reconnect succeeded (reconnects={reconnects})"
+                                                );
                                                 continue;
                                             }
                                             Err(reconnect_error) => {
+                                                liucast_log::warn!(
+                                                    "stream",
+                                                    "output {output_id} reconnect failed: {}",
+                                                    reconnect_error.message
+                                                );
                                                 worker_stats.set_error(reconnect_error.message);
                                             }
                                         }
@@ -620,18 +712,51 @@ impl MultiStream {
                                     worker_stats
                                         .awaiting_keyframe
                                         .store(false, Ordering::Release);
+                                    liucast_log::info!(
+                                        "stream",
+                                        "output {output_id} resync complete: keyframe delivered, awaiting_keyframe=false"
+                                    );
                                 }
                             } else {
                                 worker_stats.record_drop(DropReason::SinkFailed);
+                                liucast_log::warn!(
+                                    "stream",
+                                    "output {output_id} drop reason=SinkFailed codec={:?} keyframe={} (sink_failed_total={})",
+                                    packet.codec,
+                                    packet.keyframe,
+                                    worker_stats.sink_failed_drops.load(Ordering::Relaxed)
+                                );
                             }
                         }
                         WorkerCommand::Reconnect => {
-                            let _ = sink.reconnect();
-                            worker_stats.reconnects.fetch_add(1, Ordering::Relaxed);
+                            match sink.reconnect() {
+                                Ok(()) => {
+                                    let reconnects = worker_stats
+                                        .reconnects
+                                        .fetch_add(1, Ordering::Relaxed)
+                                        + 1;
+                                    liucast_log::info!(
+                                        "stream",
+                                        "output {output_id} manual reconnect ok (reconnects={reconnects})"
+                                    );
+                                }
+                                Err(error) => {
+                                    liucast_log::warn!(
+                                        "stream",
+                                        "output {output_id} manual reconnect failed: {}",
+                                        error.message
+                                    );
+                                    worker_stats.set_error(error.message);
+                                }
+                            }
                         }
                     }
                 }
-            });
+                liucast_log::debug!("stream", "worker exiting output={output_id}");
+            })
+            .map_err(|error| {
+                StreamError::InvalidConfig(format!("cannot spawn output worker: {error}"))
+            })?;
             handles.push(OutputHandle {
                 id: output_id,
                 drop_policy: config.drop_policy,
@@ -663,6 +788,7 @@ impl MultiStream {
 
     pub fn stop(mut self) -> Vec<OutputStats> {
         for output in &mut self.outputs {
+            liucast_log::debug!("stream", "stopping output {}", output.id);
             output.shutdown();
         }
         self.stats()
@@ -676,6 +802,7 @@ impl MultiStream {
     }
 
     pub fn reconnect(&mut self, id: u64) -> Result<(), StreamError> {
+        liucast_log::debug!("stream", "reconnect requested for output {id}");
         let output = self
             .outputs
             .iter()
@@ -718,123 +845,36 @@ impl fmt::Display for StreamError {
 
 impl std::error::Error for StreamError {}
 
-// TODO(opt-hw): this scalar RGBA scaler is the reference path. Replace it with
-// libyuv-style SIMD kernels or GPU shaders, including color conversion and
-// zero-copy texture import, once profiling confirms it dominates.
+// TODO(opt-hw): scaling now runs through `liucast-video` (bilinear SIMD in
+// next phase, see its `TODO(opt-hw)` notes). Once profiling confirms it
+// dominates, replace the separable CPU path with GPU shaders / DMA-BUF
+// zero-copy texture import so the composed frame never returns to system
+// memory.
 pub fn scale_rgba(
     frame: &RawVideoFrame,
     target_width: u32,
     target_height: u32,
     mode: ScaleMode,
 ) -> Result<RawVideoFrame, StreamError> {
-    if frame.width == 0 || frame.height == 0 || target_width == 0 || target_height == 0 {
-        return Err(StreamError::Frame("dimensions must be non-zero".into()));
-    }
-    if frame.format != PixelFormat::Rgba8 && frame.format != PixelFormat::Bgra8 {
-        return Err(StreamError::Frame(
-            "reference scaler requires RGBA8 or BGRA8 input".into(),
-        ));
-    }
-    if frame.stride < frame.width as usize * 4 {
-        return Err(StreamError::Frame("source stride is too small".into()));
-    }
-    let source_width = frame.width as usize;
-    let source_height = frame.height as usize;
-    let target_width = target_width as usize;
-    let target_height = target_height as usize;
-    let (
-        crop_x,
-        crop_y,
-        crop_width,
-        crop_height,
-        content_width,
-        content_height,
-        offset_x,
-        offset_y,
-    ) = match mode {
-        ScaleMode::Stretch => (
-            0,
-            0,
-            source_width,
-            source_height,
-            target_width,
-            target_height,
-            0,
-            0,
-        ),
-        ScaleMode::Fill => {
-            let source_aspect = source_width as f64 / source_height as f64;
-            let target_aspect = target_width as f64 / target_height as f64;
-            if source_aspect > target_aspect {
-                let crop_width = (source_height as f64 * target_aspect).round() as usize;
-                (
-                    (source_width - crop_width) / 2,
-                    0,
-                    crop_width,
-                    source_height,
-                    target_width,
-                    target_height,
-                    0,
-                    0,
-                )
-            } else {
-                let crop_height = (source_width as f64 / target_aspect).round() as usize;
-                (
-                    0,
-                    (source_height - crop_height) / 2,
-                    source_width,
-                    crop_height,
-                    target_width,
-                    target_height,
-                    0,
-                    0,
-                )
-            }
-        }
-        ScaleMode::Fit => {
-            let scale = (target_width as f64 / source_width as f64)
-                .min(target_height as f64 / source_height as f64);
-            let content_width = (source_width as f64 * scale).round().max(1.0) as usize;
-            let content_height = (source_height as f64 * scale).round().max(1.0) as usize;
-            (
-                0,
-                0,
-                source_width,
-                source_height,
-                content_width,
-                content_height,
-                (target_width - content_width) / 2,
-                (target_height - content_height) / 2,
-            )
-        }
+    let fit = match mode {
+        ScaleMode::Fill => liucast_video::FitMode::Fill,
+        ScaleMode::Fit => liucast_video::FitMode::Fit,
+        ScaleMode::Stretch => liucast_video::FitMode::Stretch,
     };
-    let mut output = vec![0_u8; target_width * target_height * 4];
-    for y in 0..content_height {
-        let source_y = crop_y + (y * crop_height / content_height).min(crop_height - 1);
-        for x in 0..content_width {
-            let source_x = crop_x + (x * crop_width / content_width).min(crop_width - 1);
-            let source_offset = source_y * frame.stride + source_x * 4;
-            let target_offset = ((y + offset_y) * target_width + (x + offset_x)) * 4;
-            output[target_offset..target_offset + 4]
-                .copy_from_slice(&frame.data[source_offset..source_offset + 4]);
-        }
-    }
-    Ok(RawVideoFrame {
-        width: target_width as u32,
-        height: target_height as u32,
-        format: frame.format,
-        stride: target_width * 4,
-        pts: frame.pts,
-        dts: frame.dts,
-        timebase_num: frame.timebase_num,
-        timebase_den: frame.timebase_den,
-        data: output,
-    })
+    liucast_video::scale_frame(
+        frame,
+        target_width,
+        target_height,
+        fit,
+        liucast_video::ScaleFilter::Bilinear,
+    )
+    .map_err(|error| StreamError::Frame(error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use liucast_codec::PixelFormat;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Condvar;
 
@@ -1149,6 +1189,7 @@ mod tests {
         assert!(!slow_stats.awaiting_keyframe);
         assert_eq!(slow_stats.packets_sent, 6);
 
+        wait_for(|| stream.output_stats(2).unwrap().packets_sent == 15);
         let fast_stats = stream.output_stats(2).unwrap();
         assert_eq!(fast_stats.packets_dropped, 0);
         assert_eq!(fast_stats.drop_reasons.total(), 0);

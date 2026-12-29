@@ -27,6 +27,8 @@ debe obligar a reescribir el dominio.
 
 - `blood/probe`: prueba de transporte/FFI en ambos sentidos, callbacks, hilos y
   traps. Es el único paquete que se enlaza actualmente con Rust.
+- `blood/probe-win`: variante Windows sin callbacks importados (solo
+  `liucast_blood_probe_pure`), usada para la DLL `cdylib`.
 - `blood/core`: reglas puras de layout y presentación con pruebas y lint. No se
   invoca desde Rust todavía; su incorporación al runtime exigirá una ABI de
   negocio versionada y casos dorados compartidos.
@@ -43,7 +45,15 @@ La sonda de Fase 0 ejercita las dos direcciones de llamada:
 El paquete de la sonda se compila con `toolchain: "0.0.23"`. Linux usa un
 `staticlib` para los objetivos nativo y ARM64 (gnu o musl). Windows usa un
 `cdylib` cargado mediante `LoadLibraryW` y `GetProcAddress`, porque el backend
-actual de Blood no emite `staticlib` para Windows.
+actual de Blood no emite `staticlib` para Windows. En Windows se usa el paquete
+`blood/probe-win` (solo `liucast_blood_probe_pure`, sin importar
+`liucast_host_emit`); `crates/blood/build.rs` resuelve las librerías de
+importación MSVC desde `LIB` o desde el caché de cargo-xwin
+(`~/.cache/cargo-xwin/xwin/{crt/lib,sdk/lib/um,sdk/lib/ucrt}/<arch>`) y copia
+`liucast_blood_probe.dll` a `target/<triple>/<profile>/` junto al `.exe`.
+Al ejecutarse, `BloodRuntime::load_default` busca en este orden:
+`LIOCAST_BLOOD_LIBRARY` (variable de entorno), la DLL junto al `.exe`, y la ruta
+grabada en tiempo de compilación.
 
 `LIOCAST_BLOOD_SKIP_BUILD=1` es el único flag de omisión del build de Blood.
 Acepta `1`/`true`/`yes`/`on` (y `0`/`false`/`no`/`off` o ausencia para compilar
@@ -52,17 +62,31 @@ por accidente. `xtask matrix` lo activa automáticamente solo cuando el objetivo
 no coincide con el host, y `xtask package` lo usa explícitamente para los dos
 ejecutables Windows. En Linux el flag compila el stub Rust explícito y el
 runtime informa `Blood unavailable`; nunca se presenta el stub como runtime
-real.
+real. `xtask windows-dll` fuerza `LIOCAST_BLOOD_SKIP_BUILD=0` y valida la DLL
+resultante.
 
-**Limitación de Windows:** con el enlazador nativo actual de Blood la DLL de
-prueba no se puede enlazar porque exporta el callback de host
-`liucast_host_emit`, que pertenece al ejecutable Rust y no existe dentro de una
-DLL independiente. Hasta que Blood soporte enlace nativo contra el host (o una
-ABI sin callbacks exportados), los artefactos `.exe` incluyen únicamente el
-cargador dinámico real; la DLL `liucast_blood_probe.dll` no se genera y
-`liucast probe` reportará Blood no disponible en Windows. No se simula la DLL ni
-se afirma ejecución nativa Windows. Los paquetes Linux sí enlazan la staticlib
-real de Blood.
+### Paso de enlace en host Windows nativo
+
+`cargo run -p xtask -- windows-dll` (sin `--target` usa el triple del host) es
+el paso reproducible: ejecútalo desde *Developer Command Prompt for VS* o con
+`LIB` apuntando a las librerías de importación MSVC
+(`<VS>/VC/Tools/MSVC/<ver>/lib/<arch>`, `<Windows Kits>/10/Lib/<ver>/um/<arch>`
+y `.../ucrt/<arch>`) para que `blood build --target windows-*` resuelva
+`kernel32.lib` con `lld-link`. En Linux cruzado se prefiere el caché de
+`cargo-xwin` (`XWIN_CACHE_DIR`, `XDG_CACHE_HOME`, `~/.cache/cargo-xwin` o
+`LOCALAPPDATA`). El comando compila la DLL, la localiza en
+`target/<triple>/<profile>/liucast_blood_probe.dll` (el `build.rs` la copia junto
+al `.exe`) y verifica con un parser PE interno que la máquina y las seis
+exportaciones requeridas estén presentes; si no hay librerías MSVC, falla con
+un mensaje explícito en lugar de simular la DLL.
+
+**Limitación de Windows:** sin `LIOCAST_BLOOD_SKIP_BUILD=1` el build de Windows
+sí genera la DLL real (`liucast_blood_probe_pure`, sin callbacks importados) en
+los hosts que disponen de librerías MSVC (`LIB` o caché de cargo-xwin); si esas
+librerías faltan, el build script emite un warning, activa `blood_skip_build` y
+el ejecutable informa Blood no disponible en runtime. No se simula la DLL ni se
+afirma ejecución nativa Windows si solo se ejecutó `cargo check`. Los paquetes
+Linux sí enlazan la staticlib real de Blood.
 
 El compilador instalado corresponde a `compiler #304e45c1` y el archivo de
 toolchain tiene SHA-256

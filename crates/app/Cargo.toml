@@ -10,6 +10,7 @@ name = "liucast"
 path = "src/main.rs"
 
 [dependencies]
+liucast-log = { path = "../log" }
 liucast-auth = { path = "../auth" }
 liucast-blood = { path = "../blood" }
 liucast-capture = { path = "../capture" }
@@ -17,6 +18,7 @@ liucast-codec = { path = "../codec" }
 liucast-container = { path = "../container" }
 liucast-control = { path = "../control" }
 liucast-encoder = { path = "../encoder" }
+liucast-graph = { path = "../graph" }
 liucast-hw-probe = { path = "../hw-probe" }
 liucast-media = { path = "../media" }
 liucast-mkv = { path = "../mkv" }
@@ -30,4 +32,8 @@ liucast-sys = { path = "../sys" }
 liucast-transport = { path = "../transport" }
 liucast-ui = { path = "../ui" }
 liucast-ui-core = { path = "../ui-core" }
+liucast-video = { path = "../video" }
 liucast-widget = { path = "../widget" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+liucast-audio = { path = "../audio" }

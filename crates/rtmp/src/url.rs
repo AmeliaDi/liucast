@@ -126,4 +126,37 @@ mod tests {
         assert!(RtmpUrl::parse("rtmp://host/app", "").is_err());
         assert!(RtmpUrl::parse("rtmp://host", "key").is_err());
     }
+
+    #[test]
+    fn malformed_urls_never_panic() {
+        let inputs = [
+            "",
+            "rtmp://",
+            "rtmp://:",
+            "rtmp://:1935/app",
+            "rtmp://host:99999/app",
+            "rtmp://host:abc/app",
+            "rtmps:///app",
+            "rtmps://[::1]:443/app",
+            "rtmp://host/",
+            "rtmp://host//",
+            "rtmp://host/app\0key",
+        ];
+        for input in inputs {
+            let _ = RtmpUrl::parse(input, "key");
+        }
+        let mut state = 0x0bad_f00d_dead_beef_u64;
+        for _ in 0..500 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let len = ((state >> 16) % 48) as usize;
+            let mut input = String::from("rtmp://");
+            for index in 0..len {
+                let byte = b'a' + ((state >> (index % 24)) as u8 % 26);
+                input.push(byte as char);
+            }
+            let _ = RtmpUrl::parse(&input, "key");
+        }
+    }
 }

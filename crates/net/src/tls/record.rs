@@ -118,8 +118,39 @@ pub(crate) fn record_header(content_type: u8, length: usize) -> Result<[u8; 5], 
     Ok(header)
 }
 
+pub(crate) const WIRE_HEADER_LEN: usize = 5;
+
+pub(crate) fn parse_wire_record(buffer: &[u8]) -> Result<Option<(WireRecord, usize)>, NetError> {
+    if buffer.len() < WIRE_HEADER_LEN {
+        return Ok(None);
+    }
+    let header = &buffer[..WIRE_HEADER_LEN];
+    if header[1..3] != 0x0303_u16.to_be_bytes() {
+        return Err(NetError::Tls(
+            "TLS record legacy version is not 0x0303".into(),
+        ));
+    }
+    let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+    if length > MAX_CIPHERTEXT_RECORD {
+        return Err(NetError::Tls(
+            "TLS record exceeds the ciphertext limit".into(),
+        ));
+    }
+    let total = WIRE_HEADER_LEN + length;
+    if buffer.len() < total {
+        return Ok(None);
+    }
+    Ok(Some((
+        WireRecord {
+            content_type: header[0],
+            payload: buffer[WIRE_HEADER_LEN..total].to_vec(),
+        },
+        total,
+    )))
+}
+
 pub(crate) fn read_wire_record(transport: &mut dyn Transport) -> Result<WireRecord, NetError> {
-    let mut header = [0_u8; 5];
+    let mut header = [0_u8; WIRE_HEADER_LEN];
     read_exact(transport, &mut header)?;
     if header[1..3] != 0x0303_u16.to_be_bytes() {
         return Err(NetError::Tls(
@@ -215,5 +246,19 @@ mod tests {
         assert!(record_header(23, 65_536).is_err());
         let mut state = TrafficState::new([0; 32]).unwrap();
         assert!(state.seal(23, &vec![0; MAX_PLAINTEXT_RECORD + 1]).is_err());
+    }
+
+    #[test]
+    fn incremental_record_parser_waits_for_complete_records() {
+        let mut sender = TrafficState::new([7; 32]).unwrap();
+        let sealed = sender.seal(23, b"hola").unwrap();
+        let full = sealed.payload;
+        for split in 0..full.len() {
+            assert!(parse_wire_record(&full[..split]).unwrap().is_none());
+        }
+        let (record, consumed) = parse_wire_record(&full).unwrap().unwrap();
+        assert_eq!(consumed, full.len());
+        assert_eq!(record.content_type, 23);
+        assert!(parse_wire_record(&[0, 3, 4, 0, 0]).is_err());
     }
 }

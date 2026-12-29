@@ -1,4 +1,5 @@
-//! YouTube: OAuth + RTMP/RTMPS module with the same transport gate as Twitch.
+//! YouTube: OAuth + RTMP/RTMPS module with the same transport gate as Twitch,
+//! plus `liveChatMessages.list` polling with Bearer auth and quota backoff.
 
 use liucast_platform::PlatformKind;
 
@@ -7,7 +8,7 @@ use super::{social_platform_status, UiModuleKind, UiModuleStatus};
 pub fn status() -> UiModuleStatus {
     let (state, detail) = social_platform_status(
         PlatformKind::YouTube,
-        "OAuth and RTMP/RTMPS module; chat and real publish are not validated",
+        "OAuth + RTMP/RTMPS + liveChatMessages polling (simulated tests only); real publish not validated",
     );
     UiModuleStatus {
         kind: UiModuleKind::YouTube,

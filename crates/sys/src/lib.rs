@@ -297,6 +297,93 @@ pub const fn target_info() -> Target {
     Target::current()
 }
 
+/// Reads cumulative CPU busy/total ticks. Linux parses `/proc/stat`; Windows
+/// queries `GetSystemTimes`; other targets report `None`.
+#[cfg(target_os = "linux")]
+fn cpu_times() -> Option<(u64, u64)> {
+    let raw = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = raw.lines().next()?;
+    let mut fields = line.split_whitespace();
+    if fields.next()? != "cpu" {
+        return None;
+    }
+    let mut values = [0u64; 8];
+    for (index, field) in fields.take(8).enumerate() {
+        values[index] = field.parse().ok()?;
+    }
+    // user nice system idle iowait irq softirq steal
+    let idle = values[3].saturating_add(values[4]);
+    let total: u64 = values.iter().sum();
+    Some((total.saturating_sub(idle), total))
+}
+
+#[cfg(target_os = "windows")]
+fn cpu_times() -> Option<(u64, u64)> {
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    impl FileTime {
+        const fn zero() -> Self {
+            Self { low: 0, high: 0 }
+        }
+        fn ticks(&self) -> u64 {
+            (u64::from(self.high) << 32) | u64::from(self.low)
+        }
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    }
+    let mut idle = FileTime::zero();
+    let mut kernel = FileTime::zero();
+    let mut user = FileTime::zero();
+    // SAFETY: all three pointers reference valid, writable FileTime values.
+    let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    let idle = idle.ticks();
+    let total = kernel.ticks().saturating_add(user.ticks());
+    Some((total.saturating_sub(idle), total))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn cpu_times() -> Option<(u64, u64)> {
+    None
+}
+
+/// Instantaneous CPU load percentage from the delta between the previous and
+/// current cumulative tick counters. The first call returns `None` because
+/// there is no baseline yet.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub fn cpu_load_percent() -> Option<f32> {
+    use std::sync::Mutex;
+    static PREVIOUS: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    let current = cpu_times()?;
+    let mut previous = PREVIOUS.lock().ok()?;
+    let load = match *previous {
+        Some((busy, total)) => {
+            let delta_total = current.1.saturating_sub(total);
+            let delta_busy = current.0.saturating_sub(busy);
+            if delta_total == 0 {
+                Some(0.0)
+            } else {
+                Some((delta_busy as f32 / delta_total as f32 * 100.0).clamp(0.0, 100.0))
+            }
+        }
+        None => None,
+    };
+    *previous = Some(current);
+    load
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn cpu_load_percent() -> Option<f32> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +416,17 @@ mod tests {
         }
         if cfg!(target_arch = "x86_64") {
             assert_eq!(target.arch, liucast_hal::Arch::X86_64);
+        }
+    }
+
+    #[test]
+    fn cpu_load_is_a_bounded_percentage_once_a_baseline_exists() {
+        // First call records the baseline; a second call (after a tiny sleep
+        // so /proc/stat and the clock advance) yields a bounded percentage.
+        let _ = cpu_load_percent();
+        std::thread::sleep(Duration::from_millis(15));
+        if let Some(load) = cpu_load_percent() {
+            assert!((0.0..=100.0).contains(&load), "load out of range: {load}");
         }
     }
 }

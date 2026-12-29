@@ -1,0 +1,17 @@
+[package]
+name = "liucast-graph"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+liucast-capture = { path = "../capture" }
+liucast-codec = { path = "../codec" }
+liucast-encoding = { path = "../encoding" }
+liucast-platform = { path = "../platform" }
+liucast-transport = { path = "../transport" }
+
+[lib]
+name = "liucast_graph"
+path = "src/lib.rs"

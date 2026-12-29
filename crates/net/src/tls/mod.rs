@@ -4,7 +4,8 @@
 //! - handshake: X25519 key exchange, AES-128-GCM-SHA256, SHA-256/HMAC/HKDF,
 //!   EncryptedExtensions, Certificate, CertificateVerify and Finished transcript
 //!   verification, post-handshake KeyUpdate and bounded NewSessionTicket discard;
-//! - certificates: DER X.509 v3, Linux system trust bundles, validity window,
+//! - certificates: DER X.509 v3, Linux PEM trust bundles and the Windows ROOT
+//!   certificate store, validity window,
 //!   CA BasicConstraints/path length, key usage, server EKU, strict SAN hostname
 //!   or IP matching, ECDSA P-256 and RSA PKCS#1/PSS SHA-256 signatures;
 //! - records: encrypted TLSInnerPlaintext, sequence-number nonces, bounded
@@ -13,13 +14,16 @@
 //!   malformed length, bad MAC/signature, expired/untrusted certificate or
 //!   missing trust store returns `NetError::Tls` or `NetError::Unsupported`.
 //!   Callers never fall back to TCP plaintext. TLS 1.2, HelloRetryRequest,
-//!   PSK/resumption, 0-RTT, post-quantum groups, revocation lookup and
-//!   non-Linux system roots are deliberately unsupported and fail closed.
+//!   PSK/resumption, 0-RTT, post-quantum groups, revocation lookup and system
+//!   trust roots on platforms other than Linux/Windows are deliberately
+//!   unsupported and fail closed.
 
 mod aes_gcm;
 mod client;
 mod crypto;
 mod der;
+#[cfg(test)]
+mod fuzz;
 mod p256;
 mod protocol;
 mod random;
@@ -30,3 +34,4 @@ mod x25519;
 mod x509;
 
 pub use client::{SystemTls, TlsTransport};
+pub(crate) use random::fill_random;

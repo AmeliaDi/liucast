@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 liucast-core = { path = "../core" }
 liucast-control = { path = "../control" }
+liucast-graph = { path = "../graph" }
 liucast-platform = { path = "../platform" }
 liucast-transport = { path = "../transport" }
 liucast-widget = { path = "../widget" }

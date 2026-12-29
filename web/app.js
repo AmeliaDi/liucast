@@ -18,7 +18,7 @@ import {
 
 const STORAGE_KEY = "liucast.widget-bench.v1";
 
-export const RELEASE_TAG = "v0.1.1";
+export const RELEASE_TAG = "v0.2.0";
 export const RELEASE_BASE = `https://github.com/AmeliaDi/liucast/releases/download/${RELEASE_TAG}`;
 export const RELEASE_PAGE = `https://github.com/AmeliaDi/liucast/releases/tag/${RELEASE_TAG}`;
 export const RELEASES_LATEST = "https://github.com/AmeliaDi/liucast/releases/latest";
@@ -33,10 +33,10 @@ const asset = (id, file, label, size, note) => Object.freeze({
 });
 
 export const DOWNLOADS = Object.freeze({
-  linux_x64: asset("linux_x64", "liucast_0.1.1_amd64.deb", "LINUX X64 (.DEB)", "1.8 MB", "glibc >= 2.34 // runtime Blood enlazado"),
-  linux_arm64: asset("linux_arm64", "liucast_0.1.1_arm64.deb", "LINUX ARM64 (.DEB)", "1.7 MB", "musl estático // runtime Blood enlazado"),
-  windows_x64: asset("windows_x64", "liucast_0.1.1_windows_x64.exe", "WINDOWS X64 (.EXE)", "1.0 MB", "MSVC x64 // loader de Blood incluido"),
-  windows_arm64: asset("windows_arm64", "liucast_0.1.1_windows_arm64.exe", "WINDOWS ARM64 (.EXE)", "0.9 MB", "MSVC ARM64 // Blood DLL omitida"),
+  linux_x64: asset("linux_x64", "liucast_0.2.0_amd64.deb", "LINUX X64 (.DEB)", "2.7 MB", "glibc >= 2.34 // runtime Blood enlazado"),
+  linux_arm64: asset("linux_arm64", "liucast_0.2.0_arm64.deb", "LINUX ARM64 (.DEB)", "2.4 MB", "musl estático // runtime Blood enlazado"),
+  windows_x64: asset("windows_x64", "liucast_0.2.0_windows_x64.exe", "WINDOWS X64 (.EXE)", "2.0 MB", "MSVC x64 // loader de Blood incluido"),
+  windows_arm64: asset("windows_arm64", "liucast_0.2.0_windows_arm64.exe", "WINDOWS ARM64 (.EXE)", "1.6 MB", "MSVC ARM64 // Blood DLL omitida"),
   checksums: asset("checksums", "SHA256SUMS.txt", "SHA256SUMS.TXT", "374 B", "SHA-256 de los cuatro paquetes"),
 });
 

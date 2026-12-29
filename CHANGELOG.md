@@ -1,0 +1,157 @@
+# Changelog
+
+Todos los cambios relevantes de LiuCast. El workspace sigue una sola versión
+(`[workspace.package].version`) y los tags `vX.Y.Z` disparan
+`.github/workflows/release.yml`, que ejecuta `xtask verify`, `xtask matrix`,
+`xtask package` y publica los artefactos en el release de GitHub.
+
+## [0.2.0] - 2026-12-28
+
+### Añadido
+
+- **Hot-swap atómico del grafo:** `StudioController::hot_swap_graph` y
+  `apply_graph_edit` compilan el candidato (`execution_plan`) antes de publicar
+  grafo, plan y runner; si falla, el estado previo queda intacto (rollback) y la
+  grabación activa (`active`, encoder, `frame_seq`) no se toca. `GraphRunner::new_carrying`
+  conserva los contadores por `node_id` (`evals`, `cache_hits`, tiempos y
+  `drop_counters`) y la secuencia de frames; los ids nuevos empiezan a cero.
+- **Archivo `.lcg` v2 y presets:** `Graph::to_lcg()`/`Graph::from_lcg()`
+  (`LIUCAST-GRAPH 2` + JSON canónico determinista, migración transparente de
+  JSON v1 sin cabecera, `SchemaVersion(N)` para versiones desconocidas) y
+  `PRESETS = ["16:9-twitch", "dual-16x9-9x16", "local-mkv-1min"]` con
+  `Graph::preset(name)` y `GraphError::UnknownPreset`.
+- **CLI `liucast graph`:** `list-presets`, `preset NAME --output PATH.lcg`,
+  `validate PATH` y `migrate INPUT [--output OUT]`. `liucast record-live --graph
+  PATH.lcg` carga un grafo guardado (los flags `--bypass-node`/`--mute-node`/
+  `--solo-node` se aplican encima).
+- **UI:** `UiCoreEvent::ApplyGraphPresetByName(String)` y
+  `UiCoreSnapshot.graph_presets`; un preset desconocido se rechaza con
+  `preset rechazado: …` sin alterar el grafo.
+- **Tests de caos:** swap válido/inválido, ciclo rechazado sin tocar estado,
+  cambio de resolución de entrada y caída del sink 9:16 con la grabación 16:9
+  continúa (`liucast-control`); presets, `.lcg` y herencia de métricas
+  (`liucast-graph`); preset por nombre (`liucast-ui-core`); comandos `graph`
+  (`liucast-app`).
+- **Grabación dual 16:9 + 9:16 en `record-live`:** `--dual-output PATH`,
+  `--dual-width`, `--dual-height` y `--dual-bitrate` abren una segunda sesión
+  VA-API H.264 y un segundo `MultiStream` + `PacketRecorder` MKV independiente.
+  El frame capturado se compone al lienzo vertical con `Compositor`
+  (`liucast-video`), se convierte a NV12 y se codifica en su propio carril;
+  una salida lenta no bloquea a la otra. Validado 5 min continuos a 1280x720 +
+  720x1280 @30 fps con 0 drops y deriva A/V de -8 ms.
+- **Captura seleccionable para pruebas:** `--video-source synthetic` y
+  `--audio-capture alsa|synthetic` con fuentes sintéticas *paced* (30 fps de
+  vídeo y bloques de 20 ms de audio sobre reloj monotónico real) para pruebas
+  de estabilidad end-to-end sin portal ni ALSA.
+- **Validación de sincronía A/V:** `validate_recorded_mkv` comprueba pistas,
+  `CodecPrivate`, timestamps monótonos, contabilidad de paquetes y
+  `av_first_offset_ms` / `av_last_offset_ms` / `av_drift_ms` (límite 100 ms).
+  Se aplica al MKV landscape y al 9:16.
+- **Métricas de memoria y rendimiento:** `record-live` muestrea RSS
+  (`/proc/self/status`) y VRAM (`/sys/class/drm/card*/device/mem_info_vram_used`)
+  a 1 Hz y reporta `rss_kb={start,peak,end}`, `vram_bytes={start,peak,end}`,
+  `elapsed_ms` y `fps_effective`.
+- **Estabilidad de UI headless:** `liucast ui --headless --mock --duration-ms N`
+  ejecuta un bucle de 50 ms que publica eventos mock uno a uno
+  (`UiCore::publish_next_mock_event`), construye el snapshot y muestrea RSS a
+  1 Hz; falla si el RSS crece más de 8 MiB o `recent_events` excede su límite.
+  Medido 60 s y 300 s con RSS estable (+64 kB) y 0 fugas.
+- **Fuzzing básico de parsers:** corpus deterministas (LCG propio, sin
+  dependencias) y tests de entradas malformadas en MKV (`liucast-mkv`), fMP4
+  (`liucast-container`), RTMP AMF0/chunk/URL (`liucast-rtmp`) y TLS 1.3
+  (`liucast-net::tls::fuzz`: records, handshake, AES-GCM, DER, curvas, RSA,
+  X.509).
+- **`CHANGELOG.md` y release automático:** el workflow de release crea o
+  actualiza el release de GitHub con `gh release` tras subir los artefactos.
+
+### Corregido
+
+- `set_graph`, `recompile_graph` y `toggle_node_{bypass,mute,solo}` en
+  `StudioController` pasan por el camino atómico sobre una copia candidata: un
+  fallo de compilación ya no deja el grafo mutado a medias ni reinicia las
+  métricas por nodo.
+- **fMP4 `trun`:** el conteo de muestras se valida contra los bytes restantes
+  (`checked_div`) para que una caja `trun` malformada no amplifique memoria.
+- **AMF0:** profundidad máxima de anidamiento (`MAX_AMF_DEPTH = 32`) y rechazo
+  limpio de estructuras abusivas.
+- **RTMP chunk size:** límite `MAX_PEER_CHUNK_SIZE = 16 MiB` validado en
+  `apply_peer_chunk_size`.
+- **`record-live`:** el campo `audio` de la línea `record-live: ok` refleja la
+  fuente real (`alsa`/`synthetic`) en lugar del literal fijo.
+- **Filesystem de salida:** `validate_recorded_mkv` y `run_pipeline` aceptan
+  `&Path` en lugar de `&PathBuf`.
+
+### Cambiado
+
+- Versión del workspace, paquetes Blood y `docs/ARCHITECTURE_SPEC.md` a
+  `0.2.0`.
+- `liucast ui --help` documenta `--duration-ms`; `record-live --help` documenta
+  las opciones duales y de captura sintética.
+- `HANDOFF_OPT.md` actualizado con la matriz, la medición de estabilidad
+  prolongada (v0.2.0) y los nuevos `TODO(opt-hw)`.
+
+### Limitaciones honestas de esta versión
+
+- La prueba de estabilidad se ejecutó 5 min (300 s) a 1280x720@30 + 720x1280@30
+  con fuentes sintéticas en Linux x64. No se ejecutó 1 h ni 1080p60; a
+  1920x1080 + 1080x1920 el carril vertical cae a ~21.7 fps efectivos por coste
+  CPU de la composición (no hay composición GPU todavía).
+- La captura real de escritorio por portal requiere el diálogo interactivo de
+  `xdg-desktop-portal` y no se probó en una sesión no interactiva; la prueba
+  de estabilidad usa `--video-source synthetic --audio-capture synthetic`.
+- El fuzzing es básico y determinista (sin `cargo-fuzz`/libFuzzer, por la
+  restricción de dependencias); cubre parsers clave, no toda la superficie.
+- Windows ARM64/x64 y Linux ARM64 siguen verificado solo por compilación
+  (`xtask matrix`), sin ejecución nativa en esta versión.
+
+## [0.1.1] - 2026-12-27
+
+### Añadido
+
+- **UI nativa interactiva X11/Win32** (`crates/ui`): render software retro
+  960x540 con biseles, dithering Bayer y ruido conmutable; pestañas
+  `ESCENAS`/`CAPAS`/`AGREGAR`, arrastrar/redimensionar widgets con snap a
+  bordes/cuadrícula/zonas seguras 16:9-9:16, guardado de layout (`F1`), modal
+  `CFG`, vista `RAPIDO`/`NODOS` (`Tab`/`F6`) y grabación real a MKV desde la UI
+  (`F5`/`GRABAR`) en hilo aparte.
+- **Vista de nodos:** grafo DAG tipado de `liucast-graph` con puertos
+  `Video`/`Audio`/`Widget`/`Control`, cables ortogonales, subgrafos plegables y
+  preset `local-mkv-1min`.
+- **Encoder AAC-LC interno real** (`crates/codec/src/aac.rs`): 44.1/48 kHz,
+  mono/estéreo, CBR 16–320 kbps, ADTS + AudioSpecificConfig y fixtures
+  bit-exactos.
+- **Módulos internos nuevos:** `crates/audio` (resampler con compensación de
+  deriva, DSP: ganancia, soft limiter, noise gate, sidechain ducking),
+  `crates/video` (BT.709/BT.2020 limitado/completo, Bayer 4x4/8x8, ruido,
+  alpha premultiplicado, crop/scale bilineal/bicúbico, NV12, SIMD
+  AVX2/SSE4.1/NEON), `crates/log` (trazas `LIOCAST_LOG` + panic hook con
+  `flush`), `crates/graph`.
+- **VA-API H.265/HEVC** además de H.264 en Linux; `vaapi-smoke --codec h264|hevc|av1`
+  con detección honesta de entrypoints/profiles por render node.
+- **TLS raíces del sistema en Windows** vía `crypt32` (`CertOpenStore`), y
+  **captura Windows DXGI Desktop Duplication + WASAPI** compiladas para
+  x64/ARM64.
+- **DLL de Blood en Windows** (`blood/probe-win`, `cargo run -p xtask -- windows-dll`).
+- **Chat de plataformas:** `twitch_chat` (IRCv3 sobre WSS/TLS 1.3 o IRC crudo),
+  `youtube_chat` (`liveChatMessages.list` con Bearer, backoff 403/429/5xx) y
+  puente local `tiktok_bridge` (no oficial).
+- **fMP4 fragmentado** alineado a keyframes con `flush_fragment`, escritura
+  incremental tolerante a cortes y tests de truncamiento con `ffprobe`.
+- **Resiliencia de salidas:** `DropPolicy::DropOldest` con resync por keyframe
+  y contadores de descarte por motivo.
+- **Observabilidad:** `LIOCAST_LOG=trace|debug|info|error`,
+  `LIOCAST_LOG_FILE`, panic hook con backtrace y trazas de FFI/VA-API/captura.
+
+## [0.1.0] - 2026-12-26
+
+### Añadido
+
+- Base portable escrita solo en Blood 0.0.23, Rust y ensamblador, sin
+  dependencias externas (25 crates internos iniciales).
+- Workspace `liucast/` con `xtask verify` y `xtask matrix` (Linux x64/ARM64 y
+  Windows x64/ARM64) y `xtask package` determinista.
+- MKV, FLV y fMP4; RTMP/RTMPS/SRT/WHIP (transportes en distintos grados de
+  implementación); OAuth PKCE con tokens en llavero; `hw-probe` con detección
+  de GPU y perfiles 16:9/9:16; widgets con snap y bus mock; replay ring buffer.
+- Paquetes iniciales `.deb` amd64/arm64 y `.exe` Windows x64/arm64 con
+  `SHA256SUMS.txt`.

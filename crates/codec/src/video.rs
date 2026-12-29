@@ -151,6 +151,106 @@ pub fn h264_config_from_keyframe(
     Ok(config)
 }
 
+/// First VPS (NAL type 32), SPS (NAL type 33) and PPS (NAL type 34) extracted
+/// from an Annex-B access unit as complete NAL units.
+pub type HevcParameterSets = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// Extracts the first VPS/SPS/PPS from an Annex-B access unit. Returns `None`
+/// when any of the three parameter sets is absent.
+pub fn hevc_annexb_parameter_sets(annexb: &[u8]) -> Result<Option<HevcParameterSets>, CodecError> {
+    let nals = split_annex_b(annexb)?;
+    let mut vps = None;
+    let mut sps = None;
+    let mut pps = None;
+    for nal in nals {
+        if nal.len() < 2 {
+            continue;
+        }
+        match (nal[0] >> 1) & 0x3f {
+            32 if vps.is_none() => vps = Some(nal.to_vec()),
+            33 if sps.is_none() => sps = Some(nal.to_vec()),
+            34 if pps.is_none() => pps = Some(nal.to_vec()),
+            _ => {}
+        }
+    }
+    Ok(match (vps, sps, pps) {
+        (Some(vps), Some(sps), Some(pps)) => Some((vps, sps, pps)),
+        _ => None,
+    })
+}
+
+fn hvcc_header(profile_idc: u8, level: u8, bit_depth: u8, chroma: ChromaSubsampling) -> Vec<u8> {
+    vec![
+        1,
+        profile_idc,
+        (1_u8 << (7 - profile_idc.min(7))),
+        0,
+        0,
+        0,
+        0x90,
+        0,
+        0,
+        0,
+        0,
+        0,
+        level,
+        0xf0,
+        0x00,
+        0xfc,
+        0xfc | match chroma {
+            ChromaSubsampling::Monochrome => 0,
+            ChromaSubsampling::Yuv420 => 1,
+            ChromaSubsampling::Yuv422 => 2,
+            ChromaSubsampling::Yuv444 => 3,
+        },
+        0xf8 | bit_depth.saturating_sub(8),
+        0xf8 | bit_depth.saturating_sub(8),
+        0,
+        0,
+        0x07,
+        3,
+    ]
+}
+
+fn append_hvcc_array(codec_private: &mut Vec<u8>, nal: &[u8]) -> Result<(), CodecError> {
+    let nal_type = (nal[0] >> 1) & 0x3f;
+    let length = u16::try_from(nal.len())
+        .map_err(|_| CodecError::Invalid("H.265 parameter set exceeds 16-bit length"))?;
+    codec_private.push(0x80 | nal_type);
+    codec_private.extend_from_slice(&1_u16.to_be_bytes());
+    codec_private.extend_from_slice(&length.to_be_bytes());
+    codec_private.extend_from_slice(nal);
+    Ok(())
+}
+
+/// Builds an ISO/IEC 14496-15 `HEVCDecoderConfigurationRecord` (hvcC) from
+/// complete VPS/SPS/PPS NAL units, including their 2-byte NAL headers and any
+/// emulation-prevention bytes exactly as they appear in the elementary stream.
+pub fn hevc_hvcc_from_parameter_sets(
+    vps_nal: &[u8],
+    sps_nal: &[u8],
+    pps_nal: &[u8],
+    profile_idc: u8,
+    level: u8,
+    bit_depth: u8,
+    chroma: ChromaSubsampling,
+) -> Result<Vec<u8>, CodecError> {
+    if vps_nal.len() < 2 || (vps_nal[0] >> 1) & 0x3f != 32 {
+        return Err(CodecError::Invalid("H.265 VPS NAL is missing or too short"));
+    }
+    if sps_nal.len() < 2 || (sps_nal[0] >> 1) & 0x3f != 33 {
+        return Err(CodecError::Invalid("H.265 SPS NAL is missing or too short"));
+    }
+    if pps_nal.len() < 2 || (pps_nal[0] >> 1) & 0x3f != 34 {
+        return Err(CodecError::Invalid("H.265 PPS NAL is missing or too short"));
+    }
+    let mut codec_private = hvcc_header(profile_idc, level, bit_depth, chroma);
+    for nal in [vps_nal, sps_nal, pps_nal] {
+        append_hvcc_array(&mut codec_private, nal)?;
+    }
+    Ok(codec_private)
+}
+
 fn h264_sps(
     parameters: &VideoParameters,
     profile_idc: u8,
@@ -283,41 +383,14 @@ pub fn h265_config(parameters: VideoParameters) -> Result<CodecConfig, CodecErro
     bitstream_header.extend_from_slice(&crate::bitstream::annexb_from_nal(&sps_nal));
     bitstream_header.extend_from_slice(&crate::bitstream::annexb_from_nal(&pps_nal));
 
-    let mut codec_private = vec![
-        1,
+    let mut codec_private = hvcc_header(
         profile_idc,
-        (1_u8 << (7 - profile_idc.min(7))),
-        0,
-        0,
-        0,
-        0x90,
-        0,
-        0,
-        0,
-        0,
-        0,
         parameters.level as u8,
-        0xf0,
-        0x00,
-        0xfc,
-        0xfc | match parameters.chroma {
-            ChromaSubsampling::Monochrome => 0,
-            ChromaSubsampling::Yuv420 => 1,
-            ChromaSubsampling::Yuv422 => 2,
-            ChromaSubsampling::Yuv444 => 3,
-        },
-        0xf8 | bit_depth.saturating_sub(8),
-        0xf8 | bit_depth.saturating_sub(8),
-        0,
-        0,
-        0x07,
-        3,
-    ];
-    for (nal_type, nal) in [(32, &vps_nal), (33, &sps_nal), (34, &pps_nal)] {
-        codec_private.push(0x80 | nal_type);
-        codec_private.extend_from_slice(&1_u16.to_be_bytes());
-        codec_private.extend_from_slice(&(nal.len() as u16).to_be_bytes());
-        codec_private.extend_from_slice(nal);
+        bit_depth,
+        parameters.chroma,
+    );
+    for nal in [&vps_nal, &sps_nal, &pps_nal] {
+        append_hvcc_array(&mut codec_private, nal)?;
     }
 
     Ok(CodecConfig {
@@ -327,6 +400,44 @@ pub fn h265_config(parameters: VideoParameters) -> Result<CodecConfig, CodecErro
         codec_private,
         bitstream_header,
     })
+}
+
+/// Builds an H.265 `CodecConfig` whose hvcC and bitstream header match the real
+/// VPS/SPS/PPS emitted by an encoder. Falls back to the synthetic configuration
+/// when the keyframe carries no parameter sets.
+pub fn h265_config_from_keyframe(
+    parameters: VideoParameters,
+    keyframe_annexb: &[u8],
+) -> Result<CodecConfig, CodecError> {
+    let mut config = h265_config(parameters)?;
+    if let Some((vps, sps, pps)) = hevc_annexb_parameter_sets(keyframe_annexb)? {
+        let video = config
+            .video
+            .as_ref()
+            .ok_or(CodecError::Invalid("missing H.265 parameters"))?;
+        let (profile_idc, bit_depth) = match video.profile {
+            VideoProfile::H265Main => (1, 8),
+            VideoProfile::H265Main10 => (2, 10),
+            _ => return Err(CodecError::Invalid("profile is not H.265")),
+        };
+        if video.level > u16::from(u8::MAX) {
+            return Err(CodecError::Invalid("H.265 level does not fit in a byte"));
+        }
+        config.codec_private = hevc_hvcc_from_parameter_sets(
+            &vps,
+            &sps,
+            &pps,
+            profile_idc,
+            video.level as u8,
+            bit_depth,
+            video.chroma,
+        )?;
+        let mut header = annexb_from_nal(&vps);
+        header.extend_from_slice(&annexb_from_nal(&sps));
+        header.extend_from_slice(&annexb_from_nal(&pps));
+        config.bitstream_header = header;
+    }
+    Ok(config)
 }
 
 fn hevc_nal(nal_type: u8, rbsp: &[u8]) -> Vec<u8> {
@@ -355,14 +466,13 @@ fn h265_vps(parameters: &VideoParameters, profile_idc: u8) -> Vec<u8> {
     writer.write_bit(true);
     writer.write_bits(0xffff, 16);
     h265_profile_tier_level(&mut writer, profile_idc, parameters.level as u8);
-    writer.write_bit(true);
-    writer.write_ue(1);
-    writer.write_ue(0);
-    writer.write_ue(0);
-    writer.write_bits(0, 6);
-    writer.write_ue(0);
-    writer.write_bit(false);
-    writer.write_bit(false);
+    writer.write_bit(true); // vps_sub_layer_ordering_info_present_flag
+    writer.write_ue(1); // vps_max_dec_pic_buffering_minus1
+    writer.write_ue(0); // vps_max_num_reorder_pics
+    writer.write_ue(0); // vps_max_latency_increase_plus1
+    writer.write_bits(0, 6); // vps_max_layer_id
+    writer.write_ue(0); // vps_num_layer_sets_minus1
+    writer.write_bit(false); // vps_timing_info_present_flag
     writer.finish_rbsp()
 }
 
@@ -379,22 +489,23 @@ fn h265_sps(parameters: &VideoParameters, profile_idc: u8) -> Result<Vec<u8>, Co
         ChromaSubsampling::Yuv422 => 2,
         ChromaSubsampling::Yuv444 => 3,
     });
-    writer.write_ue(parameters.width);
-    writer.write_ue(parameters.height);
+    // HEVC signals coded dimensions (multiples of the minimum coding block
+    // size) plus a conformance window that crops back to the visible size.
+    // The VA-API encoder uses 16-pixel alignment, so signal the same coded
+    // size here; otherwise the driver sees a mismatched SPS and rejects the
+    // stream.
+    let coded_width = (parameters.width + 15) & !15;
+    let coded_height = (parameters.height + 15) & !15;
+    writer.write_ue(coded_width);
+    writer.write_ue(coded_height);
 
-    let ctu_size = 64_u32;
-    let crop_unit_x = if parameters.chroma == ChromaSubsampling::Yuv420 {
-        2
-    } else {
-        1
+    let (crop_unit_x, crop_unit_y) = match parameters.chroma {
+        ChromaSubsampling::Yuv420 => (2, 2),
+        ChromaSubsampling::Yuv422 => (2, 1),
+        ChromaSubsampling::Yuv444 | ChromaSubsampling::Monochrome => (1, 1),
     };
-    let crop_unit_y = if parameters.chroma == ChromaSubsampling::Yuv420 {
-        2
-    } else {
-        1
-    };
-    let right = (ctu_size - parameters.width % ctu_size) % ctu_size / crop_unit_x;
-    let bottom = (ctu_size - parameters.height % ctu_size) % ctu_size / crop_unit_y;
+    let right = (coded_width - parameters.width) / crop_unit_x;
+    let bottom = (coded_height - parameters.height) / crop_unit_y;
     let conformance = right != 0 || bottom != 0;
     writer.write_bit(conformance);
     if conformance {
@@ -405,57 +516,74 @@ fn h265_sps(parameters: &VideoParameters, profile_idc: u8) -> Result<Vec<u8>, Co
     }
     writer.write_ue(parameters.bit_depth.saturating_sub(8) as u32);
     writer.write_ue(parameters.bit_depth.saturating_sub(8) as u32);
-    writer.write_ue(4);
-    writer.write_bit(true);
-    writer.write_ue(1);
-    writer.write_ue(0);
-    writer.write_ue(0);
-    writer.write_ue(0);
-    writer.write_ue(3);
-    writer.write_ue(0);
-    writer.write_ue(3);
-    writer.write_ue(0);
-    writer.write_ue(0);
-    writer.write_bit(false);
-    writer.write_bit(false);
-    writer.write_bit(true);
-    writer.write_bit(false);
-    writer.write_ue(0);
-    writer.write_bit(false);
-    writer.write_bit(true);
-    writer.write_bit(true);
-    writer.write_bit(false);
-    writer.write_bit(false);
+    writer.write_ue(4); // log2_max_pic_order_cnt_lsb_minus4
+    writer.write_bit(true); // sps_sub_layer_ordering_info_present_flag
+    writer.write_ue(1); // sps_max_dec_pic_buffering_minus1
+    writer.write_ue(0); // sps_max_num_reorder_pics
+    writer.write_ue(0); // sps_max_latency_increase_plus1
+    writer.write_ue(0); // log2_min_luma_coding_block_size_minus3
+    writer.write_ue(3); // log2_diff_max_min_luma_coding_block_size
+    writer.write_ue(0); // log2_min_luma_transform_block_size_minus2
+    writer.write_ue(3); // log2_diff_max_min_luma_transform_block_size
+    writer.write_ue(2); // max_transform_hierarchy_depth_inter
+    writer.write_ue(2); // max_transform_hierarchy_depth_intra
+    writer.write_bit(false); // scaling_list_enabled_flag
+    writer.write_bit(true); // amp_enabled_flag
+    writer.write_bit(true); // sample_adaptive_offset_enabled_flag
+    writer.write_bit(false); // pcm_enabled_flag
+    writer.write_ue(0); // num_short_term_ref_pic_sets
+    writer.write_bit(false); // long_term_ref_pics_present_flag
+    writer.write_bit(false); // sps_temporal_mvp_enabled_flag
+    writer.write_bit(true); // strong_intra_smoothing_enabled_flag
+                            // VUI: timing info only, matching VAEncSequenceParameterBufferHEVC.
+    writer.write_bit(true); // vui_parameters_present_flag
+    writer.write_bit(false); // aspect_ratio_info_present_flag
+    writer.write_bit(false); // overscan_info_present_flag
+    writer.write_bit(false); // video_signal_type_present_flag
+    writer.write_bit(false); // chroma_loc_info_present_flag
+    writer.write_bit(false); // neutral_chroma_indication_flag
+    writer.write_bit(false); // field_seq_flag
+    writer.write_bit(false); // frame_field_info_present_flag
+    writer.write_bit(false); // default_display_window_flag
+    writer.write_bit(true); // vui_timing_info_present_flag
+    writer.write_bits(u64::from(parameters.frame_rate.denominator), 32);
+    writer.write_bits(u64::from(parameters.frame_rate.numerator), 32);
+    writer.write_bit(false); // vui_poc_proportional_to_timing_flag
+    writer.write_bit(false); // vui_hrd_parameters_present_flag
+    writer.write_bit(false); // bitstream_restriction_flag
     Ok(writer.finish_rbsp())
 }
 
 fn h265_pps() -> Vec<u8> {
     let mut writer = BitWriter::new();
-    writer.write_ue(0);
-    writer.write_ue(0);
-    writer.write_bit(false);
-    writer.write_bit(false);
-    writer.write_bits(0, 3);
-    writer.write_bit(true);
-    writer.write_bit(false);
-    writer.write_ue(0);
-    writer.write_ue(0);
-    writer.write_se(0);
-    writer.write_bit(false);
-    writer.write_bit(false);
-    writer.write_bit(false);
-    writer.write_se(0);
-    writer.write_se(0);
-    writer.write_bit(false);
-    writer.write_bit(false);
-    writer.write_bit(false);
-    writer.write_bit(false);
-    writer.write_bit(true);
-    writer.write_bit(false);
-    writer.write_bit(false);
-    writer.write_ue(0);
-    writer.write_bit(false);
-    writer.write_bit(false);
+    writer.write_ue(0); // pps_pic_parameter_set_id
+    writer.write_ue(0); // pps_seq_parameter_set_id
+    writer.write_bit(false); // dependent_slice_segments_enabled_flag
+    writer.write_bit(false); // output_flag_present_flag
+    writer.write_bits(0, 3); // num_extra_slice_header_bits
+    writer.write_bit(false); // sign_data_hiding_enabled_flag
+    writer.write_bit(false); // cabac_init_present_flag
+    writer.write_ue(0); // num_ref_idx_l0_default_active_minus1
+    writer.write_ue(0); // num_ref_idx_l1_default_active_minus1
+    writer.write_se(0); // init_qp_minus26
+    writer.write_bit(false); // constrained_intra_pred_flag
+    writer.write_bit(false); // transform_skip_enabled_flag
+    writer.write_bit(false); // cu_qp_delta_enabled_flag
+    writer.write_se(0); // pps_cb_qp_offset
+    writer.write_se(0); // pps_cr_qp_offset
+    writer.write_bit(false); // pps_slice_chroma_qp_offsets_present_flag
+    writer.write_bit(false); // weighted_pred_flag
+    writer.write_bit(false); // weighted_bipred_flag
+    writer.write_bit(false); // transquant_bypass_enabled_flag
+    writer.write_bit(false); // tiles_enabled_flag
+    writer.write_bit(false); // entropy_coding_sync_enabled_flag
+    writer.write_bit(true); // pps_loop_filter_across_slices_enabled_flag
+    writer.write_bit(false); // deblocking_filter_control_present_flag
+    writer.write_bit(false); // pps_scaling_list_data_present_flag
+    writer.write_bit(false); // lists_modification_present_flag
+    writer.write_ue(0); // log2_parallel_merge_level_minus2
+    writer.write_bit(false); // slice_segment_header_extension_present_flag
+    writer.write_bit(false); // pps_extension_present_flag
     writer.finish_rbsp()
 }
 
@@ -778,6 +906,93 @@ mod tests {
         assert_eq!(nals[2][0] >> 1, 34);
         assert_eq!(config.codec_private[0], 1);
         assert_eq!(config.codec_private[22], 3);
+    }
+
+    #[test]
+    fn h265_hvcc_tracks_real_encoder_parameter_sets() {
+        let parameters = VideoParameters::new(VideoCodec::H265, 1920, 1080, FrameRate::fps(60));
+        let generated = h265_config(parameters.clone()).unwrap();
+        let (vps, sps, pps) = hevc_annexb_parameter_sets(&generated.bitstream_header)
+            .unwrap()
+            .unwrap();
+        let rebuilt =
+            hevc_hvcc_from_parameter_sets(&vps, &sps, &pps, 1, 120, 8, ChromaSubsampling::Yuv420)
+                .unwrap();
+        assert_eq!(rebuilt, generated.codec_private);
+
+        // Simulate a driver emitting its own VPS/SPS/PPS inside the IDR access unit.
+        let mut real_sps = sps.clone();
+        real_sps[2] ^= 0x01;
+        let mut keyframe = annexb_from_nal(&vps);
+        keyframe.extend_from_slice(&annexb_from_nal(&real_sps));
+        keyframe.extend_from_slice(&annexb_from_nal(&pps));
+        keyframe.extend_from_slice(&crate::bitstream::annexb_nal(&[0x26, 0x01], &[0x80]));
+        let derived = h265_config_from_keyframe(parameters.clone(), &keyframe).unwrap();
+        assert_ne!(derived.codec_private, generated.codec_private);
+        assert_eq!(&derived.bitstream_header[..4], &[0, 0, 0, 1]);
+        let (derived_vps, derived_sps, derived_pps) =
+            hevc_annexb_parameter_sets(&derived.bitstream_header)
+                .unwrap()
+                .unwrap();
+        assert_eq!(derived_vps, vps);
+        assert_eq!(derived_sps, real_sps);
+        assert_eq!(derived_pps, pps);
+        assert!(derived
+            .codec_private
+            .windows(real_sps.len())
+            .any(|window| window == real_sps.as_slice()));
+
+        // A keyframe without parameter sets keeps the synthetic fallback.
+        let bare = crate::bitstream::annexb_nal(&[0x26, 0x01], &[0x80]);
+        let fallback = h265_config_from_keyframe(parameters, &bare).unwrap();
+        assert_eq!(fallback.codec_private, generated.codec_private);
+    }
+
+    #[test]
+    fn hevc_hvcc_rejects_malformed_parameter_sets() {
+        let vps = [0x40, 0x01, 0x0c];
+        let sps = [0x42, 0x01, 0x01];
+        let pps = [0x44, 0x01, 0xc1];
+        assert!(hevc_hvcc_from_parameter_sets(
+            &sps,
+            &sps,
+            &pps,
+            1,
+            120,
+            8,
+            ChromaSubsampling::Yuv420
+        )
+        .is_err());
+        assert!(hevc_hvcc_from_parameter_sets(
+            &vps,
+            &vps,
+            &pps,
+            1,
+            120,
+            8,
+            ChromaSubsampling::Yuv420
+        )
+        .is_err());
+        assert!(hevc_hvcc_from_parameter_sets(
+            &vps,
+            &sps,
+            &sps,
+            1,
+            120,
+            8,
+            ChromaSubsampling::Yuv420
+        )
+        .is_err());
+        assert!(hevc_hvcc_from_parameter_sets(
+            &[0x40],
+            &sps,
+            &pps,
+            1,
+            120,
+            8,
+            ChromaSubsampling::Yuv420
+        )
+        .is_err());
     }
 
     #[test]

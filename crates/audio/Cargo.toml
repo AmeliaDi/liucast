@@ -1,0 +1,13 @@
+[package]
+name = "liucast-audio"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+liucast-codec = { path = "../codec" }
+
+[lib]
+name = "liucast_audio"
+path = "src/lib.rs"

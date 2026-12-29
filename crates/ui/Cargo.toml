@@ -6,8 +6,11 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+liucast-log = { path = "../log" }
 liucast-control = { path = "../control" }
 liucast-core = { path = "../core" }
+liucast-graph = { path = "../graph" }
+liucast-sys = { path = "../sys" }
 liucast-ui-core = { path = "../ui-core" }
 liucast-widget = { path = "../widget" }
 

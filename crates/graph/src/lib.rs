@@ -1,0 +1,4512 @@
+//! Typed node graph model for LiuCast: ports, DAG validation, collapsible
+//! subgraphs, deterministic serialization and the one-click
+//! `local-mkv-1min` preset.
+//!
+//! This crate owns the *plan*: nodes, typed ports and edges. It does not open
+//! capture devices, encoders or sockets; availability is derived from the
+//! real capture/transport/platform layers so the UI never shows a fake live
+//! state.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use liucast_capture::{CaptureAvailability, CaptureBackendKind, CaptureRegistry};
+use liucast_codec::{AudioCodec, VideoCodec};
+use liucast_encoding::{parse_json, to_json, JsonValue};
+use liucast_platform::{PlatformKind, PlatformRegistry};
+use liucast_transport::{protocol_statuses, TransportAvailability, TransportProtocol};
+
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Header line of the `.lcg` graph archive: `LIUCAST-GRAPH <version>`.
+pub const LCG_HEADER: &str = "LIUCAST-GRAPH";
+/// Current `.lcg` archive version. The embedded JSON document keeps its own
+/// `schema_version = 1` so `to_json`/`from_json` stay byte-compatible.
+pub const LCG_VERSION: u32 = 2;
+/// Built-in presets accepted by [`Graph::preset`], in stable order.
+pub const PRESETS: &[&str] = &["16:9-twitch", "dual-16x9-9x16", "local-mkv-1min"];
+
+/// Node box size in graph-local pixels (relative to the graph panel origin).
+pub const NODE_WIDTH: i32 = 104;
+pub const NODE_HEIGHT: i32 = 34;
+/// Largest `x`/`y` a node origin may take inside the graph canvas.
+pub const GRAPH_MAX_X: i32 = 492;
+pub const GRAPH_MAX_Y: i32 = 260;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum PortKind {
+    Video,
+    Audio,
+    Widget,
+    Control,
+}
+
+impl PortKind {
+    pub const ALL: [Self; 4] = [Self::Video, Self::Audio, Self::Widget, Self::Control];
+
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::Video => "VIDEO",
+            Self::Audio => "AUDIO",
+            Self::Widget => "WIDGET",
+            Self::Control => "CONTROL",
+        }
+    }
+
+    /// Stable palette slot used by the renderer for ports and wires.
+    pub const fn slot(self) -> u8 {
+        match self {
+            Self::Video => 0,
+            Self::Audio => 1,
+            Self::Widget => 2,
+            Self::Control => 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum PortCodec {
+    Any,
+    Video(VideoCodec),
+    Audio(AudioCodec),
+}
+
+impl PortCodec {
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::Any => "ANY",
+            Self::Video(VideoCodec::H264) => "H264",
+            Self::Video(VideoCodec::H265) => "H265",
+            Self::Video(VideoCodec::Av1) => "AV1",
+            Self::Video(VideoCodec::Vp9) => "VP9",
+            Self::Video(VideoCodec::RawRgba) => "RGBA",
+            Self::Audio(AudioCodec::AacLc) => "AAC",
+            Self::Audio(AudioCodec::Opus) => "OPUS",
+            Self::Audio(AudioCodec::Flac) => "FLAC",
+            Self::Audio(AudioCodec::PcmS16Le) => "PCM",
+        }
+    }
+
+    pub fn compatible(self, other: Self) -> bool {
+        matches!(self, Self::Any) || matches!(other, Self::Any) || self == other
+    }
+}
+
+/// Uncompressed video layout carried by a `VideoFrame` port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum VideoLayout {
+    Rgba8,
+    Bgra8,
+    Nv12,
+    Yuv420p,
+}
+
+impl VideoLayout {
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::Rgba8 => "RGBA8",
+            Self::Bgra8 => "BGRA8",
+            Self::Nv12 => "NV12",
+            Self::Yuv420p => "YUV420P",
+        }
+    }
+}
+
+/// Uncompressed audio layout carried by an `AudioPcm` port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum PcmLayout {
+    S16Le,
+    F32Le,
+    /// Mixed stereo bus that output nodes encode internally.
+    MixBus,
+}
+
+impl PcmLayout {
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::S16Le => "PCM S16LE",
+            Self::F32Le => "PCM F32LE",
+            Self::MixBus => "MEZCLA",
+        }
+    }
+}
+
+/// Strongly typed value carried by a port: `VideoFrame`, `AudioPcm`,
+/// `WidgetOverlay` or `ControlSignal`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum PortPayload {
+    VideoFrame(VideoLayout),
+    AudioPcm(PcmLayout),
+    WidgetOverlay,
+    ControlSignal,
+}
+
+impl PortPayload {
+    pub const fn kind(self) -> PortKind {
+        match self {
+            Self::VideoFrame(_) => PortKind::Video,
+            Self::AudioPcm(_) => PortKind::Audio,
+            Self::WidgetOverlay => PortKind::Widget,
+            Self::ControlSignal => PortKind::Control,
+        }
+    }
+
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::VideoFrame(layout) => layout.label_es(),
+            Self::AudioPcm(layout) => layout.label_es(),
+            Self::WidgetOverlay => "WIDGET OVERLAY",
+            Self::ControlSignal => "CONTROL",
+        }
+    }
+}
+
+/// Explicit conversion declared between two payload layouts. Wires may only
+/// cross payloads present in [`DECLARED_CONVERSIONS`] (or identical ones);
+/// anything else is rejected deterministically.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum Conversion {
+    Identity,
+    RgbaToBgra,
+    BgraToRgba,
+    RgbaToNv12,
+    BgraToNv12,
+    Pcm16ToMixBus,
+    PcmF32ToMixBus,
+    MixBusToPcm16,
+}
+
+impl Conversion {
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::Identity => "IDENTIDAD",
+            Self::RgbaToBgra => "RGBA->BGRA",
+            Self::BgraToRgba => "BGRA->RGBA",
+            Self::RgbaToNv12 => "RGBA->NV12",
+            Self::BgraToNv12 => "BGRA->NV12",
+            Self::Pcm16ToMixBus => "PCM16->MEZCLA",
+            Self::PcmF32ToMixBus => "PCM32->MEZCLA",
+            Self::MixBusToPcm16 => "MEZCLA->PCM16",
+        }
+    }
+
+    /// Kernel that will execute this conversion when the plan is compiled.
+    /// The graph crate only declares the contract; media stays in `video`,
+    /// `audio` and `codec`.
+    pub const fn media_path_es(self) -> &'static str {
+        match self {
+            Self::Identity => "copia directa (mismo layout)",
+            Self::RgbaToBgra | Self::BgraToRgba => "liucast-video (permuta de canales)",
+            Self::RgbaToNv12 | Self::BgraToNv12 => "liucast-video::rgba_to_nv12",
+            Self::Pcm16ToMixBus | Self::PcmF32ToMixBus | Self::MixBusToPcm16 => {
+                "liucast-audio::AudioMixer"
+            }
+        }
+    }
+
+    /// Relative cost class (0 = copy, 1 = swizzle, 2 = color/mix kernel).
+    pub const fn cost_class(self) -> u8 {
+        match self {
+            Self::Identity => 0,
+            Self::RgbaToBgra | Self::BgraToRgba => 1,
+            Self::RgbaToNv12
+            | Self::BgraToNv12
+            | Self::Pcm16ToMixBus
+            | Self::PcmF32ToMixBus
+            | Self::MixBusToPcm16 => 2,
+        }
+    }
+}
+
+/// Single source of truth for conversions the graph accepts.
+// TODO(opt-hw): when the execution engine imports this plan it should run
+// `BgraToNv12`/`RgbaToNv12` on the GPU/VA-API path (zero-copy) instead of a
+// CPU swizzle+convert per frame; keep the table identical either way.
+pub const DECLARED_CONVERSIONS: &[(PortPayload, PortPayload, Conversion)] = &[
+    (
+        PortPayload::VideoFrame(VideoLayout::Rgba8),
+        PortPayload::VideoFrame(VideoLayout::Bgra8),
+        Conversion::RgbaToBgra,
+    ),
+    (
+        PortPayload::VideoFrame(VideoLayout::Bgra8),
+        PortPayload::VideoFrame(VideoLayout::Rgba8),
+        Conversion::BgraToRgba,
+    ),
+    (
+        PortPayload::VideoFrame(VideoLayout::Rgba8),
+        PortPayload::VideoFrame(VideoLayout::Nv12),
+        Conversion::RgbaToNv12,
+    ),
+    (
+        PortPayload::VideoFrame(VideoLayout::Bgra8),
+        PortPayload::VideoFrame(VideoLayout::Nv12),
+        Conversion::BgraToNv12,
+    ),
+    (
+        PortPayload::AudioPcm(PcmLayout::S16Le),
+        PortPayload::AudioPcm(PcmLayout::MixBus),
+        Conversion::Pcm16ToMixBus,
+    ),
+    (
+        PortPayload::AudioPcm(PcmLayout::F32Le),
+        PortPayload::AudioPcm(PcmLayout::MixBus),
+        Conversion::PcmF32ToMixBus,
+    ),
+    (
+        PortPayload::AudioPcm(PcmLayout::MixBus),
+        PortPayload::AudioPcm(PcmLayout::S16Le),
+        Conversion::MixBusToPcm16,
+    ),
+];
+
+/// Returns the declared conversion between two payloads, or `None` when the
+/// wire is not allowed.
+pub fn declared_conversion(from: PortPayload, to: PortPayload) -> Option<Conversion> {
+    if from == to {
+        return Some(Conversion::Identity);
+    }
+    DECLARED_CONVERSIONS
+        .iter()
+        .find(|(source, target, _)| *source == from && *target == to)
+        .map(|(_, _, conversion)| *conversion)
+}
+
+/// Reason a wire between two ports is rejected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PortCompatError {
+    Kind { from: PortKind, to: PortKind },
+    Codec,
+    UndeclaredConversion { from: PortPayload, to: PortPayload },
+}
+
+/// Resolves whether an output spec may feed an input spec and which explicit
+/// conversion is required. This is the single gate used by `connect` and
+/// `validate`.
+pub fn resolve_conversion(out: &PortSpec, input: &PortSpec) -> Result<Conversion, PortCompatError> {
+    if out.kind != input.kind || out.payload.kind() != input.payload.kind() {
+        return Err(PortCompatError::Kind {
+            from: out.kind,
+            to: input.kind,
+        });
+    }
+    if !out.codec.compatible(input.codec) {
+        return Err(PortCompatError::Codec);
+    }
+    declared_conversion(out.payload, input.payload).ok_or(PortCompatError::UndeclaredConversion {
+        from: out.payload,
+        to: input.payload,
+    })
+}
+
+/// Value synthesized when an optional input is disconnected or its source is
+/// inactive, so the node degrades instead of invalidating the whole graph.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum PortFallback {
+    Silence,
+    BlackFrame,
+    EmptyOverlay,
+    IgnoreControl,
+}
+
+impl PortFallback {
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::Silence => "SILENCIO",
+            Self::BlackFrame => "CUADRO NEGRO",
+            Self::EmptyOverlay => "OVERLAY VACIO",
+            Self::IgnoreControl => "IGNORAR CONTROL",
+        }
+    }
+}
+
+/// Resolution state of an input port of a concrete graph.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PortStatus {
+    Connected {
+        from: u64,
+        from_port: u8,
+        conversion: Conversion,
+    },
+    Fallback(PortFallback),
+    Missing,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PortSpec {
+    pub name: &'static str,
+    pub kind: PortKind,
+    pub codec: PortCodec,
+    /// Strongly typed payload carried by the port.
+    pub payload: PortPayload,
+    /// Required inputs must be connected for the strict graph to validate.
+    pub required: bool,
+    /// Value used when an optional input is disconnected or degraded.
+    pub fallback: Option<PortFallback>,
+}
+
+impl PortSpec {
+    pub const fn new(
+        name: &'static str,
+        payload: PortPayload,
+        codec: PortCodec,
+        required: bool,
+        fallback: Option<PortFallback>,
+    ) -> Self {
+        Self {
+            name,
+            kind: payload.kind(),
+            codec,
+            payload,
+            required,
+            fallback,
+        }
+    }
+}
+
+const NO_PORTS: &[PortSpec] = &[];
+
+/// Real Wayland/PipeWire/DRM captures deliver BGRA; the filter works in BGRA
+/// too so the wire is identity. Outputs consume NV12 (declared conversion).
+const VIDEO_BGRA_OUT: &[PortSpec] = &[PortSpec::new(
+    "video",
+    PortPayload::VideoFrame(VideoLayout::Bgra8),
+    PortCodec::Any,
+    false,
+    None,
+)];
+
+/// Synthetic test capture generates RGBA8 (declared RGBA->BGRA swizzle into
+/// the filter, RGBA->NV12 into an output).
+const VIDEO_RGBA_OUT: &[PortSpec] = &[PortSpec::new(
+    "video",
+    PortPayload::VideoFrame(VideoLayout::Rgba8),
+    PortCodec::Any,
+    false,
+    None,
+)];
+
+const AUDIO_PCM_OUT: &[PortSpec] = &[PortSpec::new(
+    "audio",
+    PortPayload::AudioPcm(PcmLayout::S16Le),
+    PortCodec::Any,
+    false,
+    None,
+)];
+
+const WIDGET_OUT: &[PortSpec] = &[
+    PortSpec::new(
+        "widget",
+        PortPayload::WidgetOverlay,
+        PortCodec::Any,
+        false,
+        None,
+    ),
+    PortSpec::new(
+        "control",
+        PortPayload::ControlSignal,
+        PortCodec::Any,
+        false,
+        None,
+    ),
+];
+
+/// Widgets accept an optional control bus input; cycles through it are only
+/// allowed when explicitly declared with `connect_feedback`.
+const WIDGET_IN: &[PortSpec] = &[PortSpec::new(
+    "control",
+    PortPayload::ControlSignal,
+    PortCodec::Any,
+    false,
+    Some(PortFallback::IgnoreControl),
+)];
+
+const VIDEO_IN: &[PortSpec] = &[PortSpec::new(
+    "video",
+    PortPayload::VideoFrame(VideoLayout::Bgra8),
+    PortCodec::Any,
+    true,
+    None,
+)];
+
+const AUDIO_MIX_IN: &[PortSpec] = &[
+    PortSpec::new(
+        "mic",
+        PortPayload::AudioPcm(PcmLayout::MixBus),
+        PortCodec::Any,
+        true,
+        None,
+    ),
+    PortSpec::new(
+        "system",
+        PortPayload::AudioPcm(PcmLayout::MixBus),
+        PortCodec::Any,
+        false,
+        Some(PortFallback::Silence),
+    ),
+];
+
+const AUDIO_MIX_OUT: &[PortSpec] = &[PortSpec::new(
+    "audio",
+    PortPayload::AudioPcm(PcmLayout::MixBus),
+    PortCodec::Any,
+    false,
+    None,
+)];
+
+const OUTPUT_IN: &[PortSpec] = &[
+    PortSpec::new(
+        "video",
+        PortPayload::VideoFrame(VideoLayout::Nv12),
+        PortCodec::Any,
+        true,
+        None,
+    ),
+    PortSpec::new(
+        "audio",
+        PortPayload::AudioPcm(PcmLayout::MixBus),
+        PortCodec::Any,
+        true,
+        None,
+    ),
+    PortSpec::new(
+        "widget",
+        PortPayload::WidgetOverlay,
+        PortCodec::Any,
+        false,
+        Some(PortFallback::EmptyOverlay),
+    ),
+    PortSpec::new(
+        "control",
+        PortPayload::ControlSignal,
+        PortCodec::Any,
+        false,
+        Some(PortFallback::IgnoreControl),
+    ),
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum CaptureNodeKind {
+    WaylandPortal,
+    PipeWire,
+    DrmKms,
+    SyntheticVideo,
+    AlsaAudio,
+}
+
+impl CaptureNodeKind {
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::WaylandPortal => "PORTAL WAYLAND",
+            Self::PipeWire => "PIPEWIRE",
+            Self::DrmKms => "DRM/KMS",
+            Self::SyntheticVideo => "SINTETICO",
+            Self::AlsaAudio => "ALSA MIC",
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::WaylandPortal => "wayland-portal",
+            Self::PipeWire => "pipewire",
+            Self::DrmKms => "drm-kms",
+            Self::SyntheticVideo => "synthetic-video",
+            Self::AlsaAudio => "alsa-audio",
+        }
+    }
+
+    pub const fn backend(self) -> CaptureBackendKind {
+        match self {
+            Self::WaylandPortal => CaptureBackendKind::WaylandPortal,
+            Self::PipeWire => CaptureBackendKind::PipeWire,
+            Self::DrmKms => CaptureBackendKind::DrmKms,
+            Self::SyntheticVideo => CaptureBackendKind::Synthetic,
+            Self::AlsaAudio => CaptureBackendKind::Alsa,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum FilterKind {
+    ColorDitherNoise,
+    AudioMix,
+}
+
+impl FilterKind {
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::ColorDitherNoise => "COLOR/TRAMA",
+            Self::AudioMix => "MEZCLA AUDIO",
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ColorDitherNoise => "color-dither-noise",
+            Self::AudioMix => "audio-mix",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum WidgetNodeKind {
+    Camera,
+    Text,
+    Image,
+    Chat,
+    Alert,
+    Donation,
+    Metrics,
+}
+
+impl WidgetNodeKind {
+    pub const ALL: [Self; 7] = [
+        Self::Camera,
+        Self::Text,
+        Self::Image,
+        Self::Chat,
+        Self::Alert,
+        Self::Donation,
+        Self::Metrics,
+    ];
+
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::Camera => "CAMARA",
+            Self::Text => "TEXTO",
+            Self::Image => "IMAGEN",
+            Self::Chat => "CHAT",
+            Self::Alert => "ALERTA",
+            Self::Donation => "DONAC",
+            Self::Metrics => "METRIC",
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Camera => "camera",
+            Self::Text => "text",
+            Self::Image => "image",
+            Self::Chat => "chat",
+            Self::Alert => "alert",
+            Self::Donation => "donation",
+            Self::Metrics => "metrics",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum OutputNodeKind {
+    Mkv,
+    Fmp4,
+    Twitch,
+    YouTube,
+    TikTok,
+    Rtmp,
+    Rtmps,
+    Srt,
+    Whip,
+}
+
+impl OutputNodeKind {
+    pub const ALL: [Self; 9] = [
+        Self::Mkv,
+        Self::Fmp4,
+        Self::Twitch,
+        Self::YouTube,
+        Self::TikTok,
+        Self::Rtmp,
+        Self::Rtmps,
+        Self::Srt,
+        Self::Whip,
+    ];
+
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::Mkv => "MKV",
+            Self::Fmp4 => "FMP4",
+            Self::Twitch => "TWITCH",
+            Self::YouTube => "YOUTUBE",
+            Self::TikTok => "TIKTOK",
+            Self::Rtmp => "RTMP",
+            Self::Rtmps => "RTMPS",
+            Self::Srt => "SRT",
+            Self::Whip => "WHIP",
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Mkv => "mkv",
+            Self::Fmp4 => "fmp4",
+            Self::Twitch => "twitch",
+            Self::YouTube => "youtube",
+            Self::TikTok => "tiktok",
+            Self::Rtmp => "rtmp",
+            Self::Rtmps => "rtmps",
+            Self::Srt => "srt",
+            Self::Whip => "whip",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum NodeKind {
+    Capture(CaptureNodeKind),
+    Filter(FilterKind),
+    Widget(WidgetNodeKind),
+    Output(OutputNodeKind),
+}
+
+impl NodeKind {
+    pub const fn type_name(self) -> &'static str {
+        match self {
+            Self::Capture(_) => "capture",
+            Self::Filter(_) => "filter",
+            Self::Widget(_) => "widget",
+            Self::Output(_) => "output",
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Capture(kind) => kind.name(),
+            Self::Filter(kind) => kind.name(),
+            Self::Widget(kind) => kind.name(),
+            Self::Output(kind) => kind.name(),
+        }
+    }
+
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::Capture(kind) => kind.label_es(),
+            Self::Filter(kind) => kind.label_es(),
+            Self::Widget(kind) => kind.label_es(),
+            Self::Output(kind) => kind.label_es(),
+        }
+    }
+
+    /// Typed input and output ports of a node kind.
+    pub const fn ports(self) -> (&'static [PortSpec], &'static [PortSpec]) {
+        match self {
+            Self::Capture(CaptureNodeKind::AlsaAudio) => (NO_PORTS, AUDIO_PCM_OUT),
+            Self::Capture(CaptureNodeKind::SyntheticVideo) => (NO_PORTS, VIDEO_RGBA_OUT),
+            Self::Capture(_) => (NO_PORTS, VIDEO_BGRA_OUT),
+            Self::Filter(FilterKind::ColorDitherNoise) => (VIDEO_IN, VIDEO_BGRA_OUT),
+            Self::Filter(FilterKind::AudioMix) => (AUDIO_MIX_IN, AUDIO_MIX_OUT),
+            Self::Widget(_) => (WIDGET_IN, WIDGET_OUT),
+            Self::Output(_) => (OUTPUT_IN, NO_PORTS),
+        }
+    }
+
+    pub const fn is_output(self) -> bool {
+        matches!(self, Self::Output(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum NodeAvailability {
+    Live,
+    Contract,
+    Unavailable,
+}
+
+impl NodeAvailability {
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::Live => "EN VIVO",
+            Self::Contract => "CONTRATO",
+            Self::Unavailable => "NO DISP.",
+        }
+    }
+}
+
+fn transport_availability(protocol: TransportProtocol) -> NodeAvailability {
+    protocol_statuses()
+        .into_iter()
+        .find(|status| status.protocol == protocol)
+        .map(|status| match status.availability {
+            TransportAvailability::Live => NodeAvailability::Live,
+            TransportAvailability::Contract => NodeAvailability::Contract,
+            TransportAvailability::Unavailable => NodeAvailability::Unavailable,
+        })
+        .unwrap_or(NodeAvailability::Unavailable)
+}
+
+fn social_availability(platform: PlatformKind) -> NodeAvailability {
+    if PlatformRegistry::new().connector(platform).is_none() {
+        return NodeAvailability::Unavailable;
+    }
+    transport_availability(TransportProtocol::Rtmp)
+}
+
+fn output_availability(kind: OutputNodeKind) -> NodeAvailability {
+    match kind {
+        OutputNodeKind::Mkv | OutputNodeKind::Fmp4 => NodeAvailability::Live,
+        OutputNodeKind::Rtmp => transport_availability(TransportProtocol::Rtmp),
+        OutputNodeKind::Rtmps => transport_availability(TransportProtocol::Rtmps),
+        OutputNodeKind::Srt => transport_availability(TransportProtocol::Srt),
+        OutputNodeKind::Whip => transport_availability(TransportProtocol::Whip),
+        OutputNodeKind::Twitch => social_availability(PlatformKind::Twitch),
+        OutputNodeKind::YouTube => social_availability(PlatformKind::YouTube),
+        OutputNodeKind::TikTok => {
+            let descriptor = PlatformRegistry::new()
+                .connector(PlatformKind::TikTok)
+                .map(|connector| connector.descriptor());
+            match descriptor {
+                None => NodeAvailability::Unavailable,
+                // Live API and ingest require TikTok approval: never `Live`.
+                Some(_) => NodeAvailability::Contract,
+            }
+        }
+    }
+}
+
+// TODO(opt-hw): node availability re-queries capture backends (filesystem
+// stats) and platform/transport registries on every call. Cache it in the
+// snapshot once per frame/probe instead of per rendered node.
+fn capture_availability(kind: CaptureNodeKind) -> NodeAvailability {
+    let registry = CaptureRegistry::platform();
+    for info in registry.backends() {
+        if info.kind == kind.backend() {
+            return match info.availability {
+                CaptureAvailability::Live => NodeAvailability::Live,
+                CaptureAvailability::Detected | CaptureAvailability::Contract => {
+                    NodeAvailability::Contract
+                }
+                CaptureAvailability::Unavailable => NodeAvailability::Unavailable,
+            };
+        }
+    }
+    NodeAvailability::Unavailable
+}
+
+pub fn node_availability(kind: NodeKind) -> NodeAvailability {
+    match kind {
+        NodeKind::Capture(kind) => capture_availability(kind),
+        NodeKind::Filter(_) | NodeKind::Widget(_) => NodeAvailability::Live,
+        NodeKind::Output(kind) => output_availability(kind),
+    }
+}
+
+fn parse_node_kind(type_name: &str, kind: &str) -> Option<NodeKind> {
+    match (type_name, kind) {
+        ("capture", "wayland-portal") => Some(NodeKind::Capture(CaptureNodeKind::WaylandPortal)),
+        ("capture", "pipewire") => Some(NodeKind::Capture(CaptureNodeKind::PipeWire)),
+        ("capture", "drm-kms") => Some(NodeKind::Capture(CaptureNodeKind::DrmKms)),
+        ("capture", "synthetic-video") => Some(NodeKind::Capture(CaptureNodeKind::SyntheticVideo)),
+        ("capture", "alsa-audio") => Some(NodeKind::Capture(CaptureNodeKind::AlsaAudio)),
+        ("filter", "color-dither-noise") => Some(NodeKind::Filter(FilterKind::ColorDitherNoise)),
+        ("filter", "audio-mix") => Some(NodeKind::Filter(FilterKind::AudioMix)),
+        ("widget", "camera") => Some(NodeKind::Widget(WidgetNodeKind::Camera)),
+        ("widget", "text") => Some(NodeKind::Widget(WidgetNodeKind::Text)),
+        ("widget", "image") => Some(NodeKind::Widget(WidgetNodeKind::Image)),
+        ("widget", "chat") => Some(NodeKind::Widget(WidgetNodeKind::Chat)),
+        ("widget", "alert") => Some(NodeKind::Widget(WidgetNodeKind::Alert)),
+        ("widget", "donation") => Some(NodeKind::Widget(WidgetNodeKind::Donation)),
+        ("widget", "metrics") => Some(NodeKind::Widget(WidgetNodeKind::Metrics)),
+        ("output", "mkv") => Some(NodeKind::Output(OutputNodeKind::Mkv)),
+        ("output", "fmp4") => Some(NodeKind::Output(OutputNodeKind::Fmp4)),
+        ("output", "twitch") => Some(NodeKind::Output(OutputNodeKind::Twitch)),
+        ("output", "youtube") => Some(NodeKind::Output(OutputNodeKind::YouTube)),
+        ("output", "tiktok") => Some(NodeKind::Output(OutputNodeKind::TikTok)),
+        ("output", "rtmp") => Some(NodeKind::Output(OutputNodeKind::Rtmp)),
+        ("output", "rtmps") => Some(NodeKind::Output(OutputNodeKind::Rtmps)),
+        ("output", "srt") => Some(NodeKind::Output(OutputNodeKind::Srt)),
+        ("output", "whip") => Some(NodeKind::Output(OutputNodeKind::Whip)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GraphNode {
+    pub id: u64,
+    pub kind: NodeKind,
+    pub title: String,
+    /// Graph-local pixel coordinates of the node's top-left corner.
+    pub x: i32,
+    pub y: i32,
+    pub subgraph: Option<u32>,
+    /// `[B]` bypass: the node is not evaluated and its output forwards the
+    /// upstream source straight to its consumers (no-op branch).
+    pub bypass: bool,
+    /// `[M]` mute: the node and every downstream consumer with required inputs
+    /// leave the active plan (recording lanes that do not depend on it keep
+    /// running).
+    pub muted: bool,
+    /// `[S]` solo: when any node is soloed, only the solo branches (solo
+    /// nodes plus their ancestors and descendants) stay in the active plan.
+    pub solo: bool,
+}
+
+impl GraphNode {
+    pub fn new(id: u64, kind: NodeKind, x: i32, y: i32, subgraph: Option<u32>) -> Self {
+        Self {
+            id,
+            kind,
+            title: kind.label_es().into(),
+            x: clamp_x(x),
+            y: clamp_y(y),
+            subgraph,
+            bypass: false,
+            muted: false,
+            solo: false,
+        }
+    }
+
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    pub fn inputs(&self) -> &'static [PortSpec] {
+        self.kind.ports().0
+    }
+
+    pub fn outputs(&self) -> &'static [PortSpec] {
+        self.kind.ports().1
+    }
+
+    pub fn is_source(&self) -> bool {
+        // A widget with only optional control inputs still generates events on
+        // its own, so "source" means "needs no required input".
+        self.inputs().iter().all(|port| !port.required)
+    }
+
+    pub fn availability(&self) -> NodeAvailability {
+        node_availability(self.kind)
+    }
+
+    /// Screen rectangle of an input port square in graph-local pixels.
+    pub fn input_port_xy(&self, port: u8) -> Option<(i32, i32)> {
+        port_xy(
+            self.x,
+            self.y,
+            u8::try_from(self.inputs().len()).ok()?,
+            port,
+            false,
+        )
+    }
+
+    pub fn output_port_xy(&self, port: u8) -> Option<(i32, i32)> {
+        port_xy(
+            self.x,
+            self.y,
+            u8::try_from(self.outputs().len()).ok()?,
+            port,
+            true,
+        )
+    }
+}
+
+/// Port square centers: inputs hug the left edge, outputs the right edge,
+/// spread vertically inside the node box.
+fn port_xy(x: i32, y: i32, count: u8, port: u8, output: bool) -> Option<(i32, i32)> {
+    if port >= count || count == 0 {
+        return None;
+    }
+    let spacing = (NODE_HEIGHT - 10) / i32::from(count).max(1);
+    let py = y + 6 + i32::from(port) * spacing;
+    let px = if output { x + NODE_WIDTH - 3 } else { x + 1 };
+    Some((px, py))
+}
+
+fn clamp_x(x: i32) -> i32 {
+    x.clamp(0, GRAPH_MAX_X)
+}
+
+fn clamp_y(y: i32) -> i32 {
+    y.clamp(0, GRAPH_MAX_Y)
+}
+
+/// Nature of a wire. Forward edges feed media or widgets. Feedback edges are
+/// the only cycles the DAG accepts: they must be explicitly declared, carry a
+/// `ControlSignal`, and are excluded from the topological order (the engine
+/// delays them by one tick).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum EdgeKind {
+    Forward,
+    Feedback,
+}
+
+impl EdgeKind {
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::Forward => "FLUJO",
+            Self::Feedback => "RETROALIMENTACION",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct GraphEdge {
+    pub from_node: u64,
+    pub from_port: u8,
+    pub to_node: u64,
+    pub to_port: u8,
+    pub kind: EdgeKind,
+}
+
+impl GraphEdge {
+    pub const fn forward(from_node: u64, from_port: u8, to_node: u64, to_port: u8) -> Self {
+        Self {
+            from_node,
+            from_port,
+            to_node,
+            to_port,
+            kind: EdgeKind::Forward,
+        }
+    }
+
+    pub const fn feedback(from_node: u64, from_port: u8, to_node: u64, to_port: u8) -> Self {
+        Self {
+            from_node,
+            from_port,
+            to_node,
+            to_port,
+            kind: EdgeKind::Feedback,
+        }
+    }
+
+    pub const fn is_feedback(&self) -> bool {
+        matches!(self.kind, EdgeKind::Feedback)
+    }
+}
+
+/// Parameter published by a compound subgraph (visible on its collapsed box
+/// and editable from the inspector without expanding the nodes).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublishedParam {
+    pub key: String,
+    pub value: String,
+}
+
+impl PublishedParam {
+    pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+}
+
+/// Collapsible subgraph. When it exposes boundary `inputs`/`outputs` and
+/// publishes `params` it behaves as a compound node (e.g. `CANAL 9:16`): the
+/// collapsed box shows the boundary ports, the published parameters and the
+/// aggregate state of the nodes inside, without disturbing the DAG.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Subgraph {
+    pub id: u32,
+    pub title: String,
+    /// Optional target canvas (`Some(1)` = 16:9, `Some(2)` = 9:16).
+    pub canvas: Option<u64>,
+    pub collapsed: bool,
+    /// Boundary input ports exposed on the collapsed box (video/audio feed
+    /// into the subgraph).
+    pub inputs: Vec<PortSpec>,
+    /// Boundary output ports exposed on the collapsed box.
+    pub outputs: Vec<PortSpec>,
+    /// Published parameters shown on the collapsed box.
+    pub params: Vec<PublishedParam>,
+}
+
+impl Subgraph {
+    pub fn new(id: u32, title: impl Into<String>, canvas: Option<u64>) -> Self {
+        Self {
+            id,
+            title: title.into(),
+            canvas,
+            collapsed: false,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            params: Vec::new(),
+        }
+    }
+
+    pub fn with_boundary(
+        mut self,
+        inputs: Vec<PortSpec>,
+        outputs: Vec<PortSpec>,
+        params: Vec<PublishedParam>,
+    ) -> Self {
+        self.inputs = inputs;
+        self.outputs = outputs;
+        self.params = params;
+        self
+    }
+
+    pub fn is_compound(&self) -> bool {
+        !self.inputs.is_empty() || !self.outputs.is_empty() || !self.params.is_empty()
+    }
+}
+
+/// Execution plan of a graph. `order` contains the *active* nodes (sources and
+/// forward edges only); `inactive` lists nodes left out because a node is
+/// `Contract`/`Unavailable` or lacks a required input from an inactive node,
+/// together with the reason. Degradation never invalidates the graph.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TopologicalPlan {
+    /// Deterministic execution order: incoming forward edges precede consumers.
+    pub order: Vec<u64>,
+    /// Nodes degraded out of the active plan, sorted by node id.
+    pub inactive: Vec<InactiveNode>,
+}
+
+impl TopologicalPlan {
+    /// True when every node is active (no degraded node).
+    pub fn is_fully_active(&self) -> bool {
+        self.inactive.is_empty()
+    }
+
+    pub fn is_active(&self, node: u64) -> bool {
+        self.order.contains(&node)
+    }
+}
+
+/// Node left out of the active plan and why.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InactiveNode {
+    pub node: u64,
+    pub availability: NodeAvailability,
+    pub reason: DegradeReason,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DegradeReason {
+    NodeAvailability(NodeAvailability),
+    SourceInactive(u64),
+    /// A consumer lost a required input because a bypassed node had no
+    /// compatible upstream source to forward (payload holds the bypassed node).
+    Bypassed(u64),
+    /// The node itself is muted (`[M]`).
+    Muted(u64),
+    /// The node is outside the active solo scope (`[S]`).
+    NotSolo(u64),
+}
+
+impl DegradeReason {
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::NodeAvailability(NodeAvailability::Live) => "ACTIVO",
+            Self::NodeAvailability(NodeAvailability::Contract) => "CONTRATO",
+            Self::NodeAvailability(NodeAvailability::Unavailable) => "NO DISPONIBLE",
+            Self::SourceInactive(_) => "ORIGEN INACTIVO",
+            Self::Bypassed(_) => "BYPASS",
+            Self::Muted(_) => "SILENCIADO",
+            Self::NotSolo(_) => "FUERA DE SOLO",
+        }
+    }
+}
+
+/// Drop policy attached to a compiled branch. Local recordings never drop;
+/// external outputs use the bounded queue with keyframe resync (DropOldest).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BranchDropPolicy {
+    NeverDrop,
+    DropOldestResyncKeyframe,
+}
+
+pub const fn drop_policy_for_node(kind: OutputNodeKind) -> BranchDropPolicy {
+    match kind {
+        OutputNodeKind::Mkv | OutputNodeKind::Fmp4 => BranchDropPolicy::NeverDrop,
+        _ => BranchDropPolicy::DropOldestResyncKeyframe,
+    }
+}
+
+/// Resolved wire entering a branch step. `from == None` means the input is
+/// resolved through `fallback` or left disconnected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BranchInput {
+    pub from: Option<(u64, u8)>,
+    pub conversion: Conversion,
+    pub fallback: Option<PortFallback>,
+}
+
+/// One node inside a compiled branch, in topological order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BranchStep {
+    pub node: u64,
+    pub availability: NodeAvailability,
+    pub bypassed: bool,
+    pub inputs: Vec<BranchInput>,
+}
+
+/// Executable branch ending in an output node (or a terminal node when the
+/// graph has no outputs yet). Steps carry the solved upstream wires so a
+/// bypassed node is never evaluated and its consumers read straight from the
+/// real producer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Branch {
+    pub source_node: u64,
+    pub output_node: Option<u64>,
+    pub steps: Vec<BranchStep>,
+    pub active: bool,
+    pub reason: Option<DegradeReason>,
+    pub drop_policy: BranchDropPolicy,
+}
+
+/// Compiled execution plan of the whole graph: one branch per output, the
+/// deterministic evaluation order and every degraded node with its reason.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BranchPlan {
+    pub branches: Vec<Branch>,
+    pub active_order: Vec<u64>,
+    pub inactive: Vec<InactiveNode>,
+    /// Nodes currently marked `[S]` so runners can expose the flag in metrics.
+    pub solo_nodes: Vec<u64>,
+}
+
+/// State of the last-frame/last-segment cache of a node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheState {
+    Empty,
+    Valid,
+    Stale,
+    Bypassed,
+    Muted,
+}
+
+/// Reason a packet was dropped on an output node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DropKind {
+    QueueFull,
+    AwaitingKeyframe,
+    SinkFailed,
+    OutputClosed,
+    SyntheticBlocked,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NodeDropCounters {
+    pub queue_full: u64,
+    pub awaiting_keyframe: u64,
+    pub sink_failed: u64,
+    pub output_closed: u64,
+    pub synthetic_blocked: u64,
+}
+
+impl NodeDropCounters {
+    pub const fn total(&self) -> u64 {
+        self.queue_full
+            + self.awaiting_keyframe
+            + self.sink_failed
+            + self.output_closed
+            + self.synthetic_blocked
+    }
+
+    pub fn add(&mut self, kind: DropKind) {
+        match kind {
+            DropKind::QueueFull => self.queue_full = self.queue_full.saturating_add(1),
+            DropKind::AwaitingKeyframe => {
+                self.awaiting_keyframe = self.awaiting_keyframe.saturating_add(1);
+            }
+            DropKind::SinkFailed => self.sink_failed = self.sink_failed.saturating_add(1),
+            DropKind::OutputClosed => self.output_closed = self.output_closed.saturating_add(1),
+            DropKind::SyntheticBlocked => {
+                self.synthetic_blocked = self.synthetic_blocked.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// Per-node live metrics exposed by [`GraphRunner::metrics`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NodeMetrics {
+    pub node: u64,
+    pub evals: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub bypassed: bool,
+    pub muted: bool,
+    pub solo: bool,
+    pub last_eval_ns: u64,
+    pub total_eval_ns: u64,
+    pub max_eval_ns: u64,
+    pub drop_counters: NodeDropCounters,
+    pub cache_state: CacheState,
+    pub availability: NodeAvailability,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BranchMetrics {
+    pub node: u64,
+    pub active: bool,
+    pub drop_policy: BranchDropPolicy,
+    pub reason: Option<DegradeReason>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GraphMetrics {
+    pub nodes: Vec<NodeMetrics>,
+    pub branches: Vec<BranchMetrics>,
+    pub compiled_at_seq: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GraphError {
+    SchemaVersion(u32),
+    DuplicateNode(u64),
+    DuplicateSubgraph(u32),
+    UnknownNode(u64),
+    UnknownSubgraph(u32),
+    PortOutOfRange {
+        node: u64,
+        port: u8,
+    },
+    SelfLoop(u64),
+    DuplicateEdge,
+    InputOccupied {
+        node: u64,
+        port: u8,
+    },
+    IncompatiblePorts {
+        from: u64,
+        to: u64,
+    },
+    IncompatiblePayloads {
+        from: u64,
+        from_port: u8,
+        to: u64,
+        to_port: u8,
+        from_payload: PortPayload,
+        to_payload: PortPayload,
+    },
+    FeedbackNotControl {
+        from: u64,
+        from_port: u8,
+    },
+    MissingRequiredInput {
+        node: u64,
+        port: u8,
+    },
+    Cycle,
+    Unreachable(u64),
+    Json(String),
+    UnknownPreset(String),
+}
+
+impl fmt::Display for GraphError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SchemaVersion(version) => {
+                write!(
+                    formatter,
+                    "grafo: version de esquema {version} no soportada"
+                )
+            }
+            Self::DuplicateNode(id) => write!(formatter, "grafo: nodo duplicado {id}"),
+            Self::DuplicateSubgraph(id) => write!(formatter, "grafo: subgrafo duplicado {id}"),
+            Self::UnknownNode(id) => write!(formatter, "grafo: nodo {id} no existe"),
+            Self::UnknownSubgraph(id) => write!(formatter, "grafo: subgrafo {id} no existe"),
+            Self::PortOutOfRange { node, port } => {
+                write!(
+                    formatter,
+                    "grafo: puerto {port} fuera de rango en nodo {node}"
+                )
+            }
+            Self::SelfLoop(id) => write!(formatter, "grafo: bucle en nodo {id}"),
+            Self::DuplicateEdge => write!(formatter, "grafo: cable duplicado"),
+            Self::InputOccupied { node, port } => {
+                write!(
+                    formatter,
+                    "grafo: entrada {port} del nodo {node} ya conectada"
+                )
+            }
+            Self::IncompatiblePorts { from, to } => {
+                write!(formatter, "grafo: puertos incompatibles {from} -> {to}")
+            }
+            Self::IncompatiblePayloads {
+                from,
+                from_port,
+                to,
+                to_port,
+                from_payload,
+                to_payload,
+            } => {
+                write!(
+                    formatter,
+                    "grafo: conversion no declarada {from}:{from_port} ({} ) -> {to}:{to_port} ({})",
+                    from_payload.label_es(),
+                    to_payload.label_es()
+                )
+            }
+            Self::FeedbackNotControl { from, from_port } => {
+                write!(
+                    formatter,
+                    "grafo: la retroalimentacion {from}:{from_port} debe ser CONTROL"
+                )
+            }
+            Self::MissingRequiredInput { node, port } => {
+                write!(formatter, "grafo: falta entrada {port} en nodo {node}")
+            }
+            Self::Cycle => write!(formatter, "grafo: ciclo detectado"),
+            Self::Unreachable(id) => write!(formatter, "grafo: nodo {id} sin origen"),
+            Self::Json(message) => write!(formatter, "grafo: JSON invalido ({message})"),
+            Self::UnknownPreset(name) => write!(formatter, "grafo: preset {name} desconocido"),
+        }
+    }
+}
+
+impl std::error::Error for GraphError {}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Graph {
+    pub schema_version: u32,
+    pub subgraphs: Vec<Subgraph>,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+}
+
+impl Default for Graph {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Graph {
+    pub fn new() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            subgraphs: Vec::new(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        }
+    }
+
+    /// One-click recording preset: Wayland/PipeWire video + ALSA mic through
+    /// the color/dither/noise filter into a local MKV, fanned out to a 9:16
+    /// TikTok subgraph (contract-only) sharing the same sources.
+    pub fn preset_local_mkv_1min() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            subgraphs: vec![
+                Subgraph::new(1, "16:9 LOCAL", Some(1)),
+                // Compound node: the collapsed 9:16 channel exposes its
+                // boundary ports and published parameters on one box.
+                Subgraph::new(2, "CANAL 9:16", Some(2)).with_boundary(
+                    vec![
+                        PortSpec::new(
+                            "video",
+                            PortPayload::VideoFrame(VideoLayout::Bgra8),
+                            PortCodec::Any,
+                            false,
+                            None,
+                        ),
+                        PortSpec::new(
+                            "audio",
+                            PortPayload::AudioPcm(PcmLayout::S16Le),
+                            PortCodec::Any,
+                            false,
+                            None,
+                        ),
+                    ],
+                    Vec::new(),
+                    vec![
+                        PublishedParam::new("bitrate_kbps", "6000"),
+                        PublishedParam::new("resolucion", "1080x1920"),
+                    ],
+                ),
+            ],
+            nodes: vec![
+                GraphNode::new(
+                    1,
+                    NodeKind::Capture(CaptureNodeKind::WaylandPortal),
+                    8,
+                    24,
+                    Some(1),
+                )
+                .with_title("PANTALLA"),
+                GraphNode::new(
+                    2,
+                    NodeKind::Capture(CaptureNodeKind::AlsaAudio),
+                    8,
+                    92,
+                    Some(1),
+                )
+                .with_title("MIC ALSA"),
+                GraphNode::new(
+                    3,
+                    NodeKind::Filter(FilterKind::ColorDitherNoise),
+                    140,
+                    24,
+                    Some(1),
+                )
+                .with_title("COLOR/TRAMA"),
+                GraphNode::new(4, NodeKind::Output(OutputNodeKind::Mkv), 296, 48, Some(1))
+                    .with_title("GRABAR MKV"),
+                GraphNode::new(5, NodeKind::Widget(WidgetNodeKind::Text), 140, 100, Some(1))
+                    .with_title("TEXTO"),
+                GraphNode::new(
+                    6,
+                    NodeKind::Output(OutputNodeKind::TikTok),
+                    432,
+                    60,
+                    Some(2),
+                )
+                .with_title("TIKTOK 9:16"),
+            ],
+            edges: vec![
+                GraphEdge::forward(1, 0, 3, 0),
+                GraphEdge::forward(2, 0, 4, 1),
+                GraphEdge::forward(2, 0, 6, 1),
+                GraphEdge::forward(3, 0, 4, 0),
+                GraphEdge::forward(3, 0, 6, 0),
+                GraphEdge::forward(5, 0, 4, 2),
+                GraphEdge::forward(5, 1, 4, 3),
+            ],
+        }
+    }
+
+    /// Returns a built-in preset by name (see [`PRESETS`]) after validating it.
+    pub fn preset(name: &str) -> Result<Self, GraphError> {
+        let graph = match name {
+            "16:9-twitch" => Self::preset_16_9_twitch(),
+            "dual-16x9-9x16" => Self::preset_dual_16x9_9x16(),
+            "local-mkv-1min" => Self::preset_local_mkv_1min(),
+            other => return Err(GraphError::UnknownPreset(other.to_string())),
+        };
+        graph.validate()?;
+        Ok(graph)
+    }
+
+    /// 16:9 single-output preset: Wayland/PipeWire video + ALSA mic through the
+    /// color/dither/noise filter into a Twitch output, with the chat widget
+    /// wired as overlay/control.
+    pub fn preset_16_9_twitch() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            subgraphs: vec![Subgraph::new(1, "16:9 TWITCH", Some(1))],
+            nodes: vec![
+                GraphNode::new(
+                    1,
+                    NodeKind::Capture(CaptureNodeKind::WaylandPortal),
+                    8,
+                    24,
+                    Some(1),
+                )
+                .with_title("PANTALLA"),
+                GraphNode::new(
+                    2,
+                    NodeKind::Capture(CaptureNodeKind::AlsaAudio),
+                    8,
+                    92,
+                    Some(1),
+                )
+                .with_title("MIC ALSA"),
+                GraphNode::new(
+                    3,
+                    NodeKind::Filter(FilterKind::ColorDitherNoise),
+                    140,
+                    24,
+                    Some(1),
+                )
+                .with_title("COLOR/TRAMA"),
+                GraphNode::new(
+                    4,
+                    NodeKind::Output(OutputNodeKind::Twitch),
+                    296,
+                    48,
+                    Some(1),
+                )
+                .with_title("TWITCH 16:9"),
+                GraphNode::new(5, NodeKind::Widget(WidgetNodeKind::Chat), 140, 100, Some(1))
+                    .with_title("CHAT"),
+            ],
+            edges: vec![
+                GraphEdge::forward(1, 0, 3, 0),
+                GraphEdge::forward(2, 0, 4, 1),
+                GraphEdge::forward(3, 0, 4, 0),
+                GraphEdge::forward(5, 0, 4, 2),
+                GraphEdge::forward(5, 1, 4, 3),
+            ],
+        }
+    }
+
+    /// Dual preset: identical to `local-mkv-1min` (16:9 MKV + 9:16 TikTok
+    /// channel sharing sources) with the 16:9 lane modeled as a Twitch output.
+    pub fn preset_dual_16x9_9x16() -> Self {
+        let mut graph = Self::preset_local_mkv_1min();
+        graph.subgraphs[0] = Subgraph::new(1, "16:9 TWITCH", Some(1));
+        if let Some(node) = graph.nodes.iter_mut().find(|node| node.id == 4) {
+            node.kind = NodeKind::Output(OutputNodeKind::Twitch);
+            node.title = "TWITCH 16:9".into();
+        }
+        graph
+    }
+
+    pub fn node(&self, id: u64) -> Option<&GraphNode> {
+        self.nodes.iter().find(|node| node.id == id)
+    }
+
+    pub fn subgraph(&self, id: u32) -> Option<&Subgraph> {
+        self.subgraphs.iter().find(|subgraph| subgraph.id == id)
+    }
+
+    pub fn nodes_in_subgraph(&self, id: u32) -> Vec<&GraphNode> {
+        self.nodes
+            .iter()
+            .filter(|node| node.subgraph == Some(id))
+            .collect()
+    }
+
+    pub fn add_subgraph(&mut self, title: impl Into<String>, canvas: Option<u64>) -> u32 {
+        let id = self
+            .subgraphs
+            .iter()
+            .map(|subgraph| subgraph.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.subgraphs.push(Subgraph::new(id, title, canvas));
+        id
+    }
+
+    pub fn add_node(
+        &mut self,
+        kind: NodeKind,
+        x: i32,
+        y: i32,
+        subgraph: Option<u32>,
+    ) -> Result<u64, GraphError> {
+        if let Some(id) = subgraph {
+            if self.subgraph(id).is_none() {
+                return Err(GraphError::UnknownSubgraph(id));
+            }
+        }
+        let id = self
+            .nodes
+            .iter()
+            .map(|node| node.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.nodes.push(GraphNode::new(id, kind, x, y, subgraph));
+        Ok(id)
+    }
+
+    pub fn remove_node(&mut self, id: u64) -> Result<(), GraphError> {
+        let before = self.nodes.len();
+        self.nodes.retain(|node| node.id != id);
+        if self.nodes.len() == before {
+            return Err(GraphError::UnknownNode(id));
+        }
+        self.edges
+            .retain(|edge| edge.from_node != id && edge.to_node != id);
+        Ok(())
+    }
+
+    pub fn move_node(&mut self, id: u64, x: i32, y: i32) -> Result<(), GraphError> {
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == id)
+            .ok_or(GraphError::UnknownNode(id))?;
+        node.x = clamp_x(x);
+        node.y = clamp_y(y);
+        Ok(())
+    }
+
+    pub fn set_subgraph_collapsed(&mut self, id: u32, collapsed: bool) -> Result<(), GraphError> {
+        let subgraph = self
+            .subgraphs
+            .iter_mut()
+            .find(|subgraph| subgraph.id == id)
+            .ok_or(GraphError::UnknownSubgraph(id))?;
+        subgraph.collapsed = collapsed;
+        Ok(())
+    }
+
+    /// Flips a subgraph between expanded and collapsed and returns the new
+    /// `collapsed` flag.
+    pub fn toggle_subgraph(&mut self, id: u32) -> Result<bool, GraphError> {
+        let subgraph = self
+            .subgraphs
+            .iter_mut()
+            .find(|subgraph| subgraph.id == id)
+            .ok_or(GraphError::UnknownSubgraph(id))?;
+        subgraph.collapsed = !subgraph.collapsed;
+        Ok(subgraph.collapsed)
+    }
+
+    /// `[B]` bypass: the node is skipped and its outputs forward the upstream
+    /// source straight to consumers. Returns the new flag.
+    pub fn set_node_bypass(&mut self, id: u64, bypass: bool) -> Result<(), GraphError> {
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == id)
+            .ok_or(GraphError::UnknownNode(id))?;
+        node.bypass = bypass;
+        Ok(())
+    }
+
+    /// `[M]` mute: the node leaves the active plan; downstream lanes that do
+    /// not depend on it keep running.
+    pub fn set_node_muted(&mut self, id: u64, muted: bool) -> Result<(), GraphError> {
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == id)
+            .ok_or(GraphError::UnknownNode(id))?;
+        node.muted = muted;
+        Ok(())
+    }
+
+    /// `[S]` solo: enabling it clears solo on every other node. When any node
+    /// is soloed, only solo nodes, their ancestors and descendants stay active.
+    pub fn set_node_solo(&mut self, id: u64, solo: bool) -> Result<(), GraphError> {
+        if self.node(id).is_none() {
+            return Err(GraphError::UnknownNode(id));
+        }
+        if solo {
+            for node in &mut self.nodes {
+                node.solo = node.id == id;
+            }
+        } else if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
+            node.solo = false;
+        }
+        Ok(())
+    }
+
+    pub fn toggle_node_bypass(&mut self, id: u64) -> Result<bool, GraphError> {
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == id)
+            .ok_or(GraphError::UnknownNode(id))?;
+        node.bypass = !node.bypass;
+        Ok(node.bypass)
+    }
+
+    pub fn toggle_node_muted(&mut self, id: u64) -> Result<bool, GraphError> {
+        let node = self
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == id)
+            .ok_or(GraphError::UnknownNode(id))?;
+        node.muted = !node.muted;
+        Ok(node.muted)
+    }
+
+    pub fn toggle_node_solo(&mut self, id: u64) -> Result<bool, GraphError> {
+        let next = !self.node(id).ok_or(GraphError::UnknownNode(id))?.solo;
+        self.set_node_solo(id, next)?;
+        Ok(next)
+    }
+
+    /// Solved wire for an input port after bypass forwarding: follows bypassed
+    /// nodes upstream (chaining) and returns the real producing node/port plus
+    /// the conversion to the consumer's port. A direct non-bypassed source
+    /// resolves to itself. When a bypassed node has no compatible upstream to
+    /// forward, the wire resolves to `None` so the consumer falls back to the
+    /// port's declared fallback (optional) or degrades as `Bypassed`
+    /// (required).
+    fn resolved_input(
+        &self,
+        node: u64,
+        port: u8,
+        bypassed: &BTreeSet<u64>,
+    ) -> Option<(u64, u8, Conversion)> {
+        let consumer = self.node(node)?;
+        let consumer_port = consumer.inputs().get(usize::from(port))?;
+        let mut current = self.input_source(node, port)?;
+        let mut budget = self.nodes.len().saturating_add(1);
+        while budget > 0 {
+            budget -= 1;
+            let source = self.node(current.0)?;
+            let source_port = source.outputs().get(usize::from(current.1))?;
+            if bypassed.contains(&source.id) {
+                let mut forwarded = None;
+                for (index, _input_port) in source.inputs().iter().enumerate() {
+                    let input_index = u8::try_from(index).unwrap_or(u8::MAX);
+                    let Some(upstream) = self.input_source(source.id, input_index) else {
+                        continue;
+                    };
+                    let Some(upstream_node) = self.node(upstream.0) else {
+                        continue;
+                    };
+                    let Some(upstream_port) = upstream_node.outputs().get(usize::from(upstream.1))
+                    else {
+                        continue;
+                    };
+                    // Forward only a wire that can carry the bypassed node's
+                    // output payload to its consumers with a declared
+                    // conversion.
+                    if resolve_conversion(upstream_port, source_port).is_ok()
+                        && resolve_conversion(upstream_port, consumer_port).is_ok()
+                    {
+                        forwarded = Some(upstream);
+                        break;
+                    }
+                }
+                current = forwarded?;
+                continue;
+            }
+            let conversion = resolve_conversion(source_port, consumer_port).ok()?;
+            return Some((current.0, current.1, conversion));
+        }
+        None
+    }
+
+    /// Compiled per-branch execution plan. `BranchStep::bypassed` marks nodes
+    /// whose own work is skipped; their wires still resolve transparently to
+    /// the upstream producer in `BranchStep::inputs`.
+    ///
+    /// Semantics, in precedence order:
+    /// 1. `muted` nodes and every node that depends on them through a
+    ///    required input leave the plan (`Muted` / `SourceInactive`).
+    /// 2. When any node is `solo`, only solo nodes plus their ancestors and
+    ///    descendants stay (`NotSolo` for the rest).
+    /// 3. Availability `Contract`/`Unavailable` degrades the node and its
+    ///    required-input descendants (`NodeAvailability` / `SourceInactive`).
+    /// 4. `bypass` skips the node and forwards its upstream wire to consumers;
+    ///    if a required consumer ends up without a compatible source, it is
+    ///    reported as `Bypassed`.
+    pub fn compile_with_availability<F>(&self, availability: F) -> Result<BranchPlan, GraphError>
+    where
+        F: Fn(NodeKind) -> NodeAvailability,
+    {
+        let base = self.validate()?;
+        let soloing = self.nodes.iter().any(|node| node.solo);
+        let mut availability_of: BTreeMap<u64, NodeAvailability> = BTreeMap::new();
+        for node in &self.nodes {
+            availability_of.insert(node.id, availability(node.kind));
+        }
+
+        // Solo scope: solo nodes plus their ancestors and descendants through
+        // forward edges.
+        let mut solo_scope: BTreeSet<u64> = BTreeSet::new();
+        if soloing {
+            let seeds: Vec<u64> = self
+                .nodes
+                .iter()
+                .filter(|node| node.solo)
+                .map(|node| node.id)
+                .collect();
+            for seed in seeds {
+                solo_scope.insert(seed);
+                let mut queue = VecDeque::new();
+                queue.push_back(seed);
+                let mut seen = BTreeSet::new();
+                seen.insert(seed);
+                while let Some(current) = queue.pop_front() {
+                    for edge in self
+                        .edges
+                        .iter()
+                        .filter(|edge| edge.from_node == current && !edge.is_feedback())
+                    {
+                        if seen.insert(edge.to_node) {
+                            solo_scope.insert(edge.to_node);
+                            queue.push_back(edge.to_node);
+                        }
+                    }
+                }
+                let mut queue = VecDeque::new();
+                queue.push_back(seed);
+                let mut seen = BTreeSet::new();
+                seen.insert(seed);
+                while let Some(current) = queue.pop_front() {
+                    for edge in self
+                        .edges
+                        .iter()
+                        .filter(|edge| edge.to_node == current && !edge.is_feedback())
+                    {
+                        if seen.insert(edge.from_node) {
+                            solo_scope.insert(edge.from_node);
+                            queue.push_back(edge.from_node);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bypassed nodes: evaluated-skipped nodes whose wires forward the
+        // upstream producer straight to consumers. Sources have no upstream to
+        // forward and outputs have no consumers, so neither is bypassed.
+        let bypassed: BTreeSet<u64> = self
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.bypass
+                    && !node.muted
+                    && !node.kind.is_output()
+                    && !node.inputs().is_empty()
+                    && (!soloing || solo_scope.contains(&node.id))
+                    && availability_of
+                        .get(&node.id)
+                        .is_some_and(|avail| *avail == NodeAvailability::Live)
+            })
+            .map(|node| node.id)
+            .collect();
+
+        // Resolve every input port (bypass chains solved to the real producer).
+        let mut resolved: BTreeMap<u64, Vec<BranchInput>> = BTreeMap::new();
+        for node in &self.nodes {
+            let mut inputs = Vec::with_capacity(node.inputs().len());
+            for (index, port) in node.inputs().iter().enumerate() {
+                let port_index = u8::try_from(index).unwrap_or(u8::MAX);
+                let source = self.input_source(node.id, port_index);
+                let computed = match source {
+                    Some(_) => self.resolved_input(node.id, port_index, &bypassed),
+                    None => None,
+                };
+                let input = match computed {
+                    Some((from_node, from_port, conversion)) => BranchInput {
+                        from: Some((from_node, from_port)),
+                        conversion,
+                        fallback: port.fallback,
+                    },
+                    None => BranchInput {
+                        from: None,
+                        conversion: Conversion::Identity,
+                        fallback: port.fallback,
+                    },
+                };
+                inputs.push(input);
+            }
+            resolved.insert(node.id, inputs);
+        }
+
+        let mut reasons: BTreeMap<u64, DegradeReason> = BTreeMap::new();
+        let mut effective: BTreeSet<u64> = BTreeSet::new();
+
+        for id in &base.order {
+            let Some(node) = self.node(*id) else {
+                continue;
+            };
+            if node.muted {
+                reasons.insert(*id, DegradeReason::Muted(*id));
+                continue;
+            }
+            if soloing && !solo_scope.contains(id) {
+                reasons.insert(*id, DegradeReason::NotSolo(*id));
+                continue;
+            }
+            if bypassed.contains(id) {
+                // Transparent: not evaluated, not listed inactive.
+                continue;
+            }
+            let availability = availability_of
+                .get(id)
+                .copied()
+                .unwrap_or(NodeAvailability::Live);
+            if availability != NodeAvailability::Live {
+                reasons.insert(*id, DegradeReason::NodeAvailability(availability));
+                continue;
+            }
+            let mut degrade: Option<DegradeReason> = None;
+            let inputs = resolved.get(id).cloned().unwrap_or_default();
+            for (index, port) in node.inputs().iter().enumerate() {
+                if !port.required {
+                    continue;
+                }
+                let port_index = u8::try_from(index).unwrap_or(u8::MAX);
+                let Some(source) = self.input_source(*id, port_index) else {
+                    continue;
+                };
+                let input = inputs.get(index);
+                let from = input.and_then(|entry| entry.from);
+                let real_from = match from {
+                    Some((real, _)) => real,
+                    None => {
+                        // The wire went through a bypassed node that had no
+                        // compatible upstream to forward.
+                        degrade = Some(DegradeReason::Bypassed(source.0));
+                        break;
+                    }
+                };
+                if reasons.contains_key(&real_from) || !effective.contains(&real_from) {
+                    degrade = Some(DegradeReason::SourceInactive(real_from));
+                    break;
+                }
+            }
+            if let Some(reason) = degrade {
+                reasons.insert(*id, reason);
+            } else {
+                effective.insert(*id);
+            }
+        }
+
+        let mut steps_for: BTreeMap<u64, BranchStep> = BTreeMap::new();
+        for id in &base.order {
+            let Some(node) = self.node(*id) else {
+                continue;
+            };
+            steps_for.insert(
+                *id,
+                BranchStep {
+                    node: *id,
+                    availability: availability_of
+                        .get(id)
+                        .copied()
+                        .unwrap_or_else(|| node_availability(node.kind)),
+                    bypassed: bypassed.contains(id),
+                    inputs: resolved.get(id).cloned().unwrap_or_default(),
+                },
+            );
+        }
+
+        let active_order: Vec<u64> = base
+            .order
+            .iter()
+            .copied()
+            .filter(|id| effective.contains(id) && !bypassed.contains(id))
+            .collect();
+
+        let mut output_ids: Vec<u64> = self
+            .nodes
+            .iter()
+            .filter(|node| node.kind.is_output())
+            .map(|node| node.id)
+            .collect();
+        output_ids.sort_unstable();
+        if output_ids.is_empty() {
+            output_ids = self
+                .nodes
+                .iter()
+                .filter(|node| {
+                    !self
+                        .edges
+                        .iter()
+                        .any(|edge| !edge.is_feedback() && edge.from_node == node.id)
+                })
+                .map(|node| node.id)
+                .collect();
+            output_ids.sort_unstable();
+        }
+
+        let mut branches = Vec::with_capacity(output_ids.len());
+        for output in output_ids {
+            let reachable = self.ancestors_inclusive(output);
+            let steps: Vec<BranchStep> = base
+                .order
+                .iter()
+                .filter(|id| reachable.contains(id))
+                .filter_map(|id| steps_for.get(id).cloned())
+                .collect();
+            let reason = reasons.get(&output).copied();
+            let is_active = effective.contains(&output) && reason.is_none();
+            let drop_policy = self
+                .node(output)
+                .map(|node| match node.kind {
+                    NodeKind::Output(kind) => drop_policy_for_node(kind),
+                    _ => BranchDropPolicy::NeverDrop,
+                })
+                .unwrap_or(BranchDropPolicy::NeverDrop);
+            branches.push(Branch {
+                source_node: output,
+                output_node: Some(output),
+                steps,
+                active: is_active,
+                reason,
+                drop_policy,
+            });
+        }
+
+        let inactive: Vec<InactiveNode> =
+            self.nodes
+                .iter()
+                .filter(|node| {
+                    !effective.contains(&node.id)
+                        && !bypassed.contains(&node.id)
+                        && reasons.contains_key(&node.id)
+                })
+                .map(|node| InactiveNode {
+                    node: node.id,
+                    availability: availability_of
+                        .get(&node.id)
+                        .copied()
+                        .unwrap_or_else(|| node_availability(node.kind)),
+                    reason: reasons.get(&node.id).copied().unwrap_or(
+                        DegradeReason::NodeAvailability(NodeAvailability::Unavailable),
+                    ),
+                })
+                .collect();
+
+        let solo_nodes: Vec<u64> = self
+            .nodes
+            .iter()
+            .filter(|node| node.solo)
+            .map(|node| node.id)
+            .collect();
+
+        Ok(BranchPlan {
+            branches,
+            active_order,
+            inactive,
+            solo_nodes,
+        })
+    }
+
+    /// Compiled execution plan using real host availability.
+    pub fn execution_plan(&self) -> Result<BranchPlan, GraphError> {
+        self.compile_with_availability(node_availability)
+    }
+
+    /// Nodes that can reach `target` following forward edges, including it.
+    fn ancestors_inclusive(&self, target: u64) -> BTreeSet<u64> {
+        let mut set = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(target);
+        set.insert(target);
+        while let Some(current) = queue.pop_front() {
+            for edge in self
+                .edges
+                .iter()
+                .filter(|edge| edge.to_node == current && !edge.is_feedback())
+            {
+                if set.insert(edge.from_node) {
+                    queue.push_back(edge.from_node);
+                }
+            }
+        }
+        set
+    }
+
+    pub fn edge_exists(&self, from_node: u64, from_port: u8, to_node: u64, to_port: u8) -> bool {
+        self.edges.iter().any(|edge| {
+            edge.from_node == from_node
+                && edge.from_port == from_port
+                && edge.to_node == to_node
+                && edge.to_port == to_port
+        })
+    }
+
+    /// Source feeding an input port, if any.
+    pub fn input_source(&self, node: u64, port: u8) -> Option<(u64, u8)> {
+        self.edges
+            .iter()
+            .find(|edge| edge.to_node == node && edge.to_port == port)
+            .map(|edge| (edge.from_node, edge.from_port))
+    }
+
+    /// True when `to` is reachable from `from` following forward edges.
+    pub fn reaches(&self, from: u64, to: u64) -> bool {
+        if from == to {
+            return true;
+        }
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(from);
+        visited.insert(from);
+        while let Some(current) = queue.pop_front() {
+            for edge in self
+                .edges
+                .iter()
+                .filter(|edge| edge.from_node == current && !edge.is_feedback())
+            {
+                if edge.to_node == to {
+                    return true;
+                }
+                if visited.insert(edge.to_node) {
+                    queue.push_back(edge.to_node);
+                }
+            }
+        }
+        false
+    }
+
+    pub fn connect(
+        &mut self,
+        from_node: u64,
+        from_port: u8,
+        to_node: u64,
+        to_port: u8,
+    ) -> Result<(), GraphError> {
+        self.connect_edge(from_node, from_port, to_node, to_port, EdgeKind::Forward)
+    }
+
+    /// Declares an explicit feedback wire. Feedback edges are the only cycles
+    /// the DAG accepts: they must carry a `ControlSignal` and are excluded from
+    /// the topological order (the engine delays them by one tick). Forward
+    /// edges closing a loop are always rejected with [`GraphError::Cycle`].
+    pub fn connect_feedback(
+        &mut self,
+        from_node: u64,
+        from_port: u8,
+        to_node: u64,
+        to_port: u8,
+    ) -> Result<(), GraphError> {
+        self.connect_edge(from_node, from_port, to_node, to_port, EdgeKind::Feedback)
+    }
+
+    fn connect_edge(
+        &mut self,
+        from_node: u64,
+        from_port: u8,
+        to_node: u64,
+        to_port: u8,
+        kind: EdgeKind,
+    ) -> Result<(), GraphError> {
+        if from_node == to_node {
+            return Err(GraphError::SelfLoop(from_node));
+        }
+        let source = self
+            .node(from_node)
+            .ok_or(GraphError::UnknownNode(from_node))?;
+        let target = self.node(to_node).ok_or(GraphError::UnknownNode(to_node))?;
+        let Some(out_port) = source.outputs().get(usize::from(from_port)) else {
+            return Err(GraphError::PortOutOfRange {
+                node: from_node,
+                port: from_port,
+            });
+        };
+        let Some(in_port) = target.inputs().get(usize::from(to_port)) else {
+            return Err(GraphError::PortOutOfRange {
+                node: to_node,
+                port: to_port,
+            });
+        };
+        match resolve_conversion(out_port, in_port) {
+            Ok(_) => {}
+            Err(PortCompatError::Kind { .. } | PortCompatError::Codec) => {
+                return Err(GraphError::IncompatiblePorts {
+                    from: from_node,
+                    to: to_node,
+                });
+            }
+            Err(PortCompatError::UndeclaredConversion { from, to }) => {
+                return Err(GraphError::IncompatiblePayloads {
+                    from: from_node,
+                    from_port,
+                    to: to_node,
+                    to_port,
+                    from_payload: from,
+                    to_payload: to,
+                });
+            }
+        }
+        if kind == EdgeKind::Feedback && !matches!(out_port.payload, PortPayload::ControlSignal) {
+            return Err(GraphError::FeedbackNotControl {
+                from: from_node,
+                from_port,
+            });
+        }
+        if self.edge_exists(from_node, from_port, to_node, to_port) {
+            return Err(GraphError::DuplicateEdge);
+        }
+        if self.input_source(to_node, to_port).is_some() {
+            return Err(GraphError::InputOccupied {
+                node: to_node,
+                port: to_port,
+            });
+        }
+        if kind == EdgeKind::Forward && self.reaches(to_node, from_node) {
+            return Err(GraphError::Cycle);
+        }
+        self.edges.push(GraphEdge {
+            from_node,
+            from_port,
+            to_node,
+            to_port,
+            kind,
+        });
+        Ok(())
+    }
+
+    pub fn disconnect(&mut self, from_node: u64, from_port: u8, to_node: u64, to_port: u8) -> bool {
+        let before = self.edges.len();
+        self.edges.retain(|edge| {
+            !(edge.from_node == from_node
+                && edge.from_port == from_port
+                && edge.to_node == to_node
+                && edge.to_port == to_port)
+        });
+        self.edges.len() != before
+    }
+
+    /// Full strict structural validation: schema, references, ports, typed
+    /// payloads and declared conversions, single input occupancy, feedback
+    /// rules, required inputs, acyclicity of forward edges and reachability
+    /// from source nodes. Returns every node in execution order; use [`Graph::plan`]
+    /// for the degraded active subset.
+    pub fn validate(&self) -> Result<TopologicalPlan, GraphError> {
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(GraphError::SchemaVersion(self.schema_version));
+        }
+
+        let mut subgraph_ids = BTreeSet::new();
+        for subgraph in &self.subgraphs {
+            if !subgraph_ids.insert(subgraph.id) {
+                return Err(GraphError::DuplicateSubgraph(subgraph.id));
+            }
+        }
+
+        let mut node_ids = BTreeSet::new();
+        let nodes: BTreeMap<u64, &GraphNode> =
+            self.nodes.iter().map(|node| (node.id, node)).collect();
+        for node in &self.nodes {
+            if !node_ids.insert(node.id) {
+                return Err(GraphError::DuplicateNode(node.id));
+            }
+            if let Some(subgraph) = node.subgraph {
+                if !subgraph_ids.contains(&subgraph) {
+                    return Err(GraphError::UnknownSubgraph(subgraph));
+                }
+            }
+        }
+
+        let mut edge_set = BTreeSet::new();
+        let mut occupied: BTreeSet<(u64, u8)> = BTreeSet::new();
+        for edge in &self.edges {
+            if !edge_set.insert(*edge) {
+                return Err(GraphError::DuplicateEdge);
+            }
+            let source = nodes
+                .get(&edge.from_node)
+                .ok_or(GraphError::UnknownNode(edge.from_node))?;
+            let target = nodes
+                .get(&edge.to_node)
+                .ok_or(GraphError::UnknownNode(edge.to_node))?;
+            if edge.from_node == edge.to_node {
+                return Err(GraphError::SelfLoop(edge.from_node));
+            }
+            let Some(out_port) = source.outputs().get(usize::from(edge.from_port)) else {
+                return Err(GraphError::PortOutOfRange {
+                    node: edge.from_node,
+                    port: edge.from_port,
+                });
+            };
+            let Some(in_port) = target.inputs().get(usize::from(edge.to_port)) else {
+                return Err(GraphError::PortOutOfRange {
+                    node: edge.to_node,
+                    port: edge.to_port,
+                });
+            };
+            match resolve_conversion(out_port, in_port) {
+                Ok(_) => {}
+                Err(PortCompatError::Kind { .. } | PortCompatError::Codec) => {
+                    return Err(GraphError::IncompatiblePorts {
+                        from: edge.from_node,
+                        to: edge.to_node,
+                    });
+                }
+                Err(PortCompatError::UndeclaredConversion { from, to }) => {
+                    return Err(GraphError::IncompatiblePayloads {
+                        from: edge.from_node,
+                        from_port: edge.from_port,
+                        to: edge.to_node,
+                        to_port: edge.to_port,
+                        from_payload: from,
+                        to_payload: to,
+                    });
+                }
+            }
+            if edge.is_feedback() && !matches!(out_port.payload, PortPayload::ControlSignal) {
+                return Err(GraphError::FeedbackNotControl {
+                    from: edge.from_node,
+                    from_port: edge.from_port,
+                });
+            }
+            if !occupied.insert((edge.to_node, edge.to_port)) {
+                return Err(GraphError::InputOccupied {
+                    node: edge.to_node,
+                    port: edge.to_port,
+                });
+            }
+        }
+
+        for node in &self.nodes {
+            for (index, port) in node.inputs().iter().enumerate() {
+                if port.required {
+                    let port_index = u8::try_from(index).unwrap_or(u8::MAX);
+                    if !occupied.contains(&(node.id, port_index)) {
+                        return Err(GraphError::MissingRequiredInput {
+                            node: node.id,
+                            port: port_index,
+                        });
+                    }
+                }
+            }
+        }
+
+        let order = self.kahn_order(&node_ids, &nodes)?;
+
+        // Every node must be reachable from a source node (no inputs) through
+        // forward edges; feedback edges do not activate a node.
+        let mut reached: BTreeSet<u64> = BTreeSet::new();
+        let mut queue: VecDeque<u64> = VecDeque::new();
+        for node in &self.nodes {
+            if node.is_source() {
+                reached.insert(node.id);
+                queue.push_back(node.id);
+            }
+        }
+        while let Some(current) = queue.pop_front() {
+            for edge in self
+                .edges
+                .iter()
+                .filter(|edge| edge.from_node == current && !edge.is_feedback())
+            {
+                if reached.insert(edge.to_node) {
+                    queue.push_back(edge.to_node);
+                }
+            }
+        }
+        if let Some(node) = self.nodes.iter().find(|node| !reached.contains(&node.id)) {
+            return Err(GraphError::Unreachable(node.id));
+        }
+
+        Ok(TopologicalPlan {
+            order,
+            inactive: Vec::new(),
+        })
+    }
+
+    /// Degraded execution plan: nodes whose availability is not `Live`
+    /// (`Contract`/`Unavailable`) and any downstream node whose required input
+    /// depends on them are left out of `order` and listed in `inactive`.
+    /// Optional inputs resolve through their declared fallback and never
+    /// invalidate the plan. Structural errors still fail through `validate`.
+    pub fn plan(&self) -> Result<TopologicalPlan, GraphError> {
+        self.plan_with_availability(node_availability)
+    }
+
+    /// Same as [`Graph::plan`] but with an injected availability oracle so the
+    /// host can reuse a cached probe per frame and tests stay deterministic
+    /// regardless of the machine's capture/transport state.
+    pub fn plan_with_availability<F>(&self, availability: F) -> Result<TopologicalPlan, GraphError>
+    where
+        F: Fn(NodeKind) -> NodeAvailability,
+    {
+        let base = self.validate()?;
+        let mut inactive: BTreeMap<u64, InactiveNode> = BTreeMap::new();
+        for id in &base.order {
+            let Some(node) = self.node(*id) else {
+                continue;
+            };
+            let availability = availability(node.kind);
+            if availability != NodeAvailability::Live {
+                inactive.insert(
+                    *id,
+                    InactiveNode {
+                        node: *id,
+                        availability,
+                        reason: DegradeReason::NodeAvailability(availability),
+                    },
+                );
+                continue;
+            }
+            let mut reason = None;
+            for (index, port) in node.inputs().iter().enumerate() {
+                let port_index = u8::try_from(index).unwrap_or(u8::MAX);
+                if port.fallback.is_some() {
+                    continue;
+                }
+                if let Some((from_node, _)) = self.input_source(*id, port_index) {
+                    if inactive.contains_key(&from_node) {
+                        reason = Some(DegradeReason::SourceInactive(from_node));
+                        break;
+                    }
+                }
+            }
+            if let Some(reason) = reason {
+                inactive.insert(
+                    *id,
+                    InactiveNode {
+                        node: *id,
+                        availability,
+                        reason,
+                    },
+                );
+            }
+        }
+        let order = base
+            .order
+            .into_iter()
+            .filter(|id| !inactive.contains_key(id))
+            .collect();
+        Ok(TopologicalPlan {
+            order,
+            inactive: inactive.into_values().collect(),
+        })
+    }
+
+    /// Resolution of every input port of `node` in the degraded plan:
+    /// connected (with its explicit conversion), fallback, or missing.
+    pub fn port_statuses(&self, node: u64) -> Result<Vec<PortStatus>, GraphError> {
+        let plan = self.plan()?;
+        let active: BTreeSet<u64> = plan.order.iter().copied().collect();
+        let graph_node = self.node(node).ok_or(GraphError::UnknownNode(node))?;
+        let mut statuses = Vec::with_capacity(graph_node.inputs().len());
+        for (index, port) in graph_node.inputs().iter().enumerate() {
+            let port_index = u8::try_from(index).unwrap_or(u8::MAX);
+            let status = match self.input_source(node, port_index) {
+                Some((from_node, from_port)) => {
+                    if active.contains(&from_node) {
+                        let conversion = self
+                            .node(from_node)
+                            .and_then(|source| source.outputs().get(usize::from(from_port)))
+                            .and_then(|out_port| resolve_conversion(out_port, port).ok())
+                            .unwrap_or(Conversion::Identity);
+                        PortStatus::Connected {
+                            from: from_node,
+                            from_port,
+                            conversion,
+                        }
+                    } else if let Some(fallback) = port.fallback {
+                        PortStatus::Fallback(fallback)
+                    } else {
+                        PortStatus::Missing
+                    }
+                }
+                None => match port.fallback {
+                    Some(fallback) => PortStatus::Fallback(fallback),
+                    None => PortStatus::Missing,
+                },
+            };
+            statuses.push(status);
+        }
+        Ok(statuses)
+    }
+
+    /// Updates or publishes a parameter on a compound subgraph.
+    pub fn set_subgraph_param(
+        &mut self,
+        id: u32,
+        key: &str,
+        value: impl Into<String>,
+    ) -> Result<(), GraphError> {
+        let subgraph = self
+            .subgraphs
+            .iter_mut()
+            .find(|subgraph| subgraph.id == id)
+            .ok_or(GraphError::UnknownSubgraph(id))?;
+        let value = value.into();
+        if let Some(param) = subgraph.params.iter_mut().find(|param| param.key == key) {
+            param.value = value;
+        } else {
+            subgraph.params.push(PublishedParam::new(key, value));
+        }
+        Ok(())
+    }
+
+    fn kahn_order(
+        &self,
+        node_ids: &BTreeSet<u64>,
+        nodes: &BTreeMap<u64, &GraphNode>,
+    ) -> Result<Vec<u64>, GraphError> {
+        let mut indegree: BTreeMap<u64, usize> = node_ids.iter().map(|id| (*id, 0usize)).collect();
+        for edge in self.edges.iter().filter(|edge| !edge.is_feedback()) {
+            if !nodes.contains_key(&edge.from_node) {
+                return Err(GraphError::UnknownNode(edge.from_node));
+            }
+            if !nodes.contains_key(&edge.to_node) {
+                return Err(GraphError::UnknownNode(edge.to_node));
+            }
+            if let Some(count) = indegree.get_mut(&edge.to_node) {
+                *count += 1;
+            }
+        }
+        let mut ready: BTreeSet<u64> = indegree
+            .iter()
+            .filter_map(|(id, count)| (*count == 0).then_some(*id))
+            .collect();
+        let mut order = Vec::with_capacity(node_ids.len());
+        while let Some(current) = ready.iter().next().copied() {
+            ready.remove(&current);
+            order.push(current);
+            for edge in self
+                .edges
+                .iter()
+                .filter(|edge| edge.from_node == current && !edge.is_feedback())
+            {
+                if let Some(count) = indegree.get_mut(&edge.to_node) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        ready.insert(edge.to_node);
+                    }
+                }
+            }
+        }
+        if order.len() != node_ids.len() {
+            return Err(GraphError::Cycle);
+        }
+        Ok(order)
+    }
+
+    pub fn topological_order(&self) -> Result<Vec<u64>, GraphError> {
+        Ok(self.validate()?.order)
+    }
+
+    /// Deterministic JSON: subgraphs sorted by id, nodes by id and edges by
+    /// their tuple order, with a fixed field order.
+    pub fn to_json(&self) -> Result<String, GraphError> {
+        let mut subgraphs = self.subgraphs.clone();
+        subgraphs.sort_by_key(|subgraph| subgraph.id);
+        let mut nodes = self.nodes.clone();
+        nodes.sort_by_key(|node| node.id);
+        let mut edges = self.edges.clone();
+        edges.sort();
+
+        let subgraph_values: Vec<JsonValue> = subgraphs
+            .iter()
+            .map(|subgraph| {
+                let port_values = |ports: &[PortSpec]| -> JsonValue {
+                    JsonValue::Array(
+                        ports
+                            .iter()
+                            .map(|port| {
+                                JsonValue::Object(vec![
+                                    (
+                                        "name".into(),
+                                        JsonValue::String(port_name_key(port.name).into()),
+                                    ),
+                                    (
+                                        "payload".into(),
+                                        JsonValue::String(payload_key(port.payload).into()),
+                                    ),
+                                    (
+                                        "codec".into(),
+                                        JsonValue::String(port.codec.label_es().into()),
+                                    ),
+                                    ("required".into(), JsonValue::Bool(port.required)),
+                                    (
+                                        "fallback".into(),
+                                        port.fallback
+                                            .map(|fallback| {
+                                                JsonValue::String(fallback_key(fallback).into())
+                                            })
+                                            .unwrap_or(JsonValue::Null),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    )
+                };
+                let param_values: Vec<JsonValue> = subgraph
+                    .params
+                    .iter()
+                    .map(|param| {
+                        JsonValue::Object(vec![
+                            ("key".into(), JsonValue::String(param.key.clone())),
+                            ("value".into(), JsonValue::String(param.value.clone())),
+                        ])
+                    })
+                    .collect();
+                JsonValue::Object(vec![
+                    ("id".into(), JsonValue::Number(f64::from(subgraph.id))),
+                    ("title".into(), JsonValue::String(subgraph.title.clone())),
+                    (
+                        "canvas".into(),
+                        subgraph
+                            .canvas
+                            .map(|canvas| JsonValue::Number(canvas as f64))
+                            .unwrap_or(JsonValue::Null),
+                    ),
+                    ("collapsed".into(), JsonValue::Bool(subgraph.collapsed)),
+                    ("inputs".into(), port_values(&subgraph.inputs)),
+                    ("outputs".into(), port_values(&subgraph.outputs)),
+                    ("params".into(), JsonValue::Array(param_values)),
+                ])
+            })
+            .collect();
+        let node_values: Vec<JsonValue> = nodes
+            .iter()
+            .map(|node| {
+                JsonValue::Object(vec![
+                    ("id".into(), JsonValue::Number(node.id as f64)),
+                    (
+                        "type".into(),
+                        JsonValue::String(node.kind.type_name().into()),
+                    ),
+                    ("kind".into(), JsonValue::String(node.kind.name().into())),
+                    ("title".into(), JsonValue::String(node.title.clone())),
+                    ("x".into(), JsonValue::Number(f64::from(node.x))),
+                    ("y".into(), JsonValue::Number(f64::from(node.y))),
+                    (
+                        "subgraph".into(),
+                        node.subgraph
+                            .map(|subgraph| JsonValue::Number(f64::from(subgraph)))
+                            .unwrap_or(JsonValue::Null),
+                    ),
+                    ("bypass".into(), JsonValue::Bool(node.bypass)),
+                    ("muted".into(), JsonValue::Bool(node.muted)),
+                    ("solo".into(), JsonValue::Bool(node.solo)),
+                ])
+            })
+            .collect();
+        let edge_values: Vec<JsonValue> = edges
+            .iter()
+            .map(|edge| {
+                JsonValue::Object(vec![
+                    ("from".into(), JsonValue::Number(edge.from_node as f64)),
+                    (
+                        "from_port".into(),
+                        JsonValue::Number(f64::from(edge.from_port)),
+                    ),
+                    ("to".into(), JsonValue::Number(edge.to_node as f64)),
+                    ("to_port".into(), JsonValue::Number(f64::from(edge.to_port))),
+                    (
+                        "kind".into(),
+                        JsonValue::String(
+                            match edge.kind {
+                                EdgeKind::Forward => "forward",
+                                EdgeKind::Feedback => "feedback",
+                            }
+                            .into(),
+                        ),
+                    ),
+                ])
+            })
+            .collect();
+        let root = JsonValue::Object(vec![
+            (
+                "schema_version".into(),
+                JsonValue::Number(f64::from(self.schema_version)),
+            ),
+            ("subgraphs".into(), JsonValue::Array(subgraph_values)),
+            ("nodes".into(), JsonValue::Array(node_values)),
+            ("edges".into(), JsonValue::Array(edge_values)),
+        ]);
+        to_json(&root).map_err(|error| GraphError::Json(error.to_string()))
+    }
+
+    /// Deterministic `.lcg` archive: `LIUCAST-GRAPH 2` header followed by the
+    /// canonical JSON document (`schema_version = 1`).
+    pub fn to_lcg(&self) -> Result<String, GraphError> {
+        Ok(format!("{LCG_HEADER} {LCG_VERSION}\n{}\n", self.to_json()?))
+    }
+
+    /// Parses a `.lcg` archive (`LIUCAST-GRAPH 2` header) or a legacy JSON v1
+    /// graph without header (migrated transparently). Validates the result.
+    pub fn from_lcg(text: &str) -> Result<Self, GraphError> {
+        let prefix = format!("{LCG_HEADER} ");
+        if let Some(rest) = text.strip_prefix(&prefix) {
+            let (header, body) = rest.split_once('\n').unwrap_or((rest, ""));
+            let version = header
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| GraphError::Json("cabecera .lcg invalida".into()))?;
+            if version != LCG_VERSION {
+                return Err(GraphError::SchemaVersion(version));
+            }
+            return Self::from_json(body);
+        }
+        Self::from_json(text)
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, GraphError> {
+        let root = parse_json(text).map_err(|error| GraphError::Json(error.to_string()))?;
+        let schema_version = root
+            .get("schema_version")
+            .and_then(json_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| GraphError::Json("falta schema_version".into()))?;
+        if schema_version != SCHEMA_VERSION {
+            return Err(GraphError::SchemaVersion(schema_version));
+        }
+
+        let mut subgraphs = Vec::new();
+        if let Some(JsonValue::Array(values)) = root.get("subgraphs") {
+            for value in values {
+                let id = value
+                    .get("id")
+                    .and_then(json_u64)
+                    .and_then(|id| u32::try_from(id).ok())
+                    .ok_or_else(|| GraphError::Json("subgrafo sin id".into()))?;
+                let title = value
+                    .get("title")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("SUB")
+                    .to_string();
+                let canvas = match value.get("canvas") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(other) => Some(
+                        json_u64(other)
+                            .ok_or_else(|| GraphError::Json("canvas invalido".into()))?,
+                    ),
+                };
+                let collapsed = value
+                    .get("collapsed")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let ports_from_json = |key: &str| -> Result<Vec<PortSpec>, GraphError> {
+                    let mut ports = Vec::new();
+                    if let Some(JsonValue::Array(values)) = value.get(key) {
+                        for port in values {
+                            let name = port
+                                .get("name")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("port");
+                            let payload = port
+                                .get("payload")
+                                .and_then(JsonValue::as_str)
+                                .and_then(parse_payload_key)
+                                .ok_or_else(|| {
+                                    GraphError::Json(format!("payload invalido en {key}"))
+                                })?;
+                            let codec = port
+                                .get("codec")
+                                .and_then(JsonValue::as_str)
+                                .and_then(parse_codec_label)
+                                .unwrap_or(PortCodec::Any);
+                            let required = port
+                                .get("required")
+                                .and_then(JsonValue::as_bool)
+                                .unwrap_or(false);
+                            let fallback = match port.get("fallback") {
+                                None | Some(JsonValue::Null) => None,
+                                Some(other) => {
+                                    Some(other.as_str().and_then(parse_fallback_key).ok_or_else(
+                                        || GraphError::Json("fallback invalido".into()),
+                                    )?)
+                                }
+                            };
+                            ports.push(PortSpec::new(
+                                port_name_key(name),
+                                payload,
+                                codec,
+                                required,
+                                fallback,
+                            ));
+                        }
+                    }
+                    Ok(ports)
+                };
+                let inputs = ports_from_json("inputs")?;
+                let outputs = ports_from_json("outputs")?;
+                let mut params = Vec::new();
+                if let Some(JsonValue::Array(values)) = value.get("params") {
+                    for param in values {
+                        let key = param
+                            .get("key")
+                            .and_then(JsonValue::as_str)
+                            .ok_or_else(|| GraphError::Json("param sin key".into()))?;
+                        let param_value =
+                            param.get("value").and_then(JsonValue::as_str).unwrap_or("");
+                        params.push(PublishedParam::new(key, param_value));
+                    }
+                }
+                subgraphs.push(Subgraph {
+                    id,
+                    title,
+                    canvas,
+                    collapsed,
+                    inputs,
+                    outputs,
+                    params,
+                });
+            }
+        }
+
+        let mut nodes = Vec::new();
+        if let Some(JsonValue::Array(values)) = root.get("nodes") {
+            for value in values {
+                let id = value
+                    .get("id")
+                    .and_then(json_u64)
+                    .ok_or_else(|| GraphError::Json("nodo sin id".into()))?;
+                let type_name = value
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| GraphError::Json("nodo sin type".into()))?;
+                let kind_name = value
+                    .get("kind")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| GraphError::Json("nodo sin kind".into()))?;
+                let kind = parse_node_kind(type_name, kind_name).ok_or_else(|| {
+                    GraphError::Json(format!("tipo desconocido {type_name}/{kind_name}"))
+                })?;
+                let title = value
+                    .get("title")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| kind.label_es().to_string());
+                let x = value.get("x").and_then(json_i32).unwrap_or(0);
+                let y = value.get("y").and_then(json_i32).unwrap_or(0);
+                let subgraph = match value.get("subgraph") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(other) => Some(
+                        json_u64(other)
+                            .and_then(|id| u32::try_from(id).ok())
+                            .ok_or_else(|| GraphError::Json("subgrafo invalido".into()))?,
+                    ),
+                };
+                let mut node = GraphNode::new(id, kind, x, y, subgraph).with_title(title);
+                // Additive flags: legacy v1 JSON without them decodes as false.
+                node.bypass = value
+                    .get("bypass")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                node.muted = value
+                    .get("muted")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                node.solo = value
+                    .get("solo")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                nodes.push(node);
+            }
+        }
+
+        let mut edges = Vec::new();
+        if let Some(JsonValue::Array(values)) = root.get("edges") {
+            for value in values {
+                let from_node = value
+                    .get("from")
+                    .and_then(json_u64)
+                    .ok_or_else(|| GraphError::Json("cable sin origen".into()))?;
+                let from_port = value
+                    .get("from_port")
+                    .and_then(json_u64)
+                    .and_then(|port| u8::try_from(port).ok())
+                    .ok_or_else(|| GraphError::Json("cable sin from_port".into()))?;
+                let to_node = value
+                    .get("to")
+                    .and_then(json_u64)
+                    .ok_or_else(|| GraphError::Json("cable sin destino".into()))?;
+                let to_port = value
+                    .get("to_port")
+                    .and_then(json_u64)
+                    .and_then(|port| u8::try_from(port).ok())
+                    .ok_or_else(|| GraphError::Json("cable sin to_port".into()))?;
+                let kind = match value.get("kind").and_then(JsonValue::as_str) {
+                    None | Some("forward") | Some("FLUJO") => EdgeKind::Forward,
+                    Some("feedback") | Some("RETROALIMENTACION") => EdgeKind::Feedback,
+                    Some(other) => return Err(GraphError::Json(format!("kind de cable {other}"))),
+                };
+                edges.push(GraphEdge {
+                    from_node,
+                    from_port,
+                    to_node,
+                    to_port,
+                    kind,
+                });
+            }
+        }
+
+        let graph = Self {
+            schema_version,
+            subgraphs,
+            nodes,
+            edges,
+        };
+        graph.validate()?;
+        Ok(graph)
+    }
+}
+
+#[derive(Debug)]
+struct NodeSlot {
+    id: u64,
+    bypassed: bool,
+    muted: bool,
+    solo: bool,
+    availability: NodeAvailability,
+    active: bool,
+    evals: AtomicU64,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+    last_seq: AtomicU64,
+    last_eval_ns: AtomicU64,
+    total_eval_ns: AtomicU64,
+    max_eval_ns: AtomicU64,
+    queue_full: AtomicU64,
+    awaiting_keyframe: AtomicU64,
+    sink_failed: AtomicU64,
+    output_closed: AtomicU64,
+    synthetic_blocked: AtomicU64,
+}
+
+/// Lock-free per-node execution tracker for a compiled [`BranchPlan`].
+///
+/// The runner answers "should this node be evaluated for frame `seq`?" using
+/// the last-frame cache semantics required by the live engine: a node is
+/// evaluated at most once per frame sequence, bypassed/muted/inactive nodes
+/// are never evaluated, and repeated requests in the same frame count as cache
+/// hits. It never allocates in the hot path and only uses relaxed atomics.
+// TODO(opt-hw): the last-frame cache is modeled as counters here; the real
+// engine should back it with a shared-memory/DMA-BUF frame slot per node so a
+// fan-out branch (16:9 + 9:16) reads the same surface zero-copy instead of
+// cloning the frame per consumer.
+#[derive(Debug)]
+pub struct GraphRunner {
+    slots: Vec<NodeSlot>,
+    branches: Vec<BranchMetrics>,
+    seq: AtomicU64,
+}
+
+impl GraphRunner {
+    /// Builds a runner from a compiled plan. Nodes missing from the plan are
+    /// ignored by `should_evaluate`/`note_evaluated` (no panic on stale ids).
+    pub fn new(plan: &BranchPlan) -> Self {
+        Self::build(plan, None)
+    }
+
+    /// Builds a runner for a hot-swapped plan, carrying the per-node counters
+    /// and the frame sequence from `previous` for every node id that survives
+    /// the swap. New node ids start at zero; the swap never resets metrics of
+    /// the recording branch nor the A/V sequence.
+    // TODO(opt-hw): the swap copies atomics/slots into a fresh Vec; the live
+    // engine should reuse the slot storage in place or publish the plan with
+    // RCU/ArcSwap so workers read it without a writer lock and without
+    // cloning Vec/BTreeMap on every flag toggle.
+    pub fn new_carrying(plan: &BranchPlan, previous: &GraphRunner) -> Self {
+        Self::build(plan, Some(previous))
+    }
+
+    fn build(plan: &BranchPlan, previous: Option<&GraphRunner>) -> Self {
+        let mut ids: BTreeSet<u64> = BTreeSet::new();
+        for branch in &plan.branches {
+            for step in &branch.steps {
+                ids.insert(step.node);
+            }
+        }
+        for entry in &plan.inactive {
+            ids.insert(entry.node);
+        }
+        for id in &plan.solo_nodes {
+            ids.insert(*id);
+        }
+        for id in &plan.active_order {
+            ids.insert(*id);
+        }
+        let active_set: BTreeSet<u64> = plan.active_order.iter().copied().collect();
+        let bypassed_set: BTreeSet<u64> = plan
+            .branches
+            .iter()
+            .flat_map(|branch| branch.steps.iter())
+            .filter(|step| step.bypassed)
+            .map(|step| step.node)
+            .collect();
+        let muted_set: BTreeSet<u64> = plan
+            .inactive
+            .iter()
+            .filter(|entry| matches!(entry.reason, DegradeReason::Muted(_)))
+            .map(|entry| entry.node)
+            .collect();
+        let availability_map: BTreeMap<u64, NodeAvailability> = plan
+            .branches
+            .iter()
+            .flat_map(|branch| branch.steps.iter())
+            .map(|step| (step.node, step.availability))
+            .chain(
+                plan.inactive
+                    .iter()
+                    .map(|entry| (entry.node, entry.availability)),
+            )
+            .collect();
+        let solo_set: BTreeSet<u64> = plan.solo_nodes.iter().copied().collect();
+
+        let slots = ids
+            .into_iter()
+            .map(|id| {
+                let archived = previous.and_then(|runner| runner.slot(id));
+                let carried = |field: fn(&NodeSlot) -> &AtomicU64| -> AtomicU64 {
+                    match archived {
+                        Some(slot) => AtomicU64::new(field(slot).load(Ordering::Relaxed)),
+                        None => AtomicU64::new(0),
+                    }
+                };
+                let last_seq = match archived {
+                    Some(slot) => slot.last_seq.load(Ordering::Relaxed),
+                    None => u64::MAX,
+                };
+                NodeSlot {
+                    id,
+                    bypassed: bypassed_set.contains(&id),
+                    muted: muted_set.contains(&id),
+                    solo: solo_set.contains(&id),
+                    availability: availability_map
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(NodeAvailability::Unavailable),
+                    active: active_set.contains(&id),
+                    evals: carried(|slot| &slot.evals),
+                    cache_hits: carried(|slot| &slot.cache_hits),
+                    cache_misses: carried(|slot| &slot.cache_misses),
+                    last_seq: AtomicU64::new(last_seq),
+                    last_eval_ns: carried(|slot| &slot.last_eval_ns),
+                    total_eval_ns: carried(|slot| &slot.total_eval_ns),
+                    max_eval_ns: carried(|slot| &slot.max_eval_ns),
+                    queue_full: carried(|slot| &slot.queue_full),
+                    awaiting_keyframe: carried(|slot| &slot.awaiting_keyframe),
+                    sink_failed: carried(|slot| &slot.sink_failed),
+                    output_closed: carried(|slot| &slot.output_closed),
+                    synthetic_blocked: carried(|slot| &slot.synthetic_blocked),
+                }
+            })
+            .collect();
+
+        let branches = plan
+            .branches
+            .iter()
+            .map(|branch| BranchMetrics {
+                node: branch.source_node,
+                active: branch.active,
+                drop_policy: branch.drop_policy,
+                reason: branch.reason,
+            })
+            .collect();
+
+        let seq = previous
+            .map(|runner| runner.seq.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        Self {
+            slots,
+            branches,
+            seq: AtomicU64::new(seq),
+        }
+    }
+
+    fn slot(&self, node: u64) -> Option<&NodeSlot> {
+        self.slots
+            .binary_search_by_key(&node, |slot| slot.id)
+            .ok()
+            .map(|index| &self.slots[index])
+    }
+
+    /// Starts a new frame/segment sequence; resets the per-frame cache view.
+    pub fn begin_frame(&self, seq: u64) {
+        self.seq.store(seq, Ordering::Relaxed);
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.seq.load(Ordering::Relaxed)
+    }
+
+    pub fn is_node_active(&self, node: u64) -> bool {
+        self.slot(node).is_some_and(|slot| slot.active)
+    }
+
+    /// True when the node must be evaluated for `seq`. Inactive, bypassed and
+    /// muted nodes never evaluate; a node already evaluated for the same `seq`
+    /// is a cache hit and returns false.
+    pub fn should_evaluate(&self, node: u64, seq: u64) -> bool {
+        let Some(slot) = self.slot(node) else {
+            return false;
+        };
+        if !slot.active || slot.bypassed || slot.muted {
+            return false;
+        }
+        if slot.last_seq.load(Ordering::Relaxed) == seq {
+            slot.cache_hits.fetch_add(1, Ordering::Relaxed);
+            false
+        } else {
+            slot.cache_misses.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    }
+
+    /// Records that `node` finished evaluating a frame in `elapsed_ns`, making
+    /// its last-frame cache valid for the current sequence.
+    pub fn note_evaluated(&self, node: u64, elapsed_ns: u64) {
+        let Some(slot) = self.slot(node) else {
+            return;
+        };
+        let seq = self.seq.load(Ordering::Relaxed);
+        slot.last_seq.store(seq, Ordering::Relaxed);
+        slot.evals.fetch_add(1, Ordering::Relaxed);
+        slot.last_eval_ns.store(elapsed_ns, Ordering::Relaxed);
+        slot.total_eval_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        slot.max_eval_ns.fetch_max(elapsed_ns, Ordering::Relaxed);
+    }
+
+    /// Attributes a dropped packet to an output node (e.g. DropOldest queue
+    /// eviction or keyframe resync).
+    pub fn note_drop(&self, output_node: u64, kind: DropKind) {
+        let Some(slot) = self.slot(output_node) else {
+            return;
+        };
+        let counter = match kind {
+            DropKind::QueueFull => &slot.queue_full,
+            DropKind::AwaitingKeyframe => &slot.awaiting_keyframe,
+            DropKind::SinkFailed => &slot.sink_failed,
+            DropKind::OutputClosed => &slot.output_closed,
+            DropKind::SyntheticBlocked => &slot.synthetic_blocked,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Snapshot of per-node and per-branch metrics.
+    pub fn metrics(&self) -> GraphMetrics {
+        let current = self.seq.load(Ordering::Relaxed);
+        let nodes = self
+            .slots
+            .iter()
+            .map(|slot| {
+                let evals = slot.evals.load(Ordering::Relaxed);
+                let last_seq = slot.last_seq.load(Ordering::Relaxed);
+                let cache_state = if slot.muted {
+                    CacheState::Muted
+                } else if slot.bypassed {
+                    CacheState::Bypassed
+                } else if last_seq == current && evals > 0 {
+                    CacheState::Valid
+                } else if evals > 0 {
+                    CacheState::Stale
+                } else {
+                    CacheState::Empty
+                };
+                NodeMetrics {
+                    node: slot.id,
+                    evals,
+                    cache_hits: slot.cache_hits.load(Ordering::Relaxed),
+                    cache_misses: slot.cache_misses.load(Ordering::Relaxed),
+                    bypassed: slot.bypassed,
+                    muted: slot.muted,
+                    solo: slot.solo,
+                    last_eval_ns: slot.last_eval_ns.load(Ordering::Relaxed),
+                    total_eval_ns: slot.total_eval_ns.load(Ordering::Relaxed),
+                    max_eval_ns: slot.max_eval_ns.load(Ordering::Relaxed),
+                    drop_counters: NodeDropCounters {
+                        queue_full: slot.queue_full.load(Ordering::Relaxed),
+                        awaiting_keyframe: slot.awaiting_keyframe.load(Ordering::Relaxed),
+                        sink_failed: slot.sink_failed.load(Ordering::Relaxed),
+                        output_closed: slot.output_closed.load(Ordering::Relaxed),
+                        synthetic_blocked: slot.synthetic_blocked.load(Ordering::Relaxed),
+                    },
+                    cache_state,
+                    availability: slot.availability,
+                }
+            })
+            .collect();
+        GraphMetrics {
+            nodes,
+            branches: self.branches.clone(),
+            compiled_at_seq: current,
+        }
+    }
+}
+
+fn payload_key(payload: PortPayload) -> &'static str {
+    match payload {
+        PortPayload::VideoFrame(VideoLayout::Rgba8) => "video:rgba8",
+        PortPayload::VideoFrame(VideoLayout::Bgra8) => "video:bgra8",
+        PortPayload::VideoFrame(VideoLayout::Nv12) => "video:nv12",
+        PortPayload::VideoFrame(VideoLayout::Yuv420p) => "video:yuv420p",
+        PortPayload::AudioPcm(PcmLayout::S16Le) => "audio:s16le",
+        PortPayload::AudioPcm(PcmLayout::F32Le) => "audio:f32le",
+        PortPayload::AudioPcm(PcmLayout::MixBus) => "audio:mixbus",
+        PortPayload::WidgetOverlay => "widget:overlay",
+        PortPayload::ControlSignal => "control:signal",
+    }
+}
+
+fn parse_payload_key(key: &str) -> Option<PortPayload> {
+    Some(match key {
+        "video:rgba8" => PortPayload::VideoFrame(VideoLayout::Rgba8),
+        "video:bgra8" => PortPayload::VideoFrame(VideoLayout::Bgra8),
+        "video:nv12" => PortPayload::VideoFrame(VideoLayout::Nv12),
+        "video:yuv420p" => PortPayload::VideoFrame(VideoLayout::Yuv420p),
+        "audio:s16le" => PortPayload::AudioPcm(PcmLayout::S16Le),
+        "audio:f32le" => PortPayload::AudioPcm(PcmLayout::F32Le),
+        "audio:mixbus" => PortPayload::AudioPcm(PcmLayout::MixBus),
+        "widget:overlay" => PortPayload::WidgetOverlay,
+        "control:signal" => PortPayload::ControlSignal,
+        _ => return None,
+    })
+}
+
+fn parse_codec_label(label: &str) -> Option<PortCodec> {
+    Some(match label {
+        "ANY" => PortCodec::Any,
+        "H264" => PortCodec::Video(VideoCodec::H264),
+        "H265" => PortCodec::Video(VideoCodec::H265),
+        "AV1" => PortCodec::Video(VideoCodec::Av1),
+        "VP9" => PortCodec::Video(VideoCodec::Vp9),
+        "RGBA" => PortCodec::Video(VideoCodec::RawRgba),
+        "AAC" => PortCodec::Audio(AudioCodec::AacLc),
+        "OPUS" => PortCodec::Audio(AudioCodec::Opus),
+        "FLAC" => PortCodec::Audio(AudioCodec::Flac),
+        "PCM" => PortCodec::Audio(AudioCodec::PcmS16Le),
+        _ => return None,
+    })
+}
+
+fn fallback_key(fallback: PortFallback) -> &'static str {
+    match fallback {
+        PortFallback::Silence => "silence",
+        PortFallback::BlackFrame => "black-frame",
+        PortFallback::EmptyOverlay => "empty-overlay",
+        PortFallback::IgnoreControl => "ignore-control",
+    }
+}
+
+fn parse_fallback_key(key: &str) -> Option<PortFallback> {
+    Some(match key {
+        "silence" => PortFallback::Silence,
+        "black-frame" => PortFallback::BlackFrame,
+        "empty-overlay" => PortFallback::EmptyOverlay,
+        "ignore-control" => PortFallback::IgnoreControl,
+        _ => return None,
+    })
+}
+
+/// Canonical keys for the static port names used by node kinds; unknown
+/// external names collapse to the generic `"port"` key so `PortSpec` stays
+/// `Copy` with `&'static` fields.
+fn port_name_key(name: &str) -> &'static str {
+    match name {
+        "video" => "video",
+        "audio" => "audio",
+        "widget" => "widget",
+        "control" => "control",
+        "mic" => "mic",
+        "system" => "system",
+        _ => "port",
+    }
+}
+
+fn json_u64(value: &JsonValue) -> Option<u64> {
+    let number = value.as_f64()?;
+    if !number.is_finite()
+        || number < 0.0
+        || number.fract() != 0.0
+        || number > 9_007_199_254_740_992.0
+    {
+        return None;
+    }
+    Some(number as u64)
+}
+
+fn json_i32(value: &JsonValue) -> Option<i32> {
+    let number = value.as_f64()?;
+    if !number.is_finite() || number.fract() != 0.0 {
+        return None;
+    }
+    Some(number.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_is_valid_and_contains_capture_filter_and_outputs() {
+        let graph = Graph::preset_local_mkv_1min();
+        let plan = graph.validate().unwrap();
+        assert_eq!(plan.order.len(), graph.nodes.len());
+        assert!(graph
+            .nodes
+            .iter()
+            .any(|node| node.kind == NodeKind::Capture(CaptureNodeKind::WaylandPortal)));
+        assert!(graph
+            .nodes
+            .iter()
+            .any(|node| node.kind == NodeKind::Filter(FilterKind::ColorDitherNoise)));
+        assert!(graph
+            .nodes
+            .iter()
+            .any(|node| node.kind == NodeKind::Output(OutputNodeKind::Mkv)));
+        assert!(graph
+            .nodes
+            .iter()
+            .any(|node| node.kind == NodeKind::Output(OutputNodeKind::TikTok)));
+        assert!(graph
+            .subgraphs
+            .iter()
+            .any(|subgraph| subgraph.canvas == Some(1)));
+        assert!(graph
+            .subgraphs
+            .iter()
+            .any(|subgraph| subgraph.canvas == Some(2)));
+        // Fan-out: the filter feeds both the MKV and the 9:16 vertical output.
+        assert!(graph.edge_exists(3, 0, 4, 0));
+        assert!(graph.edge_exists(3, 0, 6, 0));
+        let order = &plan.order;
+        let position = |id: u64| order.iter().position(|node| *node == id).unwrap();
+        assert!(position(1) < position(3));
+        assert!(position(3) < position(4));
+        assert!(position(2) < position(6));
+    }
+
+    #[test]
+    fn cycles_incompatible_ports_and_occupied_inputs_are_rejected() {
+        let mut graph = Graph::new();
+        let video = graph
+            .add_node(
+                NodeKind::Capture(CaptureNodeKind::SyntheticVideo),
+                0,
+                0,
+                None,
+            )
+            .unwrap();
+        let audio = graph
+            .add_node(NodeKind::Capture(CaptureNodeKind::AlsaAudio), 0, 40, None)
+            .unwrap();
+        let first = graph
+            .add_node(NodeKind::Filter(FilterKind::ColorDitherNoise), 120, 0, None)
+            .unwrap();
+        let second = graph
+            .add_node(NodeKind::Filter(FilterKind::ColorDitherNoise), 240, 0, None)
+            .unwrap();
+        let output = graph
+            .add_node(NodeKind::Output(OutputNodeKind::Mkv), 360, 0, None)
+            .unwrap();
+
+        // Out-of-range port and type mismatch are rejected.
+        assert_eq!(
+            graph.connect(video, 3, first, 0),
+            Err(GraphError::PortOutOfRange {
+                node: video,
+                port: 3
+            })
+        );
+        assert_eq!(
+            graph.connect(audio, 0, first, 0),
+            Err(GraphError::IncompatiblePorts {
+                from: audio,
+                to: first
+            })
+        );
+        assert_eq!(
+            graph.connect(first, 0, first, 0),
+            Err(GraphError::SelfLoop(first))
+        );
+
+        graph.connect(video, 0, first, 0).unwrap();
+        graph.connect(first, 0, second, 0).unwrap();
+        // Duplicate edge and occupied input.
+        assert_eq!(
+            graph.connect(video, 0, first, 0),
+            Err(GraphError::DuplicateEdge)
+        );
+        assert_eq!(
+            graph.connect(second, 0, first, 0),
+            Err(GraphError::InputOccupied {
+                node: first,
+                port: 0
+            })
+        );
+        // Closing the loop second -> first would create a cycle, but the input
+        // is already occupied, so occupancy is reported first.
+        assert_eq!(
+            graph.connect(second, 0, first, 0),
+            Err(GraphError::InputOccupied {
+                node: first,
+                port: 0
+            })
+        );
+        graph.connect(second, 0, output, 0).unwrap();
+        // A clean two-node ring is rejected as a cycle.
+        let mut ring = Graph::new();
+        let x = ring
+            .add_node(NodeKind::Filter(FilterKind::ColorDitherNoise), 0, 0, None)
+            .unwrap();
+        let y = ring
+            .add_node(NodeKind::Filter(FilterKind::ColorDitherNoise), 0, 0, None)
+            .unwrap();
+        ring.connect(x, 0, y, 0).unwrap();
+        assert_eq!(ring.connect(y, 0, x, 0), Err(GraphError::Cycle));
+        assert_eq!(
+            ring.validate().unwrap_err(),
+            GraphError::MissingRequiredInput { node: x, port: 0 }
+        );
+        assert_eq!(
+            ring.validate().unwrap_err(),
+            GraphError::MissingRequiredInput { node: x, port: 0 }
+        );
+    }
+
+    #[test]
+    fn audio_mix_requires_mic_and_accepts_optional_system_input() {
+        let mut graph = Graph::new();
+        let mic = graph
+            .add_node(NodeKind::Capture(CaptureNodeKind::AlsaAudio), 0, 0, None)
+            .unwrap();
+        let mix = graph
+            .add_node(NodeKind::Filter(FilterKind::AudioMix), 120, 0, None)
+            .unwrap();
+        let video = graph
+            .add_node(
+                NodeKind::Capture(CaptureNodeKind::SyntheticVideo),
+                0,
+                40,
+                None,
+            )
+            .unwrap();
+        let output = graph
+            .add_node(NodeKind::Output(OutputNodeKind::Mkv), 240, 0, None)
+            .unwrap();
+        graph.connect(mic, 0, mix, 1).unwrap();
+        graph.connect(video, 0, output, 0).unwrap();
+        graph.connect(mix, 0, output, 1).unwrap();
+        assert_eq!(
+            graph.validate().unwrap_err(),
+            GraphError::MissingRequiredInput { node: mix, port: 0 }
+        );
+        graph.connect(mic, 0, mix, 0).unwrap();
+        assert!(graph.validate().is_ok());
+    }
+
+    #[test]
+    fn json_round_trip_is_deterministic_and_rejects_bad_input() {
+        let graph = Graph::preset_local_mkv_1min();
+        let first = graph.to_json().unwrap();
+        let second = graph.to_json().unwrap();
+        assert_eq!(first, second);
+        assert!(first.starts_with("{\"schema_version\":1,"), "{first}");
+        let decoded = Graph::from_json(&first).unwrap();
+        assert_eq!(decoded, graph);
+        assert_eq!(decoded.to_json().unwrap(), first);
+
+        assert!(matches!(
+            Graph::from_json("not json"),
+            Err(GraphError::Json(_))
+        ));
+        assert_eq!(
+            Graph::from_json("{\"schema_version\":99,\"nodes\":[],\"edges\":[]}"),
+            Err(GraphError::SchemaVersion(99))
+        );
+        let bad_kind = "{\"schema_version\":1,\"nodes\":[{\"id\":1,\"type\":\"output\",\"kind\":\"nope\"}],\"edges\":[]}";
+        assert!(matches!(
+            Graph::from_json(bad_kind),
+            Err(GraphError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn subgraph_collapse_does_not_change_the_topological_plan() {
+        let mut graph = Graph::preset_local_mkv_1min();
+        let before = graph.validate().unwrap();
+        assert!(graph.toggle_subgraph(2).unwrap());
+        assert!(graph.subgraph(2).unwrap().collapsed);
+        let after = graph.validate().unwrap();
+        assert_eq!(before.order, after.order);
+        assert!(!graph.toggle_subgraph(2).unwrap());
+        assert_eq!(
+            graph.toggle_subgraph(77),
+            Err(GraphError::UnknownSubgraph(77))
+        );
+    }
+
+    #[test]
+    fn availability_reflects_transport_and_platform_contracts() {
+        assert_eq!(
+            node_availability(NodeKind::Output(OutputNodeKind::Mkv)),
+            NodeAvailability::Live
+        );
+        assert_eq!(
+            node_availability(NodeKind::Output(OutputNodeKind::Fmp4)),
+            NodeAvailability::Live
+        );
+        assert_eq!(
+            node_availability(NodeKind::Output(OutputNodeKind::Rtmp)),
+            NodeAvailability::Live
+        );
+        assert_eq!(
+            node_availability(NodeKind::Output(OutputNodeKind::Srt)),
+            NodeAvailability::Contract
+        );
+        assert_eq!(
+            node_availability(NodeKind::Output(OutputNodeKind::Whip)),
+            NodeAvailability::Contract
+        );
+        assert_eq!(
+            node_availability(NodeKind::Output(OutputNodeKind::TikTok)),
+            NodeAvailability::Contract
+        );
+        assert_eq!(
+            node_availability(NodeKind::Output(OutputNodeKind::Twitch)),
+            NodeAvailability::Live
+        );
+        assert_eq!(
+            node_availability(NodeKind::Output(OutputNodeKind::Rtmps)),
+            if cfg!(target_os = "linux") {
+                NodeAvailability::Live
+            } else {
+                NodeAvailability::Unavailable
+            }
+        );
+        assert_eq!(
+            node_availability(NodeKind::Capture(CaptureNodeKind::SyntheticVideo)),
+            NodeAvailability::Live
+        );
+        assert_eq!(
+            node_availability(NodeKind::Filter(FilterKind::ColorDitherNoise)),
+            NodeAvailability::Live
+        );
+        assert_eq!(
+            node_availability(NodeKind::Widget(WidgetNodeKind::Chat)),
+            NodeAvailability::Live
+        );
+        assert_eq!(NodeAvailability::Live.label_es(), "EN VIVO");
+        assert_eq!(NodeAvailability::Contract.label_es(), "CONTRATO");
+        assert_eq!(NodeAvailability::Unavailable.label_es(), "NO DISP.");
+    }
+
+    #[test]
+    fn move_node_clamps_remove_node_drops_edges_and_ports_are_stable() {
+        let mut graph = Graph::new();
+        let capture = graph
+            .add_node(
+                NodeKind::Capture(CaptureNodeKind::SyntheticVideo),
+                10,
+                10,
+                None,
+            )
+            .unwrap();
+        let filter = graph
+            .add_node(NodeKind::Filter(FilterKind::ColorDitherNoise), 20, 20, None)
+            .unwrap();
+        graph.connect(capture, 0, filter, 0).unwrap();
+        graph.move_node(filter, 99_999, -50).unwrap();
+        let node = graph.node(filter).unwrap();
+        assert_eq!((node.x, node.y), (GRAPH_MAX_X, 0));
+        // Port geometry stays inside the node box.
+        let (ox, oy) = node.output_port_xy(0).unwrap();
+        assert!(ox >= node.x && ox < node.x + NODE_WIDTH);
+        assert!(oy >= node.y && oy < node.y + NODE_HEIGHT);
+        let (ix, iy) = node.input_port_xy(0).unwrap();
+        assert!(ix >= node.x && ix < node.x + NODE_WIDTH);
+        assert!(iy >= node.y && iy < node.y + NODE_HEIGHT);
+        assert!(node.input_port_xy(5).is_none());
+
+        assert!(graph.disconnect(capture, 0, filter, 0));
+        assert!(!graph.disconnect(capture, 0, filter, 0));
+        graph.connect(capture, 0, filter, 0).unwrap();
+        graph.remove_node(capture).unwrap();
+        assert!(graph.edges.is_empty());
+        assert_eq!(
+            graph.remove_node(capture),
+            Err(GraphError::UnknownNode(capture))
+        );
+        assert_eq!(
+            graph.add_node(
+                NodeKind::Filter(FilterKind::ColorDitherNoise),
+                0,
+                0,
+                Some(9)
+            ),
+            Err(GraphError::UnknownSubgraph(9))
+        );
+        assert_eq!(
+            graph.move_node(1234, 0, 0),
+            Err(GraphError::UnknownNode(1234))
+        );
+    }
+
+    #[test]
+    fn duplicate_ids_and_unknown_references_fail_validation() {
+        let mut graph = Graph::preset_local_mkv_1min();
+        graph.nodes.push(GraphNode::new(
+            1,
+            NodeKind::Output(OutputNodeKind::Mkv),
+            0,
+            0,
+            None,
+        ));
+        assert_eq!(graph.validate(), Err(GraphError::DuplicateNode(1)));
+
+        let mut graph = Graph::preset_local_mkv_1min();
+        graph.subgraphs.push(Subgraph::new(1, "dup", None));
+        assert_eq!(graph.validate(), Err(GraphError::DuplicateSubgraph(1)));
+
+        let mut graph = Graph::preset_local_mkv_1min();
+        graph.edges.push(GraphEdge::forward(99, 0, 4, 0));
+        assert_eq!(graph.validate(), Err(GraphError::UnknownNode(99)));
+
+        let mut graph = Graph::preset_local_mkv_1min();
+        graph.schema_version = 7;
+        assert_eq!(graph.validate(), Err(GraphError::SchemaVersion(7)));
+    }
+
+    #[test]
+    fn audio_codec_specific_ports_only_match_compatible_codecs() {
+        assert!(PortCodec::Any.compatible(PortCodec::Video(VideoCodec::H264)));
+        assert!(PortCodec::Audio(AudioCodec::AacLc).compatible(PortCodec::Any));
+        assert!(!PortCodec::Audio(AudioCodec::Opus).compatible(PortCodec::Audio(AudioCodec::AacLc)));
+        assert!(!PortCodec::Video(VideoCodec::H264).compatible(PortCodec::Audio(AudioCodec::Opus)));
+        assert_eq!(PortCodec::Audio(AudioCodec::Opus).label_es(), "OPUS");
+        assert_eq!(PortKind::ALL.len(), 4);
+        assert_eq!(PortKind::Video.slot(), 0);
+        assert_eq!(PortKind::Control.slot(), 3);
+    }
+
+    #[test]
+    fn declared_conversions_gate_typed_payloads_and_reject_undeclared_ones() {
+        let rgba = PortPayload::VideoFrame(VideoLayout::Rgba8);
+        let bgra = PortPayload::VideoFrame(VideoLayout::Bgra8);
+        let nv12 = PortPayload::VideoFrame(VideoLayout::Nv12);
+        let yuv = PortPayload::VideoFrame(VideoLayout::Yuv420p);
+        let pcm = PortPayload::AudioPcm(PcmLayout::S16Le);
+        let mix = PortPayload::AudioPcm(PcmLayout::MixBus);
+
+        assert_eq!(declared_conversion(rgba, rgba), Some(Conversion::Identity));
+        assert_eq!(
+            declared_conversion(bgra, nv12),
+            Some(Conversion::BgraToNv12)
+        );
+        assert_eq!(
+            declared_conversion(rgba, nv12),
+            Some(Conversion::RgbaToNv12)
+        );
+        assert_eq!(
+            declared_conversion(rgba, bgra),
+            Some(Conversion::RgbaToBgra)
+        );
+        assert_eq!(
+            declared_conversion(pcm, mix),
+            Some(Conversion::Pcm16ToMixBus)
+        );
+        assert_eq!(
+            declared_conversion(mix, pcm),
+            Some(Conversion::MixBusToPcm16)
+        );
+        // Same kind, but the layout conversion is not declared.
+        assert_eq!(declared_conversion(yuv, rgba), None);
+        assert_eq!(declared_conversion(nv12, bgra), None);
+        // Different kinds are never convertible.
+        assert_eq!(declared_conversion(rgba, pcm), None);
+        assert_eq!(Conversion::BgraToNv12.cost_class(), 2);
+        assert!(Conversion::BgraToNv12
+            .media_path_es()
+            .contains("liucast-video"));
+        assert_eq!(Conversion::Identity.cost_class(), 0);
+
+        // Undeclared layout conversion is rejected deterministically by the
+        // single compatibility gate used by connect and validate.
+        let yuv_out = PortSpec::new("video", yuv, PortCodec::Any, false, None);
+        let rgba_in = PortSpec::new("video", rgba, PortCodec::Any, true, None);
+        assert_eq!(
+            resolve_conversion(&yuv_out, &rgba_in),
+            Err(PortCompatError::UndeclaredConversion {
+                from: yuv,
+                to: rgba
+            })
+        );
+        assert_eq!(
+            resolve_conversion(&rgba_in, &yuv_out),
+            Err(PortCompatError::UndeclaredConversion {
+                from: rgba,
+                to: yuv
+            })
+        );
+
+        // End-to-end through connect/validate: synthetic RGBA -> Bgra filter
+        // uses the declared swizzle, and the mixed audio path uses the
+        // declared PCM->MixBus bus conversion.
+        let mut graph = Graph::new();
+        let synthetic = graph
+            .add_node(
+                NodeKind::Capture(CaptureNodeKind::SyntheticVideo),
+                0,
+                0,
+                None,
+            )
+            .unwrap();
+        let filter = graph
+            .add_node(NodeKind::Filter(FilterKind::ColorDitherNoise), 120, 0, None)
+            .unwrap();
+        graph.connect(synthetic, 0, filter, 0).unwrap();
+        assert!(graph.validate().is_ok());
+
+        let mut bad = Graph::new();
+        let output = bad
+            .add_node(NodeKind::Output(OutputNodeKind::Mkv), 0, 0, None)
+            .unwrap();
+        let audio = bad
+            .add_node(NodeKind::Capture(CaptureNodeKind::AlsaAudio), 0, 40, None)
+            .unwrap();
+        let video = bad
+            .add_node(
+                NodeKind::Capture(CaptureNodeKind::SyntheticVideo),
+                0,
+                80,
+                None,
+            )
+            .unwrap();
+        let video2 = bad
+            .add_node(
+                NodeKind::Capture(CaptureNodeKind::SyntheticVideo),
+                0,
+                120,
+                None,
+            )
+            .unwrap();
+        bad.connect(video, 0, output, 0).unwrap();
+        bad.connect(audio, 0, output, 1).unwrap();
+        assert!(bad.validate().is_ok());
+        // Audio into a widget/overlay input is rejected by kind, and the port
+        // stays stable after the failed attempt.
+        assert_eq!(
+            bad.connect(audio, 0, output, 2),
+            Err(GraphError::IncompatiblePorts {
+                from: audio,
+                to: output
+            })
+        );
+        assert_eq!(
+            bad.connect(video2, 0, output, 0),
+            Err(GraphError::InputOccupied {
+                node: output,
+                port: 0
+            })
+        );
+        assert!(bad.validate().is_ok());
+    }
+
+    #[test]
+    fn feedback_cycles_must_be_declared_and_carry_control_signals() {
+        let mut graph = Graph::new();
+        let first = graph
+            .add_node(NodeKind::Filter(FilterKind::ColorDitherNoise), 0, 0, None)
+            .unwrap();
+        let second = graph
+            .add_node(NodeKind::Filter(FilterKind::ColorDitherNoise), 120, 0, None)
+            .unwrap();
+        let widget = graph
+            .add_node(NodeKind::Widget(WidgetNodeKind::Chat), 240, 0, None)
+            .unwrap();
+        let video = graph
+            .add_node(
+                NodeKind::Capture(CaptureNodeKind::SyntheticVideo),
+                0,
+                40,
+                None,
+            )
+            .unwrap();
+        let alert = graph
+            .add_node(NodeKind::Widget(WidgetNodeKind::Alert), 360, 0, None)
+            .unwrap();
+        graph.connect(video, 0, first, 0).unwrap();
+        graph.connect(first, 0, second, 0).unwrap();
+        // A feedback wire carrying video instead of a control signal is
+        // rejected even though it is declared.
+        assert_eq!(
+            graph.connect_feedback(second, 0, first, 0),
+            Err(GraphError::FeedbackNotControl {
+                from: second,
+                from_port: 0
+            })
+        );
+        // A widget control wire is a plain forward edge; closing the loop with
+        // another forward edge is rejected as a cycle.
+        graph.connect(widget, 1, alert, 0).unwrap();
+        assert_eq!(graph.connect(alert, 1, widget, 0), Err(GraphError::Cycle));
+        let before = graph.validate().unwrap().order;
+        // The same loop declared as feedback is accepted; feedback edges are
+        // delayed one tick and never reorder the forward plan.
+        graph.connect_feedback(alert, 1, widget, 0).unwrap();
+        let after = graph.validate().unwrap();
+        assert_eq!(after.order, before);
+        assert!(after.is_fully_active());
+        assert!(graph.reaches(widget, alert));
+        assert!(!graph.reaches(alert, widget));
+        let planned = graph.plan().unwrap();
+        assert!(planned.is_active(widget) && planned.is_active(alert));
+        // Feedback survives the deterministic JSON round-trip.
+        let json = graph.to_json().unwrap();
+        let decoded = Graph::from_json(&json).unwrap();
+        assert_eq!(decoded.to_json().unwrap(), json);
+        assert!(decoded.edges.iter().any(|edge| edge.is_feedback()
+            && edge.from_node == alert
+            && edge.from_port == 1
+            && edge.to_node == widget
+            && edge.to_port == 0));
+    }
+
+    #[test]
+    fn compound_subgraph_publishes_boundary_ports_and_params() {
+        let mut graph = Graph::preset_local_mkv_1min();
+        let vertical = graph.subgraph(2).unwrap();
+        assert_eq!(vertical.title, "CANAL 9:16");
+        assert!(vertical.is_compound());
+        assert_eq!(vertical.inputs.len(), 2);
+        assert_eq!(
+            vertical.inputs[0].payload,
+            PortPayload::VideoFrame(VideoLayout::Bgra8)
+        );
+        assert_eq!(
+            vertical.inputs[1].payload,
+            PortPayload::AudioPcm(PcmLayout::S16Le)
+        );
+        assert!(vertical
+            .params
+            .iter()
+            .any(|param| param.key == "bitrate_kbps" && param.value == "6000"));
+        assert!(!graph.subgraph(1).unwrap().is_compound());
+
+        // Published params are editable and survive JSON round-trip.
+        graph.set_subgraph_param(2, "bitrate_kbps", "8000").unwrap();
+        graph.set_subgraph_param(2, "fps", "60").unwrap();
+        let json = graph.to_json().unwrap();
+        let decoded = Graph::from_json(&json).unwrap();
+        assert_eq!(decoded, graph);
+        let vertical = decoded.subgraph(2).unwrap();
+        assert!(vertical
+            .params
+            .iter()
+            .any(|param| param.key == "bitrate_kbps" && param.value == "8000"));
+        assert!(vertical
+            .params
+            .iter()
+            .any(|param| param.key == "fps" && param.value == "60"));
+
+        // Old v1 JSON without the additive fields still decodes.
+        let legacy = "{\"schema_version\":1,\"subgraphs\":[{\"id\":1,\"title\":\"S\",\"canvas\":null,\"collapsed\":false}],\"nodes\":[],\"edges\":[]}";
+        let decoded = Graph::from_json(legacy).unwrap();
+        assert!(!decoded.subgraph(1).unwrap().is_compound());
+    }
+
+    #[test]
+    fn plan_degrades_contract_and_unavailable_nodes_without_invalidating() {
+        let graph = Graph::preset_local_mkv_1min();
+        // Strict validation still holds every node.
+        let strict = graph.validate().unwrap();
+        assert_eq!(strict.order.len(), 6);
+        assert!(strict.is_fully_active());
+
+        // Real host: TikTok is Contract, so it degrades out while the MKV
+        // recording path stays active.
+        let planned = graph.plan().unwrap();
+        assert!(planned.is_active(4), "local MKV must stay active");
+        assert!(planned.is_active(1) && planned.is_active(3));
+        assert!(!planned.is_active(6), "TikTok (Contract) must degrade");
+        let inactive = planned
+            .inactive
+            .iter()
+            .find(|node| node.node == 6)
+            .expect("TikTok inactive entry");
+        assert_eq!(
+            inactive.reason,
+            DegradeReason::NodeAvailability(NodeAvailability::Contract)
+        );
+
+        // Injected oracle: make every node Unavailable except the 16:9 path.
+        let degraded = graph
+            .plan_with_availability(|kind| match kind {
+                NodeKind::Output(OutputNodeKind::Mkv)
+                | NodeKind::Capture(CaptureNodeKind::WaylandPortal)
+                | NodeKind::Capture(CaptureNodeKind::AlsaAudio)
+                | NodeKind::Filter(FilterKind::ColorDitherNoise)
+                | NodeKind::Widget(WidgetNodeKind::Text) => NodeAvailability::Live,
+                _ => NodeAvailability::Unavailable,
+            })
+            .unwrap();
+        assert_eq!(degraded.order.len(), 5);
+        assert_eq!(degraded.inactive.len(), 1);
+        assert_eq!(degraded.inactive[0].node, 6);
+
+        // Degrade a capture source: downstream nodes with required inputs
+        // cascade to inactive with SourceInactive.
+        let cascaded = graph
+            .plan_with_availability(|kind| match kind {
+                NodeKind::Capture(CaptureNodeKind::WaylandPortal) => NodeAvailability::Unavailable,
+                _ => NodeAvailability::Live,
+            })
+            .unwrap();
+        assert!(!cascaded.is_active(3), "filter depends on the screen;");
+        assert!(!cascaded.is_active(4), "MKV depends on filter + mic");
+        assert!(cascaded.is_active(2), "mic source is still active");
+        let filter = cascaded
+            .inactive
+            .iter()
+            .find(|node| node.node == 3)
+            .unwrap();
+        assert_eq!(filter.reason, DegradeReason::SourceInactive(1));
+
+        // Port statuses: node 4 has video/audio connected with explicit
+        // conversions, widget/control connected identity.
+        let statuses = graph.port_statuses(4).unwrap();
+        assert!(matches!(
+            statuses[0],
+            PortStatus::Connected {
+                from: 3,
+                from_port: 0,
+                conversion: Conversion::BgraToNv12
+            }
+        ));
+        assert!(matches!(
+            statuses[1],
+            PortStatus::Connected {
+                from: 2,
+                from_port: 0,
+                conversion: Conversion::Pcm16ToMixBus
+            }
+        ));
+        assert!(matches!(
+            statuses[2],
+            PortStatus::Connected {
+                from: 5,
+                from_port: 0,
+                conversion: Conversion::Identity
+            }
+        ));
+
+        // Disconnected optional inputs resolve through their fallback.
+        let mut partial = Graph::new();
+        let mic = partial
+            .add_node(NodeKind::Capture(CaptureNodeKind::AlsaAudio), 0, 0, None)
+            .unwrap();
+        let mix = partial
+            .add_node(NodeKind::Filter(FilterKind::AudioMix), 120, 0, None)
+            .unwrap();
+        partial.connect(mic, 0, mix, 0).unwrap();
+        let statuses = partial.port_statuses(mix).unwrap();
+        assert!(matches!(statuses[0], PortStatus::Connected { .. }));
+        assert_eq!(statuses[1], PortStatus::Fallback(PortFallback::Silence));
+    }
+    #[test]
+    fn branch_plan_has_one_branch_per_output_and_keeps_drop_policies() {
+        let graph = Graph::preset_local_mkv_1min();
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        assert_eq!(plan.branches.len(), 2, "MKV 16:9 and TikTok 9:16");
+        let mkv = plan
+            .branches
+            .iter()
+            .find(|branch| branch.output_node == Some(4))
+            .expect("MKV branch");
+        assert!(mkv.active);
+        assert_eq!(mkv.drop_policy, BranchDropPolicy::NeverDrop);
+        let steps: Vec<u64> = mkv.steps.iter().map(|step| step.node).collect();
+        // Ancestors of node 4 in topological order: 1,2,3,5,4.
+        assert_eq!(steps, vec![1, 2, 3, 5, 4]);
+        assert!(mkv.steps.iter().all(|step| !step.bypassed));
+        let tiktok = plan
+            .branches
+            .iter()
+            .find(|branch| branch.output_node == Some(6))
+            .expect("TikTok branch");
+        assert!(tiktok.active);
+        assert_eq!(
+            tiktok.drop_policy,
+            BranchDropPolicy::DropOldestResyncKeyframe
+        );
+        assert_eq!(plan.active_order, vec![1, 2, 3, 5, 4, 6]);
+        assert!(plan.inactive.is_empty());
+        assert_eq!(
+            drop_policy_for_node(OutputNodeKind::Mkv),
+            BranchDropPolicy::NeverDrop
+        );
+        assert_eq!(
+            drop_policy_for_node(OutputNodeKind::Fmp4),
+            BranchDropPolicy::NeverDrop
+        );
+        for kind in [
+            OutputNodeKind::Twitch,
+            OutputNodeKind::YouTube,
+            OutputNodeKind::TikTok,
+            OutputNodeKind::Rtmp,
+            OutputNodeKind::Rtmps,
+            OutputNodeKind::Srt,
+            OutputNodeKind::Whip,
+        ] {
+            assert_eq!(
+                drop_policy_for_node(kind),
+                BranchDropPolicy::DropOldestResyncKeyframe
+            );
+        }
+
+        // Real host: TikTok stays Contract and only its branch degrades.
+        let real = graph.execution_plan().unwrap();
+        let mkv = real
+            .branches
+            .iter()
+            .find(|branch| branch.output_node == Some(4))
+            .unwrap();
+        assert!(mkv.active);
+        let tiktok = real
+            .branches
+            .iter()
+            .find(|branch| branch.output_node == Some(6))
+            .unwrap();
+        assert!(!tiktok.active);
+        assert_eq!(
+            tiktok.reason,
+            Some(DegradeReason::NodeAvailability(NodeAvailability::Contract))
+        );
+    }
+
+    #[test]
+    fn bypass_skips_filter_and_solves_upstream_wires_with_declared_conversion() {
+        let mut graph = Graph::preset_local_mkv_1min();
+        graph.set_node_bypass(3, true).unwrap();
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        let mkv = plan
+            .branches
+            .iter()
+            .find(|branch| branch.output_node == Some(4))
+            .unwrap();
+        assert!(mkv.active);
+        let filter = mkv
+            .steps
+            .iter()
+            .find(|step| step.node == 3)
+            .expect("filter step kept for reporting");
+        assert!(filter.bypassed);
+        // MKV video input (port 0): bypassed filter forwards screen 1:0 to the
+        // MKV's NV12 port via Bgra->Nv12 (the explicit declared conversion).
+        let step4 = mkv.steps.iter().find(|step| step.node == 4).unwrap();
+        assert_eq!(step4.inputs[0].from, Some((1, 0)));
+        assert_eq!(step4.inputs[0].conversion, Conversion::BgraToNv12);
+        // TikTok branch also resolves through the bypassed filter.
+        let tiktok = plan
+            .branches
+            .iter()
+            .find(|branch| branch.output_node == Some(6))
+            .unwrap();
+        let step6 = tiktok.steps.iter().find(|step| step.node == 6).unwrap();
+        assert_eq!(step6.inputs[0].from, Some((1, 0)));
+        assert_eq!(step6.inputs[0].conversion, Conversion::BgraToNv12);
+        assert!(tiktok.active);
+        // The bypassed filter is never on the evaluation order.
+        assert!(!plan.active_order.contains(&3));
+        assert!(plan.active_order.contains(&4));
+        assert!(plan.active_order.contains(&6));
+        // Bypass does not degrade anything.
+        assert!(plan.inactive.is_empty());
+    }
+
+    #[test]
+    fn mute_and_solo_leave_unrelated_recording_lanes_running() {
+        // Mute the TikTok output: MKV keeps recording.
+        let mut graph = Graph::preset_local_mkv_1min();
+        graph.set_node_muted(6, true).unwrap();
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        assert!(plan.active_order.contains(&4));
+        assert!(!plan.active_order.contains(&6));
+        let muted = plan
+            .inactive
+            .iter()
+            .find(|entry| entry.node == 6)
+            .expect("muted node listed");
+        assert_eq!(muted.reason, DegradeReason::Muted(6));
+        assert_eq!(DegradeReason::Muted(6).label_es(), "SILENCIADO");
+        let tiktok_branch = plan
+            .branches
+            .iter()
+            .find(|branch| branch.output_node == Some(6))
+            .unwrap();
+        assert!(!tiktok_branch.active);
+
+        // Mute a capture source: required-input descendants leave the plan.
+        let mut graph = Graph::preset_local_mkv_1min();
+        graph.set_node_muted(1, true).unwrap();
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        assert!(!plan.active_order.contains(&1));
+        assert!(!plan.active_order.contains(&3));
+        assert!(!plan.active_order.contains(&4));
+        assert!(plan.active_order.contains(&2));
+        let filter = plan.inactive.iter().find(|entry| entry.node == 3).unwrap();
+        assert_eq!(filter.reason, DegradeReason::SourceInactive(1));
+        // Optional-input victims (widget feeds MKV input 2 optional) do not
+        // cascade; here the widget is unrelated to the screen so it stays.
+        assert!(plan.active_order.contains(&5));
+
+        // Solo the MKV output: only its ancestors (1,2,3,5,4) stay.
+        let mut graph = Graph::preset_local_mkv_1min();
+        graph.set_node_solo(4, true).unwrap();
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        assert_eq!(plan.active_order, vec![1, 2, 3, 5, 4]);
+        assert_eq!(plan.solo_nodes, vec![4]);
+        let tiktok = plan.inactive.iter().find(|entry| entry.node == 6).unwrap();
+        assert_eq!(tiktok.reason, DegradeReason::NotSolo(6));
+        assert_eq!(DegradeReason::NotSolo(6).label_es(), "FUERA DE SOLO");
+        // Setting solo on another node clears the previous one.
+        graph.set_node_solo(6, true).unwrap();
+        assert!(!graph.node(4).unwrap().solo);
+        assert!(graph.node(6).unwrap().solo);
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        assert!(plan.active_order.contains(&6));
+        assert!(!plan.active_order.contains(&4));
+        // Clearing solo restores the full graph.
+        graph.set_node_solo(6, false).unwrap();
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        assert_eq!(plan.active_order, vec![1, 2, 3, 5, 4, 6]);
+        assert_eq!(
+            graph.toggle_node_muted(99),
+            Err(GraphError::UnknownNode(99))
+        );
+        assert_eq!(
+            graph.toggle_node_bypass(99),
+            Err(GraphError::UnknownNode(99))
+        );
+        assert_eq!(graph.toggle_node_solo(99), Err(GraphError::UnknownNode(99)));
+    }
+
+    #[test]
+    fn bypassed_widget_lets_optional_consumer_fall_back_and_required_degrades() {
+        // Widget 5 feeds MKV inputs 2/widget (fallback EmptyOverlay) and
+        // 3/control (fallback IgnoreControl). Bypassing the widget resolves
+        // both to fallback without degrading MKV.
+        let mut graph = Graph::preset_local_mkv_1min();
+        graph.set_node_bypass(5, true).unwrap();
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        assert!(plan.active_order.contains(&4));
+        let step4 = plan
+            .branches
+            .iter()
+            .find(|branch| branch.output_node == Some(4))
+            .unwrap()
+            .steps
+            .iter()
+            .find(|step| step.node == 4)
+            .unwrap();
+        assert_eq!(step4.inputs[2].from, None);
+        assert_eq!(step4.inputs[2].fallback, Some(PortFallback::EmptyOverlay));
+        assert_eq!(step4.inputs[3].from, None);
+        assert_eq!(step4.inputs[3].fallback, Some(PortFallback::IgnoreControl));
+        // Byanassing a filter whose consumer needs the wire fails only if the
+        // filter has no upstream: build a 1-input filter chain to check.
+        let mut bare = Graph::new();
+        let capture = bare
+            .add_node(
+                NodeKind::Capture(CaptureNodeKind::SyntheticVideo),
+                0,
+                0,
+                None,
+            )
+            .unwrap();
+        let filter = bare
+            .add_node(NodeKind::Filter(FilterKind::ColorDitherNoise), 120, 0, None)
+            .unwrap();
+        let audio = bare
+            .add_node(NodeKind::Capture(CaptureNodeKind::AlsaAudio), 0, 40, None)
+            .unwrap();
+        let output = bare
+            .add_node(NodeKind::Output(OutputNodeKind::Mkv), 240, 0, None)
+            .unwrap();
+        bare.connect(capture, 0, filter, 0).unwrap();
+        bare.connect(filter, 0, output, 0).unwrap();
+        bare.connect(audio, 0, output, 1).unwrap();
+        bare.set_node_bypass(filter, true).unwrap();
+        let plan = bare
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        let mkv = plan
+            .branches
+            .iter()
+            .find(|branch| branch.output_node == Some(output))
+            .unwrap();
+        assert!(mkv.active);
+        let out_step = mkv.steps.iter().find(|step| step.node == output).unwrap();
+        // Synthetic RGBA source forwards directly into NV12 via Rgba->Nv12.
+        assert_eq!(out_step.inputs[0].from, Some((capture, 0)));
+        assert_eq!(out_step.inputs[0].conversion, Conversion::RgbaToNv12);
+        // A bypassed node that is itself a source keeps evaluating its output.
+        let mut src_bypass = Graph::preset_local_mkv_1min();
+        src_bypass.set_node_bypass(1, true).unwrap();
+        let plan = src_bypass
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        assert!(plan.active_order.contains(&1));
+        assert!(plan.active_order.contains(&3));
+    }
+
+    #[test]
+    fn graph_runner_caches_last_frame_per_sequence_and_records_metrics() {
+        let graph = Graph::preset_local_mkv_1min();
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        let runner = GraphRunner::new(&plan);
+        runner.begin_frame(1);
+        assert_eq!(runner.current_seq(), 1);
+        // Node 3 (filter) is active: evaluates once per sequence.
+        assert!(runner.should_evaluate(3, 1));
+        runner.note_evaluated(3, 250);
+        assert!(!runner.should_evaluate(3, 1), "same seq is a cache hit");
+        // Next frame re-evaluates.
+        runner.begin_frame(2);
+        assert!(runner.should_evaluate(3, 2));
+        runner.note_evaluated(3, 750);
+        // A second consumer in the same frame hits the cache.
+        assert!(!runner.should_evaluate(3, 2));
+        // Mute the TikTok output and rebuild; the runner never evaluates it.
+        let mut muted = Graph::preset_local_mkv_1min();
+        muted.set_node_muted(6, true).unwrap();
+        let muted_plan = muted
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        let runner2 = GraphRunner::new(&muted_plan);
+        runner2.begin_frame(1);
+        assert!(!runner2.is_node_active(6));
+        assert!(!runner2.should_evaluate(6, 1));
+        assert!(runner2.should_evaluate(4, 1));
+        assert!(runner2.is_node_active(4));
+        // Unknown ids are ignored, never a panic.
+        assert!(!runner2.should_evaluate(999, 1));
+        runner2.note_evaluated(999, 10);
+        runner2.note_drop(999, DropKind::QueueFull);
+        // Drop counters by reason.
+        runner2.note_drop(4, DropKind::QueueFull);
+        runner2.note_drop(4, DropKind::QueueFull);
+        runner2.note_drop(4, DropKind::AwaitingKeyframe);
+        let metrics = runner2.metrics();
+        assert_eq!(metrics.compiled_at_seq, 1);
+        let node4 = metrics.nodes.iter().find(|node| node.node == 4).unwrap();
+        assert_eq!(node4.drop_counters.queue_full, 2);
+        assert_eq!(node4.drop_counters.awaiting_keyframe, 1);
+        assert_eq!(node4.drop_counters.total(), 3);
+        assert_eq!(node4.cache_state, CacheState::Empty);
+        // Branch metrics mirror the plan.
+        assert_eq!(metrics.branches.len(), 2);
+        let branch6 = metrics
+            .branches
+            .iter()
+            .find(|branch| branch.node == 6)
+            .unwrap();
+        assert!(!branch6.active);
+        assert_eq!(branch6.reason, Some(DegradeReason::Muted(6)));
+
+        // Original runner metrics: evals, cache hits/misses and cache state.
+        let m = runner.metrics();
+        let node3 = m.nodes.iter().find(|node| node.node == 3).unwrap();
+        assert_eq!(node3.evals, 2);
+        assert_eq!(node3.cache_hits, 2);
+        assert_eq!(node3.cache_misses, 2);
+        assert_eq!(node3.last_eval_ns, 750);
+        assert_eq!(node3.total_eval_ns, 1000);
+        assert_eq!(node3.max_eval_ns, 750);
+        assert_eq!(node3.cache_state, CacheState::Valid, "stored for seq 2");
+        runner.begin_frame(3);
+        let node3 = runner
+            .metrics()
+            .nodes
+            .into_iter()
+            .find(|node| node.node == 3)
+            .unwrap();
+        assert_eq!(node3.cache_state, CacheState::Stale, "seq advanced to 3");
+    }
+
+    #[test]
+    fn json_round_trip_preserves_bypass_mute_solo_flags_and_legacy_defaults() {
+        let mut graph = Graph::preset_local_mkv_1min();
+        graph.set_node_bypass(3, true).unwrap();
+        graph.set_node_muted(6, true).unwrap();
+        graph.set_node_solo(4, true).unwrap();
+        let json = graph.to_json().unwrap();
+        assert!(json.contains("\"bypass\":true"), "{json}");
+        assert!(json.contains("\"muted\":true"), "{json}");
+        assert!(json.contains("\"solo\":true"), "{json}");
+        let decoded = Graph::from_json(&json).unwrap();
+        assert_eq!(decoded, graph);
+        assert!(decoded.node(3).unwrap().bypass);
+        assert!(decoded.node(6).unwrap().muted);
+        assert!(decoded.node(4).unwrap().solo);
+        // Legacy JSON without flag fields decodes with flags off.
+        let legacy = "{\"schema_version\":1,\"subgraphs\":[],\"nodes\":[{\"id\":1,\"type\":\"capture\",\"kind\":\"synthetic-video\",\"title\":\"S\",\"x\":0,\"y\":0,\"subgraph\":null}],\"edges\":[]}";
+        let decoded = Graph::from_json(legacy).unwrap();
+        let node = decoded.node(1).unwrap();
+        assert!(!node.bypass && !node.muted && !node.solo);
+    }
+
+    #[test]
+    fn presets_validate_and_compile_with_expected_lanes() {
+        assert_eq!(PRESETS.len(), 3);
+        assert_eq!(
+            PRESETS,
+            &["16:9-twitch", "dual-16x9-9x16", "local-mkv-1min"]
+        );
+        for name in PRESETS {
+            let graph = Graph::preset(name).unwrap();
+            graph.validate().unwrap();
+            let plan = graph
+                .compile_with_availability(|_| NodeAvailability::Live)
+                .unwrap();
+            let outputs = graph
+                .nodes
+                .iter()
+                .filter(|node| node.kind.is_output())
+                .count();
+            assert_eq!(plan.branches.len(), outputs, "{name}");
+            assert_eq!(
+                plan.branches.iter().filter(|branch| branch.active).count(),
+                outputs,
+                "{name} must keep every output live with the Live oracle"
+            );
+        }
+
+        let local = Graph::preset("local-mkv-1min").unwrap();
+        assert_eq!(local.nodes.len(), 6);
+        assert_eq!(
+            local.node(4).unwrap().kind,
+            NodeKind::Output(OutputNodeKind::Mkv)
+        );
+        assert_eq!(
+            local.node(6).unwrap().kind,
+            NodeKind::Output(OutputNodeKind::TikTok)
+        );
+        assert_eq!(local.subgraphs.len(), 2);
+
+        let twitch = Graph::preset("16:9-twitch").unwrap();
+        assert_eq!(twitch.nodes.len(), 5);
+        assert_eq!(
+            twitch.node(4).unwrap().kind,
+            NodeKind::Output(OutputNodeKind::Twitch)
+        );
+        assert!(twitch
+            .nodes
+            .iter()
+            .any(|node| node.kind == NodeKind::Widget(WidgetNodeKind::Chat)));
+        let plan = twitch.execution_plan().unwrap();
+        let branch = plan
+            .branches
+            .iter()
+            .find(|branch| branch.output_node == Some(4))
+            .expect("Twitch branch");
+        // Real host: RTMP/Twitch is Live, so the 16:9 Twitch lane compiles in.
+        assert!(branch.active);
+
+        let dual = Graph::preset("dual-16x9-9x16").unwrap();
+        assert_eq!(dual.nodes.len(), 6);
+        assert_eq!(
+            dual.node(4).unwrap().kind,
+            NodeKind::Output(OutputNodeKind::Twitch)
+        );
+        assert_eq!(
+            dual.node(6).unwrap().kind,
+            NodeKind::Output(OutputNodeKind::TikTok)
+        );
+        assert_eq!(dual.subgraph(1).unwrap().canvas, Some(1));
+        assert_eq!(dual.subgraph(2).unwrap().canvas, Some(2));
+        assert!(dual.subgraph(2).unwrap().is_compound());
+        let plan = dual.execution_plan().unwrap();
+        let twitch_branch = plan
+            .branches
+            .iter()
+            .find(|branch| branch.output_node == Some(4))
+            .expect("Twitch 16:9 branch");
+        assert!(twitch_branch.active);
+        let tiktok_branch = plan
+            .branches
+            .iter()
+            .find(|branch| branch.output_node == Some(6))
+            .expect("TikTok 9:16 branch");
+        // TikTok stays Contract on the real host: never a fake live lane.
+        assert!(!tiktok_branch.active);
+
+        assert_eq!(
+            Graph::preset("nope"),
+            Err(GraphError::UnknownPreset("nope".into()))
+        );
+        assert!(Graph::preset("nope")
+            .unwrap_err()
+            .to_string()
+            .contains("preset nope"));
+    }
+
+    #[test]
+    fn lcg_round_trip_is_deterministic_and_migrates_legacy_json() {
+        let graph = Graph::preset_local_mkv_1min();
+        let archive = graph.to_lcg().unwrap();
+        assert!(archive.starts_with("LIUCAST-GRAPH 2\n"), "{archive}");
+        assert!(archive.ends_with('\n'));
+        assert_eq!(archive, graph.to_lcg().unwrap());
+        let decoded = Graph::from_lcg(&archive).unwrap();
+        assert_eq!(decoded, graph);
+
+        // Canonical output is independent of node/edge insertion order.
+        let mut shuffled = graph.clone();
+        shuffled.nodes.reverse();
+        shuffled.edges.reverse();
+        assert_eq!(shuffled.to_lcg().unwrap(), archive);
+
+        // Unknown archive version is rejected deterministically.
+        assert_eq!(
+            Graph::from_lcg("LIUCAST-GRAPH 99\n{}"),
+            Err(GraphError::SchemaVersion(99))
+        );
+        // Malformed header version and header without body fail as JSON errors.
+        assert!(matches!(
+            Graph::from_lcg("LIUCAST-GRAPH abc\n{}"),
+            Err(GraphError::Json(_))
+        ));
+        assert!(matches!(
+            Graph::from_lcg("LIUCAST-GRAPH 2"),
+            Err(GraphError::Json(_))
+        ));
+
+        // Legacy JSON v1 without the .lcg header migrates transparently.
+        let legacy_json = graph.to_json().unwrap();
+        assert!(legacy_json.starts_with("{\"schema_version\":1,"));
+        let migrated = Graph::from_lcg(&legacy_json).unwrap();
+        assert_eq!(migrated, graph);
+        assert_eq!(migrated.to_lcg().unwrap(), archive);
+
+        // A structurally invalid graph serializes but never loads back.
+        let mut broken = Graph::new();
+        broken
+            .add_node(NodeKind::Output(OutputNodeKind::Twitch), 0, 0, None)
+            .unwrap();
+        let broken_archive = broken.to_lcg().unwrap();
+        assert_eq!(
+            Graph::from_lcg(&broken_archive),
+            Err(GraphError::MissingRequiredInput { node: 1, port: 0 })
+        );
+    }
+
+    #[test]
+    fn graph_runner_new_carrying_preserves_metrics_by_node_id_and_sequence() {
+        let graph = Graph::preset_local_mkv_1min();
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        let runner = GraphRunner::new(&plan);
+        runner.begin_frame(7);
+        assert!(runner.should_evaluate(3, 7));
+        runner.note_evaluated(3, 500);
+        assert!(!runner.should_evaluate(3, 7));
+        runner.note_drop(4, DropKind::QueueFull);
+        let before = runner.metrics();
+        let node3_before = before.nodes.iter().find(|node| node.node == 3).unwrap();
+        assert_eq!(node3_before.evals, 1);
+        assert_eq!(node3_before.cache_hits, 1);
+        assert_eq!(node3_before.cache_misses, 1);
+
+        // Hot-swap: bypass the filter and add a new widget node.
+        let mut edited = graph.clone();
+        edited.set_node_bypass(3, true).unwrap();
+        let camera = edited
+            .add_node(NodeKind::Widget(WidgetNodeKind::Camera), 20, 160, None)
+            .unwrap();
+        assert_eq!(camera, 7);
+        let plan2 = edited
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        let carried = GraphRunner::new_carrying(&plan2, &runner);
+        assert_eq!(carried.current_seq(), 7);
+        let metrics = carried.metrics();
+        let node3 = metrics.nodes.iter().find(|node| node.node == 3).unwrap();
+        assert!(node3.bypassed);
+        assert_eq!(node3.evals, 1);
+        assert_eq!(node3.cache_hits, 1);
+        assert_eq!(node3.last_eval_ns, 500);
+        assert_eq!(node3.total_eval_ns, 500);
+        assert_eq!(node3.max_eval_ns, 500);
+        assert_eq!(node3.cache_state, CacheState::Bypassed);
+        let node4 = metrics.nodes.iter().find(|node| node.node == 4).unwrap();
+        assert_eq!(node4.drop_counters.queue_full, 1);
+        // The new node id starts clean.
+        let fresh = metrics.nodes.iter().find(|node| node.node == 7).unwrap();
+        assert_eq!(fresh.evals, 0);
+        assert_eq!(fresh.cache_state, CacheState::Empty);
+        assert!(!carried.should_evaluate(3, 7));
+
+        // The frame sequence keeps advancing after the swap.
+        carried.begin_frame(8);
+        assert_eq!(carried.current_seq(), 8);
+        assert!(!carried.should_evaluate(3, 8));
+        assert!(carried.should_evaluate(4, 8));
+        carried.note_evaluated(4, 250);
+        let node4 = carried
+            .metrics()
+            .nodes
+            .into_iter()
+            .find(|node| node.node == 4)
+            .unwrap();
+        assert_eq!(node4.evals, 1);
+        assert_eq!(node4.cache_state, CacheState::Valid);
+    }
+}

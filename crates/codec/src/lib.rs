@@ -3,12 +3,17 @@
 
 extern crate alloc;
 
+pub mod aac;
+mod aac_tables;
 pub mod audio;
 pub mod bitstream;
 pub mod frame;
+pub mod opus;
 pub mod packet;
 pub mod video;
+pub use aac::{AacFrame, AacLcEncoder};
 pub use frame::{AudioSampleFormat, PixelFormat, RawAudioBuffer, RawVideoFrame};
+pub use opus::{OpusEncoder, OpusEncoderConfig};
 pub use packet::{BitstreamFormat, EncodedPacket};
 
 use alloc::string::String;

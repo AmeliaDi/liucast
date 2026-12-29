@@ -213,7 +213,10 @@ unsafe impl Send for DbusConnection {}
 
 impl DbusConnection {
     pub(crate) fn connect_session() -> Result<Self, CaptureError> {
-        let api = DbusApi::load().map_err(CaptureError::Backend)?;
+        let api = DbusApi::load().map_err(|error| {
+            liucast_log::warn!("capture::dbus", "libdbus load failed: {error}");
+            CaptureError::Backend(error)
+        })?;
         let mut error = DbusError::new();
         // SAFETY: error is writable, bus type is valid.
         unsafe { (api.error_init)(&mut error) };
@@ -221,10 +224,12 @@ impl DbusConnection {
         let conn = unsafe { (api.bus_get_private)(DBUS_BUS_SESSION, &mut error) };
         if conn.is_null() {
             let message = api.error_message(&mut error, "dbus_bus_get_private(SESSION)");
+            liucast_log::warn!("capture::dbus", "session bus connect failed: {message}");
             return Err(CaptureError::Backend(message));
         }
         // SAFETY: error was initialized; clearing is safe even if unset.
         unsafe { (api.error_free)(&mut error) };
+        liucast_log::debug!("capture::dbus", "session bus connected");
         Ok(Self { api, conn })
     }
 
@@ -345,6 +350,10 @@ impl DbusConnection {
             }
             let now = Instant::now();
             if now >= deadline {
+                liucast_log::warn!(
+                    "capture::dbus",
+                    "portal Response timed out after {timeout_ms}ms on {request_path}"
+                );
                 return Err(CaptureError::Backend(format!(
                     "timed out waiting for portal Response on {request_path}"
                 )));
@@ -785,6 +794,10 @@ impl DbusConnection {
         append_args: impl FnOnce(&Self, &mut DbusMessageIter) -> Result<(), CaptureError>,
     ) -> Result<PortalResults, CaptureError> {
         let request_path = self.request_path(handle_token)?;
+        liucast_log::debug!(
+            "capture::dbus",
+            "portal call {interface}.{method} handle_token={handle_token}"
+        );
         let match_rule = format!(
             "type='signal',sender='{PORTAL_BUS_NAME}',interface='{REQUEST_INTERFACE}',member='Response',path='{request_path}'"
         );
@@ -1001,10 +1014,12 @@ pub(crate) struct PortalSession {
 
 impl PortalSession {
     pub(crate) fn open() -> Result<Self, CaptureError> {
+        liucast_log::info!("capture::portal", "ScreenCast open: connecting session bus");
         let connection = DbusConnection::connect_session()?;
         let suffix = unique_token();
         let create_token = format!("liucast_create_{suffix}");
         let session_token = format!("liucast_session_{suffix}");
+        liucast_log::debug!("capture::portal", "CreateSession");
         let created = connection.create_session(&create_token, &session_token)?;
         let session_handle = created.session_handle.ok_or_else(|| {
             CaptureError::Backend("portal CreateSession response has no session_handle".into())
@@ -1025,7 +1040,23 @@ impl PortalSession {
             &select_token,
             restore_token.as_deref().filter(|value| !value.is_empty()),
         )?;
+        liucast_log::debug!(
+            "capture::portal",
+            "SelectSources ok restore_token={}",
+            if restore_token
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+            {
+                "present [REDACTED]"
+            } else {
+                "absent"
+            }
+        );
         let start_token = format!("liucast_start_{suffix}");
+        liucast_log::info!(
+            "capture::portal",
+            "Start (waiting for compositor permission dialog if needed)"
+        );
         let started = connection.start(&session_handle, &start_token)?;
         if let Some(token) = started
             .restore_token
@@ -1046,6 +1077,15 @@ impl PortalSession {
             .next()
             .ok_or_else(|| CaptureError::Backend("portal Start returned no streams".into()))?;
         let pipewire_fd = connection.open_pipewire_remote(&session_handle)?;
+        liucast_log::info!(
+            "capture::portal",
+            "stream node={} size={}x{} mapping={} source_type={} pipewire_fd_ok=true",
+            stream.node_id,
+            stream.width,
+            stream.height,
+            stream.mapping_id,
+            stream.source_type
+        );
         if std::env::var_os("LIOCAST_CAPTURE_DEBUG").is_some() {
             eprintln!(
                 "portal: session={} node={} size={}x{} mapping={} source_type={} fd={}",

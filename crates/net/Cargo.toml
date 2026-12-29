@@ -8,3 +8,7 @@ license.workspace = true
 [lib]
 name = "liucast_net"
 path = "src/lib.rs"
+
+[dependencies]
+liucast-encoding = { path = "../encoding" }
+liucast-log = { path = "../log" }

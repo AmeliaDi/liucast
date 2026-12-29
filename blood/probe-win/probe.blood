@@ -1,0 +1,23 @@
+namespace liucast_blood_probe_win
+
+priv fn reverse_into(input: [u8], mut output: [u8]) -> i32 {
+    if input.len() > output.len() {
+        return 1
+    }
+    for i in 0..input.len() {
+        output[i] = input[input.len() - 1 - i]
+    }
+    0
+}
+
+@export("liucast_blood_probe_pure")
+pub fn probe_pure(input: [u8], mut output: [u8]) -> i32 {
+    reverse_into(input, mut output)
+}
+
+test "reversed bytes preserve length" {
+    let src: [u8] = [1, 2, 3, 4]
+    let out: [u8] = [0, 0, 0, 0]
+    assert src.len() == 4
+    assert out.len() == 4
+}

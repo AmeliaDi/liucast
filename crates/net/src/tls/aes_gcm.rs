@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::crypto::constant_time_eq;
 
 const SBOX: [u8; 256] = [
@@ -303,6 +305,20 @@ fn ghash_multiply(x: &mut [u8; 16], y: &[u8; 16]) {
 }
 
 fn detect_backend() -> CipherBackend {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    let backend = detect_backend_raw();
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        let label = match backend {
+            CipherBackend::Portable => "portable",
+            CipherBackend::Aes => "aes",
+            CipherBackend::AesGhash => "aes-ghash",
+        };
+        liucast_log::info!("net::tls::aes_gcm", "aes-gcm backend={label}");
+    }
+    backend
+}
+
+fn detect_backend_raw() -> CipherBackend {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("aes") {

@@ -1,5 +1,5 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,19 +13,24 @@ use liucast_codec::{
 use liucast_container::TrackSpec;
 use liucast_control::{StudioController, StudioProfile};
 use liucast_encoder::{EncoderBackendKind, EncoderRegistry, EncoderSettings};
-use liucast_hw_probe::{probe as probe_hardware, GpuId, HardwareProfile, ProbeOptions};
+use liucast_graph::Graph;
+use liucast_hw_probe::{
+    probe as probe_hardware, GpuId, HardwareProfile, ProbeOptions, ValidationState,
+};
 use liucast_media::{
     EncodedRecordingConfig, PacketRecorder, Recorder, RecordingConfig, RecordingContainer,
     RecordingSource,
 };
 use liucast_mkv::parse_mkv;
 use liucast_platform::{
-    ApiAccess, ConnectionRequest, PlatformKind, PlatformOutput, PlatformRegistry,
+    ApiAccess, ConnectionRequest, PlatformCredentialStore, PlatformKind, PlatformOutput,
+    PlatformRegistry,
 };
 use liucast_replay::{PacketRingBuffer, ReplayConfig};
-use liucast_secrets::SystemSecretStore;
+use liucast_secrets::{SecretStore, SystemSecretStore};
+use liucast_stream::OutputConfig;
 use liucast_ui::{NativeBackend, NativeBackendKind, UiBackend, UiEvent, UiSnapshot};
-use liucast_ui_core::{UiCore, UiCoreCommand, UiCoreEvent};
+use liucast_ui_core::{OutputDraft, UiCore, UiCoreCommand, UiCoreEvent, UiModuleKind};
 use liucast_widget::{
     Anchor, CanvasSpec, EventSource, EventTopic, MockConnector, NormalizedRect, Widget,
     WidgetCanvas, WidgetConfig, WidgetKind, WidgetLayout, WidgetPlacement,
@@ -38,13 +43,25 @@ mod record_live;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> ExitCode {
-    match run(env::args().skip(1).collect()) {
-        Ok(()) => ExitCode::SUCCESS,
+    liucast_log::init_from_env();
+    liucast_log::install_panic_hook();
+    liucast_log::info!(
+        "app",
+        "liucast {VERSION} start args={}",
+        env::args().len().saturating_sub(1)
+    );
+    let code = match run(env::args().skip(1).collect()) {
+        Ok(()) => {
+            liucast_log::info!("app", "exit ok");
+            ExitCode::SUCCESS
+        }
         Err(error) => {
+            liucast_log::error!("app", "exit error: {error}");
             eprintln!("liucast: {error}");
             ExitCode::FAILURE
         }
-    }
+    };
+    code
 }
 
 fn run(arguments: Vec<String>) -> Result<(), String> {
@@ -72,6 +89,7 @@ fn run(arguments: Vec<String>) -> Result<(), String> {
         [command, rest @ ..] if command == "preflight" => preflight::run(rest),
         [command, rest @ ..] if command == "widget" => widget_command(rest),
         [command, rest @ ..] if command == "replay" => replay_command(rest),
+        [command, rest @ ..] if command == "graph" => graph_command(rest),
         [command] if command == "self-test" => self_test(None),
         [command, option, path] if command == "self-test" && option == "--output" => {
             self_test(Some(PathBuf::from(path)))
@@ -85,8 +103,10 @@ fn run(arguments: Vec<String>) -> Result<(), String> {
             Err("record-live is available only on Linux".into())
         }
         [command, rest @ ..] if command == "vaapi-smoke" => vaapi_smoke(rest),
+        [command, rest @ ..] if command == "video-smoke" => video_smoke(rest),
         [command, rest @ ..] if command == "auth-url" => auth_url(rest),
         [command, rest @ ..] if command == "auth-token" => auth_token(rest),
+        [command, rest @ ..] if command == "chat" => chat_command(rest),
         [command, rest @ ..] if command == "ui" => ui_command(rest),
         [unknown, ..] => Err(format!("unknown command `{unknown}`; run `liucast --help`")),
     }
@@ -110,7 +130,11 @@ Usage:\n\
   liucast platform validate --platform P --stream-key KEY [--ingest URL]\n\
                                  [--vertical] [--credential-id ID]\n\
                                  [--allow-synthetic] (test-only RAW override)\n\
-  liucast platform plan ...     Build an output config without connecting\n\
+  liucast platform plan ...     Build an output config without connecting
+  liucast platform save-key --platform P --stream-key KEY
+                                 [--keyring-service NAME]
+                                 Store the stream key in the system keyring
+                                 (the value is never echoed)
   liucast preflight --platform P [--ingest rtmps://...]\n\
                                  Validate VA-API Verified encoder, PipeWire/ALSA,\n\
                                  resolution/bitrate/IDR, TLS 1.3 handshake and\n\
@@ -121,21 +145,41 @@ Usage:\n\
                                  Manage/mock widget layouts and drag snapping\n\
   liucast replay test --output PATH\n\
                                  Export a keyframe-aligned replay clip\n\
+  liucast graph list-presets    List built-in graph presets\n\
+  liucast graph preset NAME --output PATH.lcg\n\
+                                 Write a graph preset as .lcg (LIUCAST-GRAPH 2)\n\
+  liucast graph validate PATH   Validate a .lcg or legacy JSON v1 graph\n\
+  liucast graph migrate IN [--output OUT]\n\
+                                 Migrate legacy JSON v1 to .lcg v2\n\
   liucast self-test [--output P]\n\
                                  Write and parse a synthetic MKV\n\
   liucast record --synthetic [options]\n\
                                  Run the synthetic capture/encoder/muxer path\n\
-  liucast record-live [options] Real 10s Linux recording: portal/PipeWire video,\n\
-                                 ALSA audio, VA-API H.264 + PCM, MKV + stream stats\n\
-  liucast vaapi-smoke [options]  Encode 60-120 real H.264 frames to MKV on VA-API\n\
+  liucast record-live [options] Real 10s Linux recording: portal/PipeWire video,
+                                 ALSA audio, VA-API H.264 + AAC-LC (or PCM) audio, MKV + stats
+  liucast vaapi-smoke [options]  Encode 60-120 real H.264/H.265/AV1 frames to MKV on VA-API\n\
+  liucast video-smoke      Compose 16:9 + 9:16 canvases from one synthetic source,
+                                 convert both to NV12 and verify determinism\n\
   liucast auth-url --provider P --client-id ID [--redirect-uri URI] [--scope S]\n\
                                  Build an OAuth PKCE authorization URL\n\
   liucast auth-token --provider P --client-id ID\n\
-                                 (--code CODE --verifier V | --refresh-token R)\n\
-                                 Exchange tokens over verified TLS into keyring\n\
-  liucast ui [--headless] [--mock]\n\
-                                 Open the native X11/Win32 studio UI (drag/resize widgets,
-                                 F1 saves layout, F5/GRABAR records a real MKV);\n\
+                                 (--code CODE --verifier V | --refresh-token R)
+                                 Exchange tokens over verified TLS into keyring
+  liucast chat --platform twitch|youtube [--user LOGIN --channel CANAL]
+                                 [--live-chat-id ID] [--token TOKEN] [--raw-irc]
+                                 [--duration-ms N] [--dry-run]
+                                 Read live chat/alerts into the widget bus
+                                 (--token falls back to the OAuth keyring)
+  liucast ui [--headless] [--mock] [--duration-ms N]
+                                 Open the native X11/Win32 studio UI: tabs
+                                 ESCENAS/CAPAS/AGREGAR, drag/resize widgets with
+                                 snap, F1 saves layout, F5/GRABAR records a real
+                                 MKV, EMITIR connects enabled Live outputs using
+                                 keyring stream keys; CFG opens the modal
+                                 (title/ingest by keyboard, size, opacity, format,
+                                 bitrate). --headless --duration-ms runs a
+                                 stability loop publishing mock events and
+                                 sampling RSS without opening a window
   liucast --version             Print version\n\
   liucast --help                Print this help\n\
 \n\
@@ -156,13 +200,22 @@ Record-live options (Linux):\n\
   --fps N                       Video frame rate (default: 30)\n\
   --bitrate N                   Video CBR kbps (default: 6000)\n\
   --keyframe-interval N         IDR interval in frames (default: 30)\n\
-  --video-source auto|portal|pipewire|drm\n\
-  --pipewire-target NODE        PipeWire node id/name for --video-source pipewire\n\
-  --audio-device NAME           ALSA PCM name (default: default)\n\
-  --sample-rate N --channels N  Audio format (default: 48000 Hz, 2 channels)\n\
-  --width N --height N          Force target dimensions (default: native portal size)\n\
-  --device PATH                 VA-API DRM render node (default: auto-detect)\n\
+  --video-source auto|portal|pipewire|drm|synthetic
+  --pipewire-target NODE        PipeWire node id/name for --video-source pipewire
+  --audio-device NAME           ALSA PCM name (default: default)
+  --audio-capture alsa|synthetic
+                                 Audio capture backend (default: alsa)
+  --sample-rate N --channels N  Audio format (default: 48000 Hz, 2 channels)
+  --audio-codec aac|pcm          Audio codec (default: aac; opus/flac are contract only)
+  --audio-bitrate N             AAC-LC CBR bitrate in bps (default: 160000, 16000..=320000)
+  --width N --height N          Force target dimensions (default: native portal size)
+  --dual-output PATH            Second MKV (9:16) recorded in parallel
+  --dual-width N --dual-height N
+                                 Portrait canvas size (default: 1080x1920)
+  --dual-bitrate N              Portrait video CBR kbps (default: 6000)
+  --device PATH                 VA-API DRM render node (default: auto-detect)
   --queue-capacity N            liucast-stream queue capacity (default: 2048)\n\
+  --graph PATH                  Load a .lcg graph preset (must keep output nodes 4 and 6)\n\
 \n\
 Preflight options:\n\
   --platform P                  twitch|youtube|tiktok|rtmp|rtmps\n\
@@ -183,9 +236,11 @@ VA-API smoke options:\n\
   --bitrate N                   CBR bitrate in kbps (default: 2500)\n\
   --keyframe-interval N         IDR interval in frames (default: 30)\n\
   --device PATH                 DRM render node (default: auto-detect)\n\
+  --codec h264|hevc|av1         Codec to encode (default: h264)\n\
 \n\
-Without a live native encoder, compressed recording fails explicitly; it is\
-never replaced by a fake compressed stream. RAW/PCM is the live reference path.\n"
+Without a live native encoder, compressed codecs fail explicitly; they are
+never replaced by a fake stream. RAW/PCM plus the internal AAC-LC audio encoder
+are the live reference paths.\n"
     );
 }
 
@@ -445,6 +500,15 @@ fn print_hardware_profile(profile: &HardwareProfile) {
             output.validation
         );
     }
+    for verification in &profile.recommendation.smoke_verifications {
+        println!(
+            "  verified {} {} device={} frames={}",
+            verification.codec.name(),
+            verification.profile.name(),
+            verification.device,
+            verification.frames
+        );
+    }
     for warning in &profile.recommendation.warnings {
         println!("warning: {warning}");
     }
@@ -470,13 +534,14 @@ fn platform_command(arguments: &[String]) -> Result<(), String> {
     if action == "list" {
         return list_platforms();
     }
-    if action != "validate" && action != "plan" {
-        return Err("platform command must be list, validate or plan".into());
+    if action != "validate" && action != "plan" && action != "save-key" {
+        return Err("platform command must be list, validate, plan or save-key".into());
     }
     let mut platform = None;
     let mut ingest = None;
     let mut stream_key = None;
     let mut credential_id = None;
+    let mut keyring_service = preflight::DEFAULT_KEYRING_SERVICE.to_string();
     let mut vertical = false;
     let mut allow_synthetic = false;
     let mut index = 1;
@@ -517,6 +582,13 @@ fn platform_command(arguments: &[String]) -> Result<(), String> {
                         .clone(),
                 );
             }
+            "--keyring-service" => {
+                index += 1;
+                keyring_service = arguments
+                    .get(index)
+                    .ok_or_else(|| "missing --keyring-service value".to_string())?
+                    .clone();
+            }
             "--vertical" => vertical = true,
             "--allow-synthetic" => allow_synthetic = true,
             other => return Err(format!("unknown platform option `{other}`")),
@@ -531,6 +603,19 @@ fn platform_command(arguments: &[String]) -> Result<(), String> {
         Some("rtmps") => PlatformKind::Rtmps,
         _ => return Err("--platform must be twitch, youtube, tiktok, rtmp or rtmps".into()),
     };
+    if action == "save-key" {
+        let stream_key = stream_key.ok_or_else(|| "--stream-key is required".to_string())?;
+        let store = SystemSecretStore::new(keyring_service.clone());
+        PlatformCredentialStore::new(store)
+            .save(platform, &stream_key)
+            .map_err(|error| format!("no se pudo guardar la clave en el llavero: {error}"))?;
+        println!(
+            "clave guardada en el llavero (servicio {}, plataforma {}, valor oculto)",
+            keyring_service,
+            platform.name()
+        );
+        return Ok(());
+    }
     let descriptor = platform.descriptor();
     let ingest_url = ingest.unwrap_or_else(|| descriptor.default_ingest_url.to_string());
     let stream_key = stream_key.ok_or_else(|| "--stream-key is required".to_string())?;
@@ -733,6 +818,216 @@ fn auth_token(arguments: &[String]) -> Result<(), String> {
         tokens.refresh_token.is_some()
     );
     Ok(())
+}
+
+fn chat_command(arguments: &[String]) -> Result<(), String> {
+    let mut platform: Option<String> = None;
+    let mut user: Option<String> = None;
+    let mut channel: Option<String> = None;
+    let mut live_chat_id: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut raw_irc = false;
+    let mut dry_run = false;
+    let mut connector_id: u64 = 1;
+    let mut duration_ms: u64 = 60_000;
+    let mut index = 0;
+    while index < arguments.len() {
+        let option = arguments[index].as_str();
+        match option {
+            "--raw-irc" => {
+                raw_irc = true;
+                index += 1;
+                continue;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let value = arguments
+            .get(index + 1)
+            .ok_or_else(|| format!("missing {option} value"))?;
+        match option {
+            "--platform" => platform = Some(value.to_ascii_lowercase()),
+            "--user" => user = Some(value.clone()),
+            "--channel" => channel = Some(value.clone()),
+            "--live-chat-id" => live_chat_id = Some(value.clone()),
+            "--token" => token = Some(value.clone()),
+            "--connector-id" => connector_id = parse_number(value, "--connector-id")?,
+            "--duration-ms" => duration_ms = parse_number(value, "--duration-ms")?,
+            other => return Err(format!("unknown chat option `{other}`")),
+        }
+        index += 2;
+    }
+    let platform = platform.ok_or_else(|| "--platform twitch|youtube is required".to_string())?;
+    if duration_ms == 0 {
+        return Err("--duration-ms must be greater than zero".into());
+    }
+    match platform.as_str() {
+        "twitch" => {
+            let user =
+                user.ok_or_else(|| "--user LOGIN is required for Twitch chat".to_string())?;
+            let channel =
+                channel.ok_or_else(|| "--channel CANAL is required for Twitch chat".to_string())?;
+            if dry_run {
+                println!(
+                    "chat: dry-run twitch user={} channel={} transport={} duration_ms={} connector_id={} token={} (sin sesion de red)",
+                    user,
+                    channel,
+                    if raw_irc {
+                        "irc.chat.twitch.tv:6697 (TLS 1.3)"
+                    } else {
+                        "wss://irc-ws.chat.twitch.tv:443 (TLS 1.3)"
+                    },
+                    duration_ms,
+                    connector_id,
+                    liucast_log::secret_presence(token.as_deref())
+                );
+                println!(
+                    "chat: note: Twitch chat has not been validated against a live server in tests"
+                );
+                return Ok(());
+            }
+            let token = resolve_chat_token(token, OAuthProvider::Twitch)?;
+            let config = liucast_platform::twitch_chat::TwitchChatConfig::new(token, user, channel)
+                .with_connector_id(connector_id);
+            let timeout = Duration::from_secs(10);
+            let mut client = if raw_irc {
+                liucast_platform::twitch_chat::TwitchChatClient::connect_raw_tls(config, timeout)
+            } else {
+                liucast_platform::twitch_chat::TwitchChatClient::connect_system(config, timeout)
+            }
+            .map_err(|error| error.to_string())?;
+            let deadline = Instant::now() + Duration::from_millis(duration_ms);
+            while Instant::now() < deadline {
+                let poll = client.poll().map_err(|error| error.to_string())?;
+                for event in &poll.events {
+                    print_chat_event(event);
+                }
+                if poll.reconnect_requested {
+                    println!("chat: servidor Twitch pidio reconectar; reconectando");
+                    client.reconnect().map_err(|error| error.to_string())?;
+                    continue;
+                }
+                if poll.closed {
+                    return Err("Twitch chat connection closed".into());
+                }
+                if poll.events.is_empty() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            let _ = client.part();
+            Ok(())
+        }
+        "youtube" => {
+            if user.is_some() || channel.is_some() {
+                return Err(
+                    "--user/--channel are Twitch options; use --live-chat-id for YouTube".into(),
+                );
+            }
+            let live_chat_id = live_chat_id
+                .ok_or_else(|| "--live-chat-id ID is required for YouTube chat".to_string())?;
+            if dry_run {
+                println!(
+                    "chat: dry-run youtube live_chat_id={} polling=liveChatMessages.list duration_ms={} connector_id={} token={} (sin sesion de red)",
+                    live_chat_id,
+                    duration_ms,
+                    connector_id,
+                    liucast_log::secret_presence(token.as_deref())
+                );
+                println!(
+                    "chat: note: YouTube liveChatMessages has not been validated against the live API in tests"
+                );
+                return Ok(());
+            }
+            let token = resolve_chat_token(token, OAuthProvider::YouTube)?;
+            let config =
+                liucast_platform::youtube_chat::YouTubeChatConfig::new(token, live_chat_id)
+                    .with_connector_id(connector_id);
+            let mut client =
+                liucast_platform::youtube_chat::YouTubeChatClient::connect_system(config)
+                    .map_err(|error| error.to_string())?;
+            let deadline = Instant::now() + Duration::from_millis(duration_ms);
+            while Instant::now() < deadline {
+                let poll = client.poll_once().map_err(|error| error.to_string())?;
+                for event in &poll.events {
+                    print_chat_event(event);
+                }
+                if poll.offline {
+                    println!("chat: YouTube chat offline");
+                    break;
+                }
+                if poll.quota_limited {
+                    eprintln!(
+                        "chat: YouTube quota/rate limit; esperando {} ms",
+                        poll.polling_interval_ms
+                    );
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let wait = Duration::from_millis(poll.polling_interval_ms).min(remaining);
+                if wait.is_zero() {
+                    break;
+                }
+                std::thread::sleep(wait);
+            }
+            Ok(())
+        }
+        "tiktok" => Err(
+            "TikTok live chat access requires approval and no official API session is opened; \
+             use the local unofficial bridge (liucast_platform::tiktok_bridge) instead"
+                .into(),
+        ),
+        other => Err(format!(
+            "--platform must be twitch, youtube or tiktok (got `{other}`)"
+        )),
+    }
+}
+
+fn resolve_chat_token(token: Option<String>, provider: OAuthProvider) -> Result<String, String> {
+    if let Some(token) = token {
+        if token.trim().is_empty() {
+            return Err("--token must not be empty".into());
+        }
+        return Ok(token);
+    }
+    let store = OAuthTokenStore::new(
+        SystemSecretStore::new(format!("org.liucast.oauth.{}", provider.name())),
+        provider,
+    );
+    let tokens = store
+        .load()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "no OAuth token in keyring for {}; run `liucast auth-token ...` or pass --token",
+                provider.name()
+            )
+        })?;
+    Ok(tokens.access_token)
+}
+
+fn print_chat_event(event: &liucast_widget::WidgetEvent) {
+    use liucast_widget::WidgetPayload;
+    match &event.payload {
+        WidgetPayload::Chat(chat) => {
+            println!("[CHAT] {}: {}", chat.author, chat.text);
+        }
+        WidgetPayload::Alert(alert) => {
+            println!(
+                "[ALERTA] {} {}: {}",
+                alert.kind, alert.username, alert.message
+            );
+        }
+        WidgetPayload::Donation(donation) => {
+            println!(
+                "[DONACION] {} {} {}: {}",
+                donation.username, donation.amount_cents, donation.currency, donation.message
+            );
+        }
+        _ => {}
+    }
 }
 
 fn demo_canvases() -> Vec<CanvasSpec> {
@@ -954,6 +1249,76 @@ fn widget_command(arguments: &[String]) -> Result<(), String> {
         }
         _ => Err("widget command must be layout, mock or snap".into()),
     }
+}
+
+fn graph_command(arguments: &[String]) -> Result<(), String> {
+    let usage = "usage: liucast graph list-presets | preset NAME --output PATH | validate PATH | migrate INPUT [--output PATH]";
+    match arguments {
+        [action] if action == "list-presets" => {
+            for name in liucast_graph::PRESETS {
+                let graph = Graph::preset(name).map_err(|error| error.to_string())?;
+                let outputs = graph
+                    .nodes
+                    .iter()
+                    .filter(|node| node.kind.is_output())
+                    .count();
+                println!(
+                    "{name}: {} nodos, {} cables, {outputs} salidas",
+                    graph.nodes.len(),
+                    graph.edges.len()
+                );
+            }
+            Ok(())
+        }
+        [action, name, option, path] if action == "preset" && option == "--output" => {
+            let graph = Graph::preset(name).map_err(|error| error.to_string())?;
+            let text = graph.to_lcg().map_err(|error| error.to_string())?;
+            write_graph_file(Path::new(path), &text)?;
+            println!("preset {name} -> {path}");
+            Ok(())
+        }
+        [action, path] if action == "validate" => {
+            let text =
+                std::fs::read_to_string(path).map_err(|error| format!("read {path}: {error}"))?;
+            let graph = Graph::from_lcg(&text).map_err(|error| error.to_string())?;
+            let plan = graph.validate().map_err(|error| error.to_string())?;
+            println!(
+                "grafo OK: {} nodos, {} cables, {} pasos",
+                graph.nodes.len(),
+                graph.edges.len(),
+                plan.order.len()
+            );
+            Ok(())
+        }
+        [action, input] if action == "migrate" => {
+            let text =
+                std::fs::read_to_string(input).map_err(|error| format!("read {input}: {error}"))?;
+            let graph = Graph::from_lcg(&text).map_err(|error| error.to_string())?;
+            let migrated = graph.to_lcg().map_err(|error| error.to_string())?;
+            print!("{migrated}");
+            Ok(())
+        }
+        [action, input, option, path] if action == "migrate" && option == "--output" => {
+            let text =
+                std::fs::read_to_string(input).map_err(|error| format!("read {input}: {error}"))?;
+            let graph = Graph::from_lcg(&text).map_err(|error| error.to_string())?;
+            let migrated = graph.to_lcg().map_err(|error| error.to_string())?;
+            write_graph_file(Path::new(path), &migrated)?;
+            println!("migrado -> {path}");
+            Ok(())
+        }
+        _ => Err(usage.into()),
+    }
+}
+
+fn write_graph_file(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("create {}: {error}", parent.display()))?;
+        }
+    }
+    std::fs::write(path, text).map_err(|error| format!("write {}: {error}", path.display()))
 }
 
 fn replay_command(arguments: &[String]) -> Result<(), String> {
@@ -1299,6 +1664,7 @@ struct VaapiSmokeOptions {
     bitrate_kbps: u32,
     keyframe_interval: u32,
     device: Option<PathBuf>,
+    codec: VideoCodec,
 }
 
 fn parse_vaapi_smoke_options(arguments: &[String]) -> Result<VaapiSmokeOptions, String> {
@@ -1311,6 +1677,7 @@ fn parse_vaapi_smoke_options(arguments: &[String]) -> Result<VaapiSmokeOptions, 
         bitrate_kbps: 2_500,
         keyframe_interval: 30,
         device: None,
+        codec: VideoCodec::H264,
     };
     let mut index = 0;
     while index < arguments.len() {
@@ -1329,6 +1696,7 @@ fn parse_vaapi_smoke_options(arguments: &[String]) -> Result<VaapiSmokeOptions, 
                 options.keyframe_interval = parse_number(value, "--keyframe-interval")?
             }
             "--device" => options.device = Some(PathBuf::from(value)),
+            "--codec" => options.codec = parse_smoke_codec(value)?,
             _ => return Err(format!("unknown vaapi-smoke option `{option}`")),
         }
         index += 2;
@@ -1360,19 +1728,110 @@ fn parse_vaapi_smoke_options(arguments: &[String]) -> Result<VaapiSmokeOptions, 
     Ok(options)
 }
 
+fn parse_smoke_codec(value: &str) -> Result<VideoCodec, String> {
+    match value {
+        "h264" | "avc" => Ok(VideoCodec::H264),
+        "hevc" | "h265" => Ok(VideoCodec::H265),
+        "av1" => Ok(VideoCodec::Av1),
+        _ => Err("vaapi-smoke --codec must be h264, hevc or av1".into()),
+    }
+}
+
+fn video_smoke(arguments: &[String]) -> Result<(), String> {
+    if let Some(option) = arguments.first() {
+        return Err(format!("unknown video-smoke option `{option}`"));
+    }
+    let source = synthetic_smoke_frame(1280, 720);
+    let landscape = liucast_video::CompositeConfig::landscape_1080p();
+    let portrait = liucast_video::CompositeConfig::portrait_1080x1920();
+    let overlay = liucast_video::Overlay::new(synthetic_smoke_frame(160, 160), 24, 24, 200);
+    let first = liucast_video::compose_dual(
+        &source,
+        landscape,
+        portrait,
+        std::slice::from_ref(&overlay),
+        &[],
+    )
+    .map_err(|error| format!("video-smoke compose failed: {error}"))?;
+    let second = liucast_video::compose_dual(
+        &source,
+        landscape,
+        portrait,
+        std::slice::from_ref(&overlay),
+        &[],
+    )
+    .map_err(|error| format!("video-smoke compose failed: {error}"))?;
+    if first.landscape_nv12 != second.landscape_nv12 || first.portrait_nv12 != second.portrait_nv12
+    {
+        return Err("video-smoke detected non-deterministic composition".into());
+    }
+    let backend = liucast_video::pixel_backend();
+    println!(
+        "video-smoke: backend={} landscape={}x{} nv12={} checksum={:016x} portrait={}x{} nv12={} checksum={:016x}",
+        backend.name(),
+        first.landscape.width,
+        first.landscape.height,
+        first.landscape_layout.total,
+        fnv1a64(&first.landscape_nv12),
+        first.portrait.width,
+        first.portrait.height,
+        first.portrait_layout.total,
+        fnv1a64(&first.portrait_nv12),
+    );
+    println!("video-smoke: deterministic=yes color=bt709-limited dither=off noise=off");
+    Ok(())
+}
+
+fn synthetic_smoke_frame(width: u32, height: u32) -> liucast_codec::RawVideoFrame {
+    let stride = width as usize * 4;
+    let mut data = vec![0_u8; stride * height as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let offset = y as usize * stride + x as usize * 4;
+            data[offset] = (x * 255 / width.max(1)) as u8;
+            data[offset + 1] = (y * 255 / height.max(1)) as u8;
+            data[offset + 2] = ((x + y) * 255 / (width + height).max(1)) as u8;
+            data[offset + 3] = 255;
+        }
+    }
+    liucast_codec::RawVideoFrame {
+        width,
+        height,
+        format: liucast_codec::PixelFormat::Rgba8,
+        stride,
+        pts: 0,
+        dts: 0,
+        timebase_num: 1,
+        timebase_den: 60,
+        data,
+    }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 #[cfg(target_os = "linux")]
 fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
     use liucast_codec::EncodedPacket;
     use liucast_encoder::{EncoderBackend as _, RateControl, VaapiBackend};
 
     let options = parse_vaapi_smoke_options(arguments)?;
+    let codec = options.codec;
+    let codec_label = Codec::Video(codec).name();
     let output = options.output.clone().unwrap_or_else(temporary_output);
     let mut video = VideoParameters::new(
-        VideoCodec::H264,
+        codec,
         options.width,
         options.height,
         FrameRate::fps(options.fps),
     );
+    video.profile = liucast_codec::VideoProfile::for_codec(codec);
     video.bitrate_kbps = options.bitrate_kbps;
     video.max_b_frames = 0;
     let mut settings = EncoderSettings::new(Some(video.clone()), None);
@@ -1387,9 +1846,20 @@ fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
         Some(path) => VaapiBackend::with_device(path),
         None => VaapiBackend::new(),
     };
+    if !backend.info().supports(Codec::Video(codec)) {
+        let reason = backend.info().reason;
+        return Err(format!(
+            "VA-API {codec_label} encoding is not available on this device — no fallback is substituted{}",
+            if reason.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {reason}")
+            }
+        ));
+    }
     let mut session = backend
         .open(&settings)
-        .map_err(|error| format!("VA-API H.264 session failed: {error}"))?;
+        .map_err(|error| format!("VA-API {codec_label} session failed: {error}"))?;
     let capture = CaptureRegistry::platform();
     let mut source = capture
         .open_video(
@@ -1409,7 +1879,7 @@ fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
             .encode_video(&frame)
             .map_err(|error| format!("VA-API encode failed at frame {frame_index}: {error}"))?
         {
-            if packet.codec != Codec::Video(VideoCodec::H264)
+            if packet.codec != Codec::Video(codec)
                 || packet.format != liucast_codec::BitstreamFormat::AnnexB
                 || packet.track_id != 1
                 || packet.pts != i64::from(frame_index)
@@ -1423,7 +1893,7 @@ fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
                 ));
             }
             packet.validate().map_err(|error| error.to_string())?;
-            validate_annex_b_packet(&packet.data, expected_keyframe, frame_index as usize)?;
+            validate_annex_b_packet(codec, &packet.data, expected_keyframe, frame_index as usize)?;
             if packet.keyframe && first_keyframe.is_none() {
                 first_keyframe = Some(packet.clone());
             }
@@ -1434,19 +1904,34 @@ fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
         }
     }
     for packet in session.flush().map_err(|error| error.to_string())? {
-        validate_annex_b_packet(&packet.data, packet.keyframe, packets)?;
+        validate_annex_b_packet(codec, &packet.data, packet.keyframe, packets)?;
         encoded_bytes += packet.data.len();
         packets += 1;
         encoded_packets.push(packet);
     }
-    // The avcC must describe the parameter sets the driver actually emitted in
-    // the IDR access unit, not the synthetic SPS/PPS used for configuration.
+    // The codec configuration must describe the parameter sets the driver
+    // actually emitted in the IDR access unit, not the synthetic ones used
+    // for configuration.
     let config = match &first_keyframe {
-        Some(keyframe) => {
-            liucast_codec::video::h264_config_from_keyframe(video.clone(), &keyframe.data)
-                .map_err(|error| error.to_string())?
-        }
+        Some(keyframe) => match codec {
+            VideoCodec::H264 => {
+                liucast_codec::video::h264_config_from_keyframe(video.clone(), &keyframe.data)
+                    .map_err(|error| error.to_string())?
+            }
+            VideoCodec::H265 => {
+                liucast_codec::video::h265_config_from_keyframe(video.clone(), &keyframe.data)
+                    .map_err(|error| error.to_string())?
+            }
+            _ => CodecConfig::video(video.clone()).map_err(|error| error.to_string())?,
+        },
         None => CodecConfig::video(video.clone()).map_err(|error| error.to_string())?,
+    };
+    let expected_codec_id = match codec {
+        VideoCodec::H264 => "V_MPEG4/ISO/AVC",
+        VideoCodec::H265 => "V_MPEGH/ISO/HEVC",
+        VideoCodec::Av1 => "V_AV1",
+        VideoCodec::Vp9 => "V_VP9",
+        VideoCodec::RawRgba => "V_UNCOMPRESSED",
     };
     let mut recorder = PacketRecorder::new(EncodedRecordingConfig {
         output_path: output.clone(),
@@ -1464,10 +1949,12 @@ fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
         std::fs::read(&output).map_err(|error| format!("read {}: {error}", output.display()))?;
     let parsed = parse_mkv(&bytes).map_err(|error| error.to_string())?;
     if parsed.tracks.len() != 1
-        || parsed.tracks[0].codec_id != "V_MPEG4/ISO/AVC"
+        || parsed.tracks[0].codec_id != expected_codec_id
         || parsed.tracks[0].codec_private != config.codec_private
     {
-        return Err("VA-API MKV track header does not match H.264 avcC".into());
+        return Err(format!(
+            "VA-API MKV track header does not match {codec_label} configuration"
+        ));
     }
     if parsed.blocks.len() != packets || packets != options.frames as usize {
         return Err(format!(
@@ -1487,16 +1974,33 @@ fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
                 "VA-API MKV block metadata mismatch at frame {frame_index}"
             ));
         }
-        validate_mkv_h264_block(&block.data, expected_keyframe, frame_index)?;
+        validate_mkv_block(codec, &block.data, expected_keyframe, frame_index)?;
     }
+    let video_profile = liucast_codec::VideoProfile::for_codec(codec);
+    let selected_device = backend
+        .selected_device()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "auto".into());
+    liucast_hw_probe::record_smoke_verification(
+        Codec::Video(codec),
+        video_profile,
+        &selected_device,
+        options.frames,
+    )
+    .map_err(|error| format!("cannot record hw-probe verification: {error}"))?;
     println!(
-        "vaapi-smoke: ok (encoder={} device={} {}x{}@{} CBR {} kbps, frames={}, keyframes={}, packets={}, encoded={} bytes, mkv={} bytes, duration={:?}, mkv_duration_ms={})",
+        "hw-probe: marked {} {} Verified (device={}, frames={})",
+        codec_label,
+        video_profile.name(),
+        selected_device,
+        options.frames
+    );
+    println!(
+        "vaapi-smoke: ok (codec={} profile={} encoder={} device={} {}x{}@{} CBR {} kbps, frames={}, keyframes={}, packets={}, encoded={} bytes, mkv={} bytes, duration={:?}, mkv_duration_ms={})",
+        codec_label,
+        video_profile.name(),
         backend.info().kind.name(),
-        options
-            .device
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "auto".into()),
+        selected_device,
         options.width,
         options.height,
         options.fps,
@@ -1516,11 +2020,28 @@ fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
 #[cfg(not(target_os = "linux"))]
 fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
     let _ = parse_vaapi_smoke_options(arguments)?;
-    Err("VA-API H.264 encoding is available only on Linux".into())
+    Err("VA-API encoding is available only on Linux".into())
 }
 
 #[cfg(target_os = "linux")]
 fn validate_annex_b_packet(
+    codec: VideoCodec,
+    data: &[u8],
+    keyframe: bool,
+    frame_index: usize,
+) -> Result<Vec<u8>, String> {
+    match codec {
+        VideoCodec::H264 => validate_annex_b_h264(data, keyframe, frame_index),
+        VideoCodec::H265 => validate_annex_b_hevc(data, keyframe, frame_index),
+        other => Err(format!(
+            "VA-API {} Annex-B validation is not available",
+            Codec::Video(other).name()
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn validate_annex_b_h264(
     data: &[u8],
     keyframe: bool,
     frame_index: usize,
@@ -1555,6 +2076,73 @@ fn validate_annex_b_packet(
         ));
     }
     Ok(types)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_annex_b_hevc(
+    data: &[u8],
+    keyframe: bool,
+    frame_index: usize,
+) -> Result<Vec<u8>, String> {
+    let nals = liucast_codec::bitstream::split_annex_b(data)
+        .map_err(|error| format!("invalid HEVC Annex-B at frame {frame_index}: {error}"))?;
+    let mut types = Vec::new();
+    for nal in nals {
+        if nal.len() < 2 {
+            return Err(format!("truncated HEVC NAL header at frame {frame_index}"));
+        }
+        if nal[0] & 0x80 != 0 {
+            return Err(format!(
+                "forbidden_zero_bit set in HEVC NAL at frame {frame_index}"
+            ));
+        }
+        let kind = (nal[0] >> 1) & 0x3f;
+        if !matches!(
+            kind,
+            0 | 1
+                | 19..=21
+                | 32..=34
+                | 35..=40
+        ) {
+            return Err(format!(
+                "invalid HEVC NAL unit type {kind} at frame {frame_index}"
+            ));
+        }
+        types.push(kind);
+    }
+    if keyframe {
+        if !types.contains(&32)
+            || !types.contains(&33)
+            || !types.contains(&34)
+            || !types.iter().any(|kind| matches!(kind, 19..=21))
+        {
+            return Err(format!(
+                "VA-API HEVC keyframe {frame_index} is missing VPS/SPS/PPS/IDR"
+            ));
+        }
+    } else if !types.contains(&0) && !types.contains(&1) {
+        return Err(format!(
+            "VA-API HEVC non-keyframe {frame_index} has no TRAIL slice"
+        ));
+    }
+    Ok(types)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_mkv_block(
+    codec: VideoCodec,
+    data: &[u8],
+    keyframe: bool,
+    frame_index: usize,
+) -> Result<(), String> {
+    match codec {
+        VideoCodec::H264 => validate_mkv_h264_block(data, keyframe, frame_index),
+        VideoCodec::H265 => validate_mkv_hevc_block(data, keyframe, frame_index),
+        other => Err(format!(
+            "MKV {} block validation is not available",
+            Codec::Video(other).name()
+        )),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1604,6 +2192,66 @@ fn validate_mkv_h264_block(data: &[u8], keyframe: bool, frame_index: usize) -> R
     } else if !types.contains(&1) {
         return Err(format!(
             "MKV non-keyframe {frame_index} has no non-IDR slice"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn validate_mkv_hevc_block(data: &[u8], keyframe: bool, frame_index: usize) -> Result<(), String> {
+    let mut offset = 0_usize;
+    let mut types = Vec::new();
+    while offset < data.len() {
+        let end = offset
+            .checked_add(4)
+            .ok_or_else(|| "MKV NAL length overflow".to_string())?;
+        let length_bytes: [u8; 4] = data
+            .get(offset..end)
+            .ok_or_else(|| format!("truncated MKV NAL length at frame {frame_index}"))?
+            .try_into()
+            .map_err(|_| "invalid MKV NAL length".to_string())?;
+        let length = u32::from_be_bytes(length_bytes) as usize;
+        if length < 2 {
+            return Err(format!(
+                "truncated MKV HEVC NAL length {length} at frame {frame_index}"
+            ));
+        }
+        let end = end
+            .checked_add(length)
+            .ok_or_else(|| "MKV NAL length overflow".to_string())?;
+        let nal = data
+            .get(offset + 4..end)
+            .ok_or_else(|| format!("truncated MKV HEVC NAL payload at frame {frame_index}"))?;
+        if nal[0] & 0x80 != 0 {
+            return Err(format!(
+                "forbidden_zero_bit set in MKV HEVC NAL at frame {frame_index}"
+            ));
+        }
+        let kind = (nal[0] >> 1) & 0x3f;
+        if !matches!(kind, 0 | 1 | 19..=21 | 32..=34 | 35..=40) {
+            return Err(format!(
+                "invalid MKV HEVC NAL type {kind} at frame {frame_index}"
+            ));
+        }
+        types.push(kind);
+        offset = end;
+    }
+    if types.is_empty() {
+        return Err(format!("empty MKV HEVC block at frame {frame_index}"));
+    }
+    if keyframe {
+        if !types.contains(&32)
+            || !types.contains(&33)
+            || !types.contains(&34)
+            || !types.iter().any(|kind| matches!(kind, 19..=21))
+        {
+            return Err(format!(
+                "MKV HEVC keyframe {frame_index} is missing VPS/SPS/PPS/IDR"
+            ));
+        }
+    } else if !types.contains(&0) && !types.contains(&1) {
+        return Err(format!(
+            "MKV HEVC non-keyframe {frame_index} has no TRAIL slice"
         ));
     }
     Ok(())
@@ -1717,6 +2365,11 @@ impl UiRecording {
         ];
         match record_live::RecordLiveHandle::start(&arguments) {
             Ok(handle) => {
+                liucast_log::info!(
+                    "app::ui",
+                    "recording start requested: output={} fps=30 bitrate=6000 source=auto",
+                    handle.output().display()
+                );
                 core.set_status(format!(
                     "grabando -> {} | acepta el dialogo de captura si aparece",
                     handle.output().display()
@@ -1728,6 +2381,7 @@ impl UiRecording {
                 true
             }
             Err(error) => {
+                liucast_log::error!("app::ui", "recording failed to start: {error}");
                 core.report_recording_end(format!("no se pudo iniciar la grabacion: {error}"));
                 false
             }
@@ -1736,6 +2390,12 @@ impl UiRecording {
 
     fn request_stop(&mut self, core: &mut UiCore) {
         if let Some(handle) = &self.handle {
+            liucast_log::info!(
+                "app::ui",
+                "recording stop requested after {:?}: output={}",
+                self.started.map(|started| started.elapsed()),
+                handle.output().display()
+            );
             handle.cancel();
             self.cancel_requested = true;
             core.set_status(format!(
@@ -1749,8 +2409,23 @@ impl UiRecording {
     fn poll(&mut self, core: &mut UiCore) -> bool {
         let finished = self.handle.as_mut().and_then(|handle| handle.try_finish());
         if let Some(result) = finished {
+            let output_path = self
+                .handle
+                .as_ref()
+                .map(|handle| handle.output().to_path_buf());
             self.handle = None;
             self.cancel_requested = false;
+            if let Some(path) = output_path {
+                if let Ok(metadata) = std::fs::metadata(&path) {
+                    core.report_bytes_written(metadata.len());
+                }
+            }
+            match &result {
+                Ok(message) => liucast_log::info!("app::ui", "recording finished: {message}"),
+                Err(error) => {
+                    liucast_log::error!("app::ui", "recording finished with error: {error}")
+                }
+            }
             let status = match result {
                 Ok(message) => message,
                 Err(error) => format!("grabacion terminada con error: {error}"),
@@ -1785,6 +2460,7 @@ impl UiRecording {
 
     fn shutdown(&mut self) {
         if let Some(handle) = &self.handle {
+            liucast_log::info!("app::ui", "ui shutdown: cancelling active recording");
             handle.cancel();
         }
         // Wait briefly for the pipeline to finalize the MKV; if the portal
@@ -1797,9 +2473,16 @@ impl UiRecording {
                 .and_then(|handle| handle.try_finish())
                 .is_some()
             {
+                liucast_log::info!("app::ui", "ui shutdown: recording finished within wait");
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
+        }
+        if self.handle.is_some() {
+            liucast_log::warn!(
+                "app::ui",
+                "ui shutdown: recording still running after 3 s (e.g. portal dialog pending); detaching thread"
+            );
         }
         self.handle = None;
     }
@@ -1869,20 +2552,39 @@ fn load_ui_layout(core: &mut UiCore, path: &PathBuf) {
     match std::fs::read_to_string(path) {
         Ok(text) => match core.load_layout(&text) {
             Ok(()) => {
+                let count = core.snapshot().layout.widgets.len();
+                liucast_log::info!(
+                    "app::ui",
+                    "layout loaded: {} ({} widgets)",
+                    path.display(),
+                    count
+                );
                 core.set_status(format!(
                     "diseno cargado: {} ({} widgets)",
                     path.display(),
-                    core.snapshot().layout.widgets.len()
+                    count
                 ));
             }
             Err(error) => {
+                liucast_log::warn!(
+                    "app::ui",
+                    "saved layout {} invalid, using demo layout: {error}",
+                    path.display()
+                );
                 core.set_status(format!(
                     "layout guardado invalido, uso diseno demo: {error}"
                 ));
                 load_demo_layout(core);
             }
         },
-        Err(_) => load_demo_layout(core),
+        Err(error) => {
+            liucast_log::info!(
+                "app::ui",
+                "layout {} not readable ({error}), using demo layout",
+                path.display()
+            );
+            load_demo_layout(core);
+        }
     }
 }
 
@@ -1894,6 +2596,168 @@ fn load_demo_layout(core: &mut UiCore) {
             }
         }
     }
+}
+
+fn platform_kind_for_module(kind: UiModuleKind) -> Option<PlatformKind> {
+    match kind {
+        UiModuleKind::Twitch => Some(PlatformKind::Twitch),
+        UiModuleKind::YouTube => Some(PlatformKind::YouTube),
+        UiModuleKind::TikTok => Some(PlatformKind::TikTok),
+        UiModuleKind::Rtmp => Some(PlatformKind::Rtmp),
+        UiModuleKind::Srt => None,
+    }
+}
+
+/// Builds the `OutputConfig` for every enabled external output in the UI,
+/// reading stream keys from the secret store. Pure config work: no network,
+/// so it is safe to call from tests.
+fn prepare_ui_outputs(
+    core: &UiCore,
+    store: &impl SecretStore,
+) -> Result<Vec<(OutputConfig, String)>, String> {
+    let snapshot = core.snapshot();
+    if snapshot.enabled_modules.is_empty() {
+        return Err("sin salidas EN VIVO activadas".into());
+    }
+    let credentials = PlatformCredentialStore::new(store);
+    let registry = PlatformRegistry::new();
+    let mut prepared = Vec::new();
+    for kind in &snapshot.enabled_modules {
+        let Some(platform) = platform_kind_for_module(*kind) else {
+            return Err(format!(
+                "la salida {} aun no tiene transporte en vivo",
+                kind.name()
+            ));
+        };
+        let stream_key = match credentials.load(platform) {
+            Ok(Some(key)) if !key.trim().is_empty() => key,
+            Ok(Some(_)) | Ok(None) => {
+                return Err(format!(
+                    "falta clave de stream de {} en el llavero; guardala con `liucast platform save-key --platform {} --stream-key CLAVE`",
+                    platform.name(),
+                    platform.name()
+                ))
+            }
+            Err(error) => return Err(format!("llavero no disponible: {error}")),
+        };
+        let draft = snapshot
+            .output_drafts
+            .iter()
+            .find(|(module, _)| *module == *kind)
+            .map(|(_, draft)| draft.clone())
+            .unwrap_or_else(|| OutputDraft::default_for(*kind));
+        if draft.ingest.trim().is_empty() {
+            return Err(format!(
+                "la salida {} no tiene ingest configurado; abrela con CFG",
+                kind.name()
+            ));
+        }
+        let request = ConnectionRequest {
+            platform,
+            ingest_url: draft.ingest.clone(),
+            stream_key,
+            credential_id: format!("{}-main", platform.name()),
+            output: PlatformOutput {
+                width: draft.format.width(),
+                height: draft.format.height(),
+                fps: draft.format.fps(),
+                video_codec: Codec::Video(VideoCodec::H264),
+                audio_codec: Codec::Audio(AudioCodec::AacLc),
+                video_bitrate_kbps: draft.bitrate_kbps,
+                audio_bitrate_bps: 160_000,
+            },
+            allow_synthetic: false,
+        };
+        let connector = registry
+            .connector(platform)
+            .ok_or_else(|| format!("conector de {} no registrado", platform.name()))?;
+        let plan = connector
+            .build_plan(&request)
+            .map_err(|error| format!("{}: {error}", platform.name()))?;
+        prepared.push((plan.output, request.stream_key));
+    }
+    Ok(prepared)
+}
+
+/// Removes every external output owned by the UI so a new `[EMITIR]` starts
+/// from a clean profile instead of reconnecting stale outputs.
+fn clear_ui_outputs(core: &mut UiCore) {
+    let ids: Vec<u64> = core
+        .controller()
+        .profile()
+        .outputs
+        .iter()
+        .map(|output| output.id)
+        .collect();
+    for id in ids {
+        let _ = core.controller_mut().remove_output(id);
+    }
+}
+
+fn start_ui_stream(core: &mut UiCore) {
+    let store = SystemSecretStore::new(preflight::DEFAULT_KEYRING_SERVICE);
+    let outputs = match prepare_ui_outputs(core, &store) {
+        Ok(outputs) => outputs,
+        Err(message) => {
+            liucast_log::warn!("app::ui", "emit request rejected: {message}");
+            core.report_stream_result(Err(message));
+            return;
+        }
+    };
+    clear_ui_outputs(core);
+    let mut added: Vec<u64> = Vec::new();
+    let mut last_id = 0u64;
+    for (mut output, key) in outputs {
+        last_id += 1;
+        output.id = last_id;
+        let id = output.id;
+        if let Err(error) = core.controller_mut().add_output(output) {
+            liucast_log::error!("app::ui", "add output {id} failed: {error}");
+            core.report_stream_result(Err(error.to_string()));
+            for added_id in added {
+                let _ = core.controller_mut().remove_output(added_id);
+            }
+            return;
+        }
+        core.controller_mut().set_stream_key(id, key);
+        added.push(id);
+    }
+    match core.controller_mut().start_outputs() {
+        Ok(()) => {
+            liucast_log::info!(
+                "app::ui",
+                "emit: {} output(s) connected ({:?})",
+                added.len(),
+                added
+            );
+            core.report_stream_result(Ok(()));
+            core.set_status(
+                "emitiendo: ingest RTMP conectado; aun no se reenvian cuadros de video desde la UI",
+            );
+        }
+        Err(error) => {
+            liucast_log::error!("app::ui", "start_outputs failed: {error}");
+            for added_id in added {
+                let _ = core.controller_mut().remove_output(added_id);
+            }
+            core.report_stream_result(Err(error.to_string()));
+        }
+    }
+}
+
+fn stop_ui_stream(core: &mut UiCore) {
+    match core.controller_mut().stop_outputs() {
+        Ok(_) => {
+            liucast_log::info!("app::ui", "emit: outputs stopped");
+            core.report_stream_stopped();
+        }
+        Err(error) => {
+            liucast_log::warn!("app::ui", "stop_outputs: {error}");
+            core.report_stream_stopped();
+            core.set_status(format!("emision detenida ({error})"));
+        }
+    }
+    clear_ui_outputs(core);
 }
 
 fn apply_ui_event(
@@ -1928,6 +2792,23 @@ fn apply_ui_event(
         }
         UiEvent::AddWidget(kind) => apply_core_event(core, UiCoreEvent::AddWidget(kind)),
         UiEvent::SelectModule(kind) => apply_core_event(core, UiCoreEvent::SelectModule(kind)),
+        UiEvent::SelectLeftTab(tab) => apply_core_event(core, UiCoreEvent::SelectLeftTab(tab)),
+        UiEvent::OpenConfigWidget(id) => apply_core_event(core, UiCoreEvent::OpenConfigWidget(id)),
+        UiEvent::OpenConfigModule(kind) => {
+            apply_core_event(core, UiCoreEvent::OpenConfigModule(kind))
+        }
+        UiEvent::Config(action) => apply_core_event(core, UiCoreEvent::Config(action)),
+        UiEvent::CloseConfig => apply_core_event(core, UiCoreEvent::CloseConfig),
+        UiEvent::ToggleModule(kind) => apply_core_event(core, UiCoreEvent::ToggleModule(kind)),
+        UiEvent::LayerUp(id) => apply_core_event(core, UiCoreEvent::LayerUp(id)),
+        UiEvent::LayerDown(id) => apply_core_event(core, UiCoreEvent::LayerDown(id)),
+        UiEvent::LayerToggleVisible(id) => {
+            apply_core_event(core, UiCoreEvent::LayerToggleVisible(id))
+        }
+        UiEvent::LayerToggleLock(id) => apply_core_event(core, UiCoreEvent::LayerToggleLock(id)),
+        UiEvent::ToggleMute(channel) => {
+            apply_core_event(core, UiCoreEvent::ToggleMute(channel));
+        }
         UiEvent::BeginDrag { widget, x, y } => {
             apply_core_event(core, UiCoreEvent::BeginDrag { widget, x, y });
         }
@@ -1946,6 +2827,16 @@ fn apply_ui_event(
             },
         ),
         UiEvent::SaveLayout => save_ui_layout(core, layout_path),
+        UiEvent::Emit => match core.apply(UiCoreEvent::Emit) {
+            Ok(Some(UiCoreCommand::BeginStreaming)) => start_ui_stream(core),
+            Ok(_) => {}
+            Err(error) => core.set_status(error.to_string()),
+        },
+        UiEvent::StopEmit => match core.apply(UiCoreEvent::StopEmit) {
+            Ok(Some(UiCoreCommand::StopStreaming)) => stop_ui_stream(core),
+            Ok(_) => {}
+            Err(error) => core.set_status(error.to_string()),
+        },
         UiEvent::StartRecording => match core.apply(UiCoreEvent::StartRecording) {
             Ok(Some(UiCoreCommand::BeginRecording)) => {
                 recording.start(core);
@@ -1958,21 +2849,229 @@ fn apply_ui_event(
             Ok(_) => {}
             Err(error) => core.set_status(error.to_string()),
         },
+        UiEvent::SetViewMode(mode) => apply_core_event(core, UiCoreEvent::SetViewMode(mode)),
+        UiEvent::ApplyGraphPreset => {
+            apply_core_event(core, UiCoreEvent::ApplyGraphPreset);
+            liucast_log::debug!("app::ui", "graph preset local-mkv-1min applied");
+        }
+        UiEvent::SelectNode(id) => apply_core_event(core, UiCoreEvent::SelectNode(id)),
+        UiEvent::MoveNode { node, x, y } => {
+            apply_core_event(core, UiCoreEvent::MoveNode { node, x, y });
+        }
+        UiEvent::ToggleSubgraph(id) => apply_core_event(core, UiCoreEvent::ToggleSubgraph(id)),
+        UiEvent::BeginLink { node, port, out } => {
+            apply_core_event(core, UiCoreEvent::BeginLink { node, port, out });
+        }
+        UiEvent::CompleteLink { node, port, out } => {
+            apply_core_event(core, UiCoreEvent::CompleteLink { node, port, out });
+        }
+        UiEvent::CancelLink => apply_core_event(core, UiCoreEvent::CancelLink),
+        UiEvent::ToggleNodeBypass(node) => {
+            apply_core_event(core, UiCoreEvent::ToggleNodeBypass(node));
+            liucast_log::debug!("app::ui", "graph node {node} bypass toggled");
+        }
+        UiEvent::ToggleNodeMute(node) => {
+            apply_core_event(core, UiCoreEvent::ToggleNodeMute(node));
+            liucast_log::debug!("app::ui", "graph node {node} mute toggled");
+        }
+        UiEvent::ToggleNodeSolo(node) => {
+            apply_core_event(core, UiCoreEvent::ToggleNodeSolo(node));
+            liucast_log::debug!("app::ui", "graph node {node} solo toggled");
+        }
+        UiEvent::ToggleNodeSelection(id) => {
+            apply_core_event(core, UiCoreEvent::ToggleNodeSelection(id));
+        }
+        UiEvent::ClearNodeSelection => apply_core_event(core, UiCoreEvent::ClearNodeSelection),
+        UiEvent::BeginMarquee { x, y } => {
+            apply_core_event(core, UiCoreEvent::BeginMarquee { x, y });
+        }
+        UiEvent::UpdateMarquee { x, y } => {
+            apply_core_event(core, UiCoreEvent::UpdateMarquee { x, y });
+        }
+        UiEvent::EndMarquee => apply_core_event(core, UiCoreEvent::EndMarquee),
+        UiEvent::MoveNodes(positions) => {
+            apply_core_event(core, UiCoreEvent::MoveNodes(positions));
+        }
+        UiEvent::DeleteSelectedNodes => {
+            apply_core_event(core, UiCoreEvent::DeleteSelectedNodes);
+            liucast_log::debug!("app::ui", "graph selected nodes deleted");
+        }
+        UiEvent::DisconnectNode(id) => {
+            apply_core_event(core, UiCoreEvent::DisconnectNode(id));
+            liucast_log::debug!("app::ui", "graph node {id} disconnected");
+        }
+        UiEvent::DisconnectPort { node, port, out } => {
+            apply_core_event(core, UiCoreEvent::DisconnectPort { node, port, out });
+        }
+        UiEvent::ToggleSnapGrid => apply_core_event(core, UiCoreEvent::ToggleSnapGrid),
+        UiEvent::TogglePalette => apply_core_event(core, UiCoreEvent::TogglePalette),
+        UiEvent::SetPaletteCategory(category) => {
+            apply_core_event(core, UiCoreEvent::SetPaletteCategory(category));
+        }
+        UiEvent::PaletteChar(ch) => apply_core_event(core, UiCoreEvent::PaletteChar(ch)),
+        UiEvent::PaletteBackspace => apply_core_event(core, UiCoreEvent::PaletteBackspace),
+        UiEvent::PaletteAdd(kind) => {
+            apply_core_event(core, UiCoreEvent::PaletteAdd(kind));
+            liucast_log::debug!("app::ui", "graph node added from palette: {kind:?}");
+        }
+        UiEvent::NodeCropDelta { node, delta } => {
+            apply_core_event(core, UiCoreEvent::NodeCropDelta { node, delta });
+        }
+        UiEvent::NodeScaleDelta { node, delta } => {
+            apply_core_event(core, UiCoreEvent::NodeScaleDelta { node, delta });
+        }
+        UiEvent::NodeGainDelta { node, delta } => {
+            apply_core_event(core, UiCoreEvent::NodeGainDelta { node, delta });
+        }
+        UiEvent::ToggleNodeParamMute(node) => {
+            apply_core_event(core, UiCoreEvent::ToggleNodeParamMute(node));
+        }
+        UiEvent::ToggleNodeMock(node) => {
+            apply_core_event(core, UiCoreEvent::ToggleNodeMock(node));
+        }
+        UiEvent::ToggleNodeTextFocus(node) => {
+            apply_core_event(core, UiCoreEvent::ToggleNodeTextFocus(node));
+        }
+        UiEvent::ToggleNodeIngestFocus(node) => {
+            apply_core_event(core, UiCoreEvent::ToggleNodeIngestFocus(node));
+        }
+        UiEvent::NodeTextChar { node, ch } => {
+            apply_core_event(core, UiCoreEvent::NodeTextChar { node, ch });
+        }
+        UiEvent::NodeTextBackspace(node) => {
+            apply_core_event(core, UiCoreEvent::NodeTextBackspace(node));
+        }
+        UiEvent::NodeIngestChar { node, ch } => {
+            apply_core_event(core, UiCoreEvent::NodeIngestChar { node, ch });
+        }
+        UiEvent::NodeIngestBackspace(node) => {
+            apply_core_event(core, UiCoreEvent::NodeIngestBackspace(node));
+        }
+        UiEvent::InspectorChar(ch) => apply_core_event(core, UiCoreEvent::InspectorChar(ch)),
+        UiEvent::InspectorBackspace => apply_core_event(core, UiCoreEvent::InspectorBackspace),
+        UiEvent::BlurInspector => apply_core_event(core, UiCoreEvent::BlurInspector),
         UiEvent::MoveSource { .. }
         | UiEvent::ResizeSource { .. }
         | UiEvent::SetSourceVisible { .. } => {}
     }
 }
 
+fn ui_read_rss_kb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                return rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok());
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Headless stability loop: ticks at 50 ms, builds a snapshot every tick,
+/// publishes mock events one at a time and samples RSS at 1 Hz. Snapshots are
+/// intentionally not sent to `HeadlessBackend` (which retains them) so the
+/// measurement reflects steady-state UI core memory.
+fn run_headless_stability(core: &mut UiCore, duration_ms: u64, mock: bool) -> Result<(), String> {
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(duration_ms);
+    let mut events_published = 0_u64;
+    let mut snapshots = 0_u64;
+    let mut rss_samples: Vec<u64> = Vec::new();
+    let mut next_rss = Instant::now();
+    loop {
+        if mock && core.publish_next_mock_event() {
+            events_published += 1;
+        }
+        let snapshot = UiSnapshot::from_core(core);
+        snapshots += 1;
+        std::hint::black_box(&snapshot);
+        let now = Instant::now();
+        if now >= next_rss {
+            if let Some(rss) = ui_read_rss_kb() {
+                rss_samples.push(rss);
+            }
+            next_rss = now + Duration::from_millis(1_000);
+        }
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+    if let Some(rss) = ui_read_rss_kb() {
+        rss_samples.push(rss);
+    }
+    let (rss_start_kb, rss_peak_kb, rss_end_kb) = match (rss_samples.first(), rss_samples.last()) {
+        (Some(first), Some(last)) => (
+            *first,
+            rss_samples.iter().copied().max().unwrap_or(*first),
+            *last,
+        ),
+        _ => (0, 0, 0),
+    };
+    let recent_events = core.recent_events().len();
+    println!(
+        "ui-stability: elapsed_ms={} events={} snapshots={} rss_start_kb={} rss_peak_kb={} rss_end_kb={} recent_events={}",
+        started.elapsed().as_millis(),
+        events_published,
+        snapshots,
+        rss_start_kb,
+        rss_peak_kb,
+        rss_end_kb,
+        recent_events
+    );
+    if rss_start_kb > 0 && rss_end_kb > rss_start_kb.saturating_add(8_192) {
+        return Err(format!(
+            "ui-stability RSS grew {} kB over {} ms (limit 8192 kB)",
+            rss_end_kb - rss_start_kb,
+            started.elapsed().as_millis()
+        ));
+    }
+    if recent_events > liucast_ui_core::MAX_RECENT_EVENTS {
+        return Err(format!(
+            "ui-stability recent_events={recent_events} exceeds bounded capacity {}",
+            liucast_ui_core::MAX_RECENT_EVENTS
+        ));
+    }
+    Ok(())
+}
+
 fn ui_command(arguments: &[String]) -> Result<(), String> {
     let mut headless = false;
     let mut mock = false;
-    for argument in arguments {
-        match argument.as_str() {
+    let mut duration_ms: u64 = 0;
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
             "--headless" => headless = true,
             "--mock" => mock = true,
-            _ => return Err(format!("unknown UI option `{argument}`")),
+            "--duration-ms" => {
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value for --duration-ms".to_string())?;
+                duration_ms = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid numeric value for --duration-ms: {value}"))?;
+                if duration_ms == 0 {
+                    return Err("--duration-ms must be greater than zero".into());
+                }
+                index += 1;
+            }
+            other => return Err(format!("unknown UI option `{other}`")),
         }
+        index += 1;
+    }
+    if duration_ms > 0 && !headless {
+        return Err("--duration-ms requires --headless".into());
     }
     let mut core = UiCore::default();
     if mock {
@@ -1984,12 +3083,22 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
     } else {
         let backend = NativeBackend::with_fallback();
         if let Some(reason) = backend.fallback_reason() {
+            liucast_log::warn!(
+                "app::ui",
+                "native window unavailable: {reason}; using headless"
+            );
             eprintln!(
                 "ui: native window unavailable ({reason}); falling back to headless snapshot"
             );
         }
         backend
     };
+    liucast_log::info!(
+        "app::ui",
+        "ui backend={:?} fallback_reason={:?} mock={mock} headless={headless}",
+        backend.kind(),
+        backend.fallback_reason()
+    );
     println!(
         "ui: backend={:?}; modules={:?}",
         backend.kind(),
@@ -2000,6 +3109,12 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
             .collect::<Vec<_>>()
     );
     if backend.kind() == NativeBackendKind::Headless {
+        if duration_ms > 0 {
+            println!(
+                "ui: headless stability loop duration_ms={duration_ms} mock={mock} tick_ms=50"
+            );
+            return run_headless_stability(&mut core, duration_ms, mock);
+        }
         backend
             .present(&UiSnapshot::from_core(&core))
             .map_err(|error| error.to_string())?;
@@ -2009,23 +3124,54 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
 
     let layout_path = ui_layout_path();
     load_ui_layout(&mut core, &layout_path);
+    match probe_hardware(&ProbeOptions::default()) {
+        Ok(profile) => {
+            let verified = profile
+                .recommendation
+                .profiles
+                .iter()
+                .filter(|profile| profile.validation == ValidationState::Verified)
+                .count();
+            let total = profile.recommendation.profiles.len();
+            let backend = profile
+                .recommendation
+                .encoder_backend
+                .map(|backend| backend.name().to_uppercase())
+                .unwrap_or_else(|| "CPU".into());
+            let gpu = profile
+                .recommendation
+                .encoder_gpu
+                .as_ref()
+                .map(GpuId::to_string)
+                .unwrap_or_default();
+            core.set_hardware_status(format!(
+                "HW: GPU {gpu} | {backend} | {verified}/{total} perfiles verificados"
+            ));
+        }
+        Err(error) => core.set_hardware_status(format!("HW: deteccion fallida ({error})")),
+    }
     println!(
-        "ui: layout={} (F1 guarda, F2 trama, F3 ruido, F4 mock, F5 grabar, 1/2 lienzo, Esc salir)",
+        "ui: layout={} (pestanas ESCENAS/CAPAS/AGREGAR; arrastra y redimensiona widgets; CFG abre el modal; F1 guardar, F2 trama, F3 ruido, F4 mock, F5 grabar, Tab/F6 vista RAPIDO/NODOS, 1/2 lienzo, Esc salir)",
         layout_path.display()
     );
     let mut recording = new_ui_recording();
     let mut quit = false;
     let mut redraw = true;
+    liucast_log::debug!("app::ui", "entering UI event loop");
     while !quit {
         if redraw || backend.wants_redraw() {
             backend
                 .present(&UiSnapshot::from_core(&core))
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| {
+                    liucast_log::error!("app::ui", "present failed: {error}");
+                    error.to_string()
+                })?;
             redraw = false;
         }
         let mut event = backend.poll_event().map_err(|error| error.to_string())?;
         let had_event = event.is_some();
         while let Some(next_event) = event {
+            liucast_log::debug!("app::ui", "event: {next_event:?}");
             apply_ui_event(
                 &mut core,
                 &mut recording,
@@ -2054,18 +3200,155 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
         let _ = core.apply(UiCoreEvent::StopRecording);
     }
     recording.shutdown();
+    liucast_log::info!("app::ui", "UI event loop exited");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use liucast_ui_core::{AudioChannel, LeftTab};
 
     #[test]
     fn help_version_and_bad_commands_are_deterministic() {
         assert!(run(vec!["--help".into()]).is_ok());
         assert!(run(vec!["--version".into()]).is_ok());
         assert!(run(vec!["not-a-command".into()]).is_err());
+    }
+
+    #[test]
+    fn graph_commands_list_write_validate_and_migrate_lcg() {
+        use liucast_graph::{CaptureNodeKind, NodeKind};
+        assert!(run(vec!["graph".into(), "list-presets".into()]).is_ok());
+        assert!(run(vec!["graph".into()]).is_err());
+        assert!(run(vec!["graph".into(), "nope".into()]).is_err());
+
+        let lcg = temporary_output().with_extension("lcg");
+        let lcg_string = lcg.to_string_lossy().into_owned();
+        assert!(run(vec![
+            "graph".into(),
+            "preset".into(),
+            "local-mkv-1min".into(),
+            "--output".into(),
+            lcg_string.clone(),
+        ])
+        .is_ok());
+        let archive = std::fs::read_to_string(&lcg).unwrap();
+        assert!(archive.starts_with("LIUCAST-GRAPH 2\n"), "{archive}");
+        let decoded = Graph::from_lcg(&archive).unwrap();
+        assert_eq!(decoded.nodes.len(), 6);
+        assert!(run(vec!["graph".into(), "validate".into(), lcg_string.clone()]).is_ok());
+        assert!(run(vec![
+            "graph".into(),
+            "preset".into(),
+            "nope".into(),
+            "--output".into(),
+            lcg_string.clone(),
+        ])
+        .is_err());
+        assert!(run(vec![
+            "graph".into(),
+            "validate".into(),
+            temporary_output()
+                .with_extension("missing-lcg")
+                .to_string_lossy()
+                .into_owned(),
+        ])
+        .is_err());
+
+        // Legacy JSON v1 without the .lcg header migrates to .lcg v2.
+        let mut legacy = Graph::new();
+        legacy
+            .add_node(
+                NodeKind::Capture(CaptureNodeKind::SyntheticVideo),
+                0,
+                0,
+                None,
+            )
+            .unwrap();
+        let json = legacy.to_json().unwrap();
+        let json_path = temporary_output().with_extension("json");
+        let json_string = json_path.to_string_lossy().into_owned();
+        std::fs::write(&json_path, &json).unwrap();
+        let migrated = temporary_output().with_extension("lcg2");
+        let migrated_string = migrated.to_string_lossy().into_owned();
+        assert!(run(vec![
+            "graph".into(),
+            "migrate".into(),
+            json_string.clone(),
+            "--output".into(),
+            migrated_string.clone(),
+        ])
+        .is_ok());
+        let migrated_text = std::fs::read_to_string(&migrated).unwrap();
+        assert!(migrated_text.starts_with("LIUCAST-GRAPH 2\n"));
+        assert_eq!(Graph::from_lcg(&migrated_text).unwrap().nodes.len(), 1);
+        assert!(run(vec!["graph".into(), "migrate".into(), json_string.clone()]).is_ok());
+        assert!(run(vec!["graph".into(), "validate".into(), migrated_string]).is_ok());
+        let _ = std::fs::remove_file(&lcg);
+        let _ = std::fs::remove_file(&json_path);
+        let _ = std::fs::remove_file(&migrated);
+    }
+
+    #[test]
+    fn chat_dry_run_validates_args_without_opening_a_network_session() {
+        assert!(run(vec![
+            "chat".into(),
+            "--platform".into(),
+            "twitch".into(),
+            "--user".into(),
+            "bot".into(),
+            "--channel".into(),
+            "canal".into(),
+            "--token".into(),
+            "tok".into(),
+            "--dry-run".into(),
+        ])
+        .is_ok());
+        assert!(run(vec![
+            "chat".into(),
+            "--platform".into(),
+            "twitch".into(),
+            "--user".into(),
+            "bot".into(),
+            "--channel".into(),
+            "canal".into(),
+            "--raw-irc".into(),
+            "--dry-run".into(),
+        ])
+        .is_ok());
+        assert!(run(vec![
+            "chat".into(),
+            "--platform".into(),
+            "youtube".into(),
+            "--live-chat-id".into(),
+            "chat-1".into(),
+            "--dry-run".into(),
+        ])
+        .is_ok());
+        assert!(run(vec![
+            "chat".into(),
+            "--platform".into(),
+            "twitch".into(),
+            "--dry-run".into()
+        ])
+        .is_err());
+        assert!(run(vec![
+            "chat".into(),
+            "--platform".into(),
+            "youtube".into(),
+            "--dry-run".into()
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn chat_tiktok_is_honest_about_requiring_approval() {
+        let error = run(vec!["chat".into(), "--platform".into(), "tiktok".into()]).unwrap_err();
+        assert!(error.contains("approval"), "error: {error}");
+        assert!(error.contains("bridge"), "error: {error}");
+        assert!(run(vec!["chat".into(), "--platform".into(), "nope".into()]).is_err());
+        assert!(run(vec!["chat".into()]).is_err());
     }
 
     #[test]
@@ -2130,6 +3413,44 @@ mod tests {
         assert!(run(vec!["ui".into(), "--headless".into()]).is_ok());
         assert!(run(vec!["ui".into(), "--headless".into(), "--mock".into()]).is_ok());
         assert!(run(vec!["ui".into(), "--unknown".into()]).is_err());
+        // Stability loop: mock events flow, RSS stays bounded and the flag
+        // requires headless mode with an explicit value.
+        assert!(run(vec![
+            "ui".into(),
+            "--headless".into(),
+            "--mock".into(),
+            "--duration-ms".into(),
+            "80".into()
+        ])
+        .is_ok());
+        assert!(run(vec![
+            "ui".into(),
+            "--headless".into(),
+            "--duration-ms".into(),
+            "40".into()
+        ])
+        .is_ok());
+        assert!(run(vec!["ui".into(), "--duration-ms".into(), "50".into()]).is_err());
+        assert!(run(vec![
+            "ui".into(),
+            "--headless".into(),
+            "--duration-ms".into()
+        ])
+        .is_err());
+        assert!(run(vec![
+            "ui".into(),
+            "--headless".into(),
+            "--duration-ms".into(),
+            "0".into()
+        ])
+        .is_err());
+        assert!(run(vec![
+            "ui".into(),
+            "--headless".into(),
+            "--duration-ms".into(),
+            "abc".into()
+        ])
+        .is_err());
         // Without DISPLAY the native backend must fall back, never fail.
         let previous = env::var_os("DISPLAY");
         env::remove_var("DISPLAY");
@@ -2228,6 +3549,28 @@ mod tests {
     #[test]
     fn vaapi_smoke_parser_enforces_real_encode_range_and_defaults() {
         let defaults = parse_vaapi_smoke_options(&[]).unwrap();
+        assert_eq!(defaults.codec, VideoCodec::H264);
+        for value in ["h264", "avc", "hevc", "h265", "av1"] {
+            let parsed = parse_vaapi_smoke_options(&["--codec".into(), value.into()]).unwrap();
+            assert!(matches!(
+                parsed.codec,
+                VideoCodec::H264 | VideoCodec::H265 | VideoCodec::Av1
+            ));
+        }
+        assert_eq!(
+            parse_vaapi_smoke_options(&["--codec".into(), "hevc".into()])
+                .unwrap()
+                .codec,
+            VideoCodec::H265
+        );
+        assert_eq!(
+            parse_vaapi_smoke_options(&["--codec".into(), "av1".into()])
+                .unwrap()
+                .codec,
+            VideoCodec::Av1
+        );
+        assert!(parse_vaapi_smoke_options(&["--codec".into(), "vp9".into()]).is_err());
+        assert!(parse_vaapi_smoke_options(&["--codec".into(), "foo".into()]).is_err());
         assert_eq!(defaults.frames, 60);
         assert_eq!(defaults.fps, 30);
         assert!(parse_vaapi_smoke_options(&["--frames".into(), "59".into()]).is_err());
@@ -2245,6 +3588,12 @@ mod tests {
         .unwrap();
         assert_eq!(valid.frames, 120);
         assert_eq!(valid.fps, 60);
+    }
+
+    #[test]
+    fn video_smoke_composes_deterministic_dual_canvases() {
+        assert!(run(vec!["video-smoke".into()]).is_ok());
+        assert!(run(vec!["video-smoke".into(), "--bad".into()]).is_err());
     }
 
     #[test]
@@ -2283,5 +3632,360 @@ mod tests {
             "30".into(),
         ]);
         assert!(flv.is_err());
+
+        // RAW video + internal AAC-LC audio is a live MKV path.
+        let aac_path = temporary_output();
+        let aac = run(vec![
+            "record".into(),
+            "--synthetic".into(),
+            "--output".into(),
+            aac_path.to_string_lossy().into_owned(),
+            "--video-codec".into(),
+            "raw".into(),
+            "--audio-codec".into(),
+            "aac".into(),
+            "--container".into(),
+            "mkv".into(),
+            "--duration-ms".into(),
+            "300".into(),
+        ]);
+        assert!(aac.is_ok(), "{aac:?}");
+        let bytes = std::fs::read(&aac_path).unwrap();
+        let parsed = liucast_mkv::parse_mkv(&bytes).unwrap();
+        assert_eq!(parsed.tracks.len(), 2);
+        assert_eq!(parsed.tracks[1].codec_id, "A_AAC");
+        assert_eq!(parsed.tracks[1].codec_private, vec![0x11, 0x90]);
+        assert!(!parsed
+            .blocks
+            .iter()
+            .filter(|b| b.track_id == 2)
+            .collect::<Vec<_>>()
+            .is_empty());
+        let _ = std::fs::remove_file(aac_path);
+
+        // Opus is contract-only and must fail explicitly.
+        let opus = run(vec![
+            "record".into(),
+            "--synthetic".into(),
+            "--video-codec".into(),
+            "raw".into(),
+            "--audio-codec".into(),
+            "opus".into(),
+        ]);
+        assert!(opus.is_err());
+    }
+
+    #[test]
+    fn prepare_ui_outputs_needs_keyring_keys_and_honours_output_format() {
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::ToggleModule(UiModuleKind::Rtmp))
+            .unwrap();
+        let empty = liucast_secrets::MemorySecretStore::default();
+        let error = prepare_ui_outputs(&core, &empty).unwrap_err();
+        assert!(error.contains("falta clave"), "unexpected error: {error}");
+        assert!(
+            error.contains("platform save-key"),
+            "hint must be actionable"
+        );
+
+        PlatformCredentialStore::new(&empty)
+            .save(PlatformKind::Rtmp, "test-only-key")
+            .unwrap();
+        let outputs = prepare_ui_outputs(&core, &empty).unwrap();
+        assert_eq!(outputs.len(), 1);
+        let (output, key) = &outputs[0];
+        assert_eq!(key, "test-only-key");
+        assert_eq!(output.destination, "rtmp://localhost/live");
+        assert_eq!(output.canvas.width, 1920);
+        assert_eq!(output.canvas.height, 1080);
+        assert_eq!(output.canvas.fps, 60);
+        assert_eq!(output.video_bitrate_kbps, 6_000);
+        assert!(!output.allow_synthetic);
+
+        // CFG -> FORMATO toggles the draft to 9:16 and the plan follows it.
+        core.apply(UiCoreEvent::OpenConfigModule(UiModuleKind::Rtmp))
+            .unwrap();
+        core.apply(UiCoreEvent::Config(
+            liucast_ui_core::ConfigAction::OutputFormatToggle,
+        ))
+        .unwrap();
+        let outputs = prepare_ui_outputs(&core, &empty).unwrap();
+        assert_eq!(outputs[0].0.canvas.width, 1080);
+        assert_eq!(outputs[0].0.canvas.height, 1920);
+        assert_eq!(outputs[0].0.canvas.fps, 30);
+    }
+
+    #[test]
+    fn ui_events_cover_tabs_layers_config_and_mute_without_network() {
+        let mut core = UiCore::default();
+        let mut recording = new_ui_recording();
+        let path = temporary_output().with_extension("json");
+        let mut quit = false;
+        apply_ui_event(
+            &mut core,
+            &mut recording,
+            &path,
+            UiEvent::SelectLeftTab(LeftTab::Layers),
+            &mut quit,
+        );
+        assert_eq!(core.snapshot().left_tab, LeftTab::Layers);
+        apply_ui_event(
+            &mut core,
+            &mut recording,
+            &path,
+            UiEvent::AddWidget(WidgetKind::Text),
+            &mut quit,
+        );
+        let id = core.snapshot().selected_widget.unwrap();
+        for event in [
+            UiEvent::LayerUp(id),
+            UiEvent::LayerDown(id),
+            UiEvent::LayerToggleVisible(id),
+            UiEvent::LayerToggleLock(id),
+            UiEvent::OpenConfigWidget(id),
+            UiEvent::Config(liucast_ui_core::ConfigAction::WidgetSizeDelta(1)),
+            UiEvent::CloseConfig,
+            UiEvent::OpenConfigModule(UiModuleKind::Twitch),
+            UiEvent::Config(liucast_ui_core::ConfigAction::OutputFormatToggle),
+            UiEvent::CloseConfig,
+            UiEvent::ToggleMute(AudioChannel::Mic),
+            UiEvent::ToggleMute(AudioChannel::System),
+        ] {
+            apply_ui_event(&mut core, &mut recording, &path, event, &mut quit);
+        }
+        let snapshot = core.snapshot();
+        assert!(snapshot.mic_muted);
+        assert!(snapshot.system_muted);
+        assert!(snapshot.config.is_none());
+        // EMITIR without an enabled Live output never opens a socket.
+        apply_ui_event(&mut core, &mut recording, &path, UiEvent::Emit, &mut quit);
+        assert!(core.snapshot().status.contains("EN VIVO"));
+        assert!(!core.controller().is_streaming());
+        // Contract modules cannot be enabled as live outputs.
+        apply_ui_event(
+            &mut core,
+            &mut recording,
+            &path,
+            UiEvent::ToggleModule(UiModuleKind::Srt),
+            &mut quit,
+        );
+        assert!(core.snapshot().status.contains("no se puede activar"));
+        assert!(!core.snapshot().enabled_modules.contains(&UiModuleKind::Srt));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ui_graph_view_events_apply_preset_and_validate_without_network() {
+        let mut core = UiCore::default();
+        let mut recording = new_ui_recording();
+        let path = temporary_output().with_extension("json");
+        let mut quit = false;
+        for event in [
+            UiEvent::SetViewMode(liucast_ui::ViewMode::Nodos),
+            UiEvent::ApplyGraphPreset,
+            UiEvent::SelectNode(4),
+            UiEvent::MoveNode {
+                node: 4,
+                x: 320,
+                y: 70,
+            },
+            UiEvent::ToggleSubgraph(2),
+            UiEvent::BeginLink {
+                node: 5,
+                port: 0,
+                out: true,
+            },
+            UiEvent::CompleteLink {
+                node: 4,
+                port: 2,
+                out: false,
+            },
+            UiEvent::CancelLink,
+            UiEvent::ToggleNodeBypass(3),
+            UiEvent::ToggleNodeMute(6),
+            UiEvent::ToggleNodeSolo(4),
+        ] {
+            apply_ui_event(&mut core, &mut recording, &path, event, &mut quit);
+        }
+        let snapshot = core.snapshot();
+        assert_eq!(snapshot.view_mode, liucast_ui_core::ViewMode::Nodos);
+        assert!(snapshot.graph_valid, "{}", snapshot.graph_status);
+        assert_eq!(snapshot.selected_node, Some(4));
+        let node = snapshot.graph.node(4).unwrap();
+        assert_eq!((node.x, node.y), (320, 70));
+        assert!(snapshot.graph.subgraph(2).unwrap().collapsed);
+        assert!(snapshot.graph.edge_exists(5, 0, 4, 2));
+        assert!(snapshot.link_source.is_none());
+        assert_eq!(snapshot.graph.nodes.len(), 6);
+        assert!(snapshot.graph.node(3).unwrap().bypass);
+        assert!(snapshot.graph.node(6).unwrap().muted);
+        assert!(snapshot.graph.node(4).unwrap().solo);
+        // The controller sees the same graph flags after the UI sync.
+        assert!(core.controller().graph().node(6).unwrap().muted);
+        assert!(core.controller().graph().node(4).unwrap().solo);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ui_graph_multi_selection_palette_and_inspector_events_apply_offline() {
+        use liucast_ui_core::PaletteCategory;
+        let mut core = UiCore::default();
+        let mut recording = new_ui_recording();
+        let path = temporary_output().with_extension("json");
+        let mut quit = false;
+        let mut apply = |core: &mut UiCore, event: UiEvent| {
+            apply_ui_event(core, &mut recording, &path, event, &mut quit);
+        };
+        apply(&mut core, UiEvent::SetViewMode(liucast_ui::ViewMode::Nodos));
+        apply(&mut core, UiEvent::ToggleNodeSelection(1));
+        apply(&mut core, UiEvent::ToggleNodeSelection(3));
+        assert_eq!(core.snapshot().selected_nodes, vec![1, 3]);
+        apply(&mut core, UiEvent::BeginMarquee { x: 0, y: 0 });
+        apply(&mut core, UiEvent::UpdateMarquee { x: 150, y: 60 });
+        apply(&mut core, UiEvent::EndMarquee);
+        assert_eq!(core.snapshot().selected_nodes, vec![1, 3]);
+        assert!(core.snapshot().marquee.is_none());
+        apply(&mut core, UiEvent::ToggleSnapGrid);
+        assert!(core.snapshot().snap_enabled);
+        apply(
+            &mut core,
+            UiEvent::MoveNodes(vec![(1, 48, 49), (3, 168, 49)]),
+        );
+        let one = core.snapshot().graph.node(1).unwrap().clone();
+        assert_eq!((one.x, one.y), (48, 48));
+        apply(&mut core, UiEvent::ToggleSnapGrid);
+        apply(
+            &mut core,
+            UiEvent::DisconnectPort {
+                node: 4,
+                port: 2,
+                out: false,
+            },
+        );
+        assert!(!core.snapshot().graph.edge_exists(5, 0, 4, 2));
+        apply(&mut core, UiEvent::DisconnectNode(5));
+        assert!(core.snapshot().graph_valid);
+
+        apply(
+            &mut core,
+            UiEvent::SetPaletteCategory(PaletteCategory::Widget),
+        );
+        for ch in "chat".chars() {
+            apply(&mut core, UiEvent::PaletteChar(ch));
+        }
+        assert!(core
+            .snapshot()
+            .palette_results
+            .contains(&liucast_graph::NodeKind::Widget(
+                liucast_graph::WidgetNodeKind::Chat
+            )));
+        apply(
+            &mut core,
+            UiEvent::PaletteAdd(liucast_graph::NodeKind::Widget(
+                liucast_graph::WidgetNodeKind::Chat,
+            )),
+        );
+        let chat = core
+            .snapshot()
+            .selected_node
+            .expect("palette node selected");
+        assert!(core.snapshot().graph.node(chat).is_some());
+        assert!(core.controller().graph().node(chat).is_some());
+        assert!(
+            core.snapshot().graph_valid,
+            "{}",
+            core.snapshot().graph_status
+        );
+        apply(&mut core, UiEvent::TogglePalette);
+        apply(&mut core, UiEvent::TogglePalette);
+        apply(&mut core, UiEvent::PaletteBackspace);
+
+        // Inspector edits on the MIC ALSA node (2): gain + mute.
+        apply(&mut core, UiEvent::SelectNode(2));
+        apply(&mut core, UiEvent::NodeGainDelta { node: 2, delta: -6 });
+        apply(&mut core, UiEvent::ToggleNodeParamMute(2));
+        let inspector = core.snapshot().node_inspector.expect("inspector");
+        assert_eq!(inspector.params.gain_db, -6);
+        assert!(inspector.params.mute);
+        // TEXTO node (5): mock + typed text.
+        apply(&mut core, UiEvent::SelectNode(5));
+        apply(&mut core, UiEvent::ToggleNodeMock(5));
+        apply(&mut core, UiEvent::ToggleNodeTextFocus(5));
+        apply(&mut core, UiEvent::NodeTextChar { node: 5, ch: 'H' });
+        apply(&mut core, UiEvent::InspectorChar('I'));
+        assert_eq!(core.snapshot().node_inspector.unwrap().params.text, "HI");
+        apply(&mut core, UiEvent::InspectorBackspace);
+        apply(&mut core, UiEvent::BlurInspector);
+        assert!(!core.snapshot().inspector_text_focus);
+        // Output node (4): ingest edit through the focused field.
+        apply(&mut core, UiEvent::SelectNode(4));
+        apply(&mut core, UiEvent::ToggleNodeIngestFocus(4));
+        apply(&mut core, UiEvent::NodeIngestChar { node: 4, ch: '2' });
+        assert_eq!(
+            core.snapshot().node_inspector.unwrap().params.ingest,
+            "grabacion.mkv2"
+        );
+        apply(&mut core, UiEvent::NodeIngestBackspace(4));
+        apply(&mut core, UiEvent::BlurInspector);
+        // Camera node from palette: crop/scale edits.
+        apply(
+            &mut core,
+            UiEvent::PaletteAdd(liucast_graph::NodeKind::Widget(
+                liucast_graph::WidgetNodeKind::Camera,
+            )),
+        );
+        let camera = core.snapshot().selected_node.expect("camera selected");
+        apply(
+            &mut core,
+            UiEvent::NodeCropDelta {
+                node: camera,
+                delta: 10,
+            },
+        );
+        apply(
+            &mut core,
+            UiEvent::NodeScaleDelta {
+                node: camera,
+                delta: 5,
+            },
+        );
+        let params = core.snapshot().node_inspector.unwrap().params;
+        assert_eq!(params.crop_percent, 10);
+        assert_eq!(params.scale_tenths, 15);
+        // Delete the selected node and clear the selection remaining empty.
+        apply(&mut core, UiEvent::DeleteSelectedNodes);
+        assert!(core.snapshot().graph.node(camera).is_none());
+        assert!(core.snapshot().selected_nodes.is_empty());
+        apply(&mut core, UiEvent::ClearNodeSelection);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn platform_save_key_rejects_missing_or_empty_keys_without_touching_keyring() {
+        assert!(run(vec![
+            "platform".into(),
+            "save-key".into(),
+            "--platform".into(),
+            "twitch".into()
+        ])
+        .is_err());
+        assert!(run(vec![
+            "platform".into(),
+            "save-key".into(),
+            "--platform".into(),
+            "twitch".into(),
+            "--stream-key".into(),
+            "   ".into()
+        ])
+        .is_err());
+        assert!(run(vec![
+            "platform".into(),
+            "save-key".into(),
+            "--platform".into(),
+            "nope".into(),
+            "--stream-key".into(),
+            "k".into()
+        ])
+        .is_err());
     }
 }

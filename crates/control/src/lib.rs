@@ -12,12 +12,21 @@ use liucast_encoder::{
     EncoderBackendInfo, EncoderBackendKind, EncoderError, EncoderRegistry, EncoderSettings,
     OpenEncoder,
 };
+use liucast_graph::{
+    BranchPlan, DropKind, Graph, GraphError, GraphMetrics, GraphRunner, NodeKind, OutputNodeKind,
+};
 use liucast_hw_probe::{HardwareRecommendation, OutputProfile};
 use liucast_stream::{
     Canvas, MultiStream, OutputConfig, OutputSendResult, OutputStats, PacketSink, StreamError,
     TransportKind,
 };
 use liucast_transport::{RtmpSink, RtmpSinkConfig, TransportError};
+
+/// Filter node in the default `local-mkv-1min` graph: the color/dither/noise
+/// stage that consumes each encoded video frame.
+const GRAPH_VIDEO_FILTER_NODE: u64 = 3;
+/// Audio capture node in the default graph.
+const GRAPH_AUDIO_CAPTURE_NODE: u64 = 2;
 
 #[derive(Clone, Debug)]
 pub struct StudioProfile {
@@ -81,6 +90,7 @@ pub struct TelemetrySnapshot {
     pub outputs: Vec<OutputStats>,
     pub encoder: Option<EncoderTelemetry>,
     pub streaming: bool,
+    pub graph: GraphMetrics,
 }
 
 #[derive(Debug)]
@@ -94,6 +104,7 @@ pub enum ControlError {
     Transport(TransportError),
     MissingCredential(u64),
     SyntheticBlocked(String),
+    Graph(GraphError),
 }
 
 impl fmt::Display for ControlError {
@@ -112,11 +123,18 @@ impl fmt::Display for ControlError {
             Self::SyntheticBlocked(message) => {
                 write!(f, "RAW/synthetic external output blocked: {message}")
             }
+            Self::Graph(error) => write!(f, "graph error: {error}"),
         }
     }
 }
 
 impl std::error::Error for ControlError {}
+
+impl From<GraphError> for ControlError {
+    fn from(error: GraphError) -> Self {
+        Self::Graph(error)
+    }
+}
 
 impl From<EncoderError> for ControlError {
     fn from(error: EncoderError) -> Self {
@@ -155,11 +173,22 @@ pub struct StudioController {
     bytes_encoded: u64,
     allow_synthetic: bool,
     synthetic_source: bool,
+    graph: Graph,
+    graph_plan: BranchPlan,
+    graph_runner: GraphRunner,
+    frame_seq: u64,
+    /// Last seen cumulative drop counters per output id, so asynchronous
+    /// worker drops (resync, sink failures) are attributed exactly once to
+    /// the graph node on the next sync.
+    last_output_drops: BTreeMap<u64, [u64; 5]>,
 }
 
 impl StudioController {
     pub fn new(profile: StudioProfile) -> Self {
         let synthetic_source = profile.video.codec == VideoCodec::RawRgba;
+        let graph = Graph::preset_local_mkv_1min();
+        let graph_plan = graph.execution_plan().unwrap_or_default();
+        let graph_runner = GraphRunner::new(&graph_plan);
         Self {
             profile,
             encoder_registry: EncoderRegistry::platform(),
@@ -173,7 +202,208 @@ impl StudioController {
             bytes_encoded: 0,
             allow_synthetic: false,
             synthetic_source,
+            graph,
+            graph_plan,
+            graph_runner,
+            frame_seq: 0,
+            last_output_drops: BTreeMap::new(),
         }
+    }
+
+    /// Current typed node graph (preset `local-mkv-1min` by default).
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+
+    pub fn graph_mut(&mut self) -> &mut Graph {
+        &mut self.graph
+    }
+
+    /// Replaces the graph and recompiles its per-branch execution plan
+    /// atomically. On any compile error the previous graph, plan and runner
+    /// stay untouched; active outputs are never stopped by the swap.
+    pub fn set_graph(&mut self, graph: Graph) -> Result<BranchPlan, ControlError> {
+        self.hot_swap_graph(graph)
+    }
+
+    /// Atomic hot-swap: compiles the candidate plan first and only then
+    /// publishes graph, plan and a carrying runner. Node metrics and the frame
+    /// sequence survive the swap for every node id that remains in the plan;
+    /// the streaming state, sinks and encoder are left intact so a filter,
+    /// widget or wire change never interrupts an active recording.
+    // TODO(opt-hw): publish the compiled plan with RCU/ArcSwap so the audio and
+    // video workers read it without a writer lock and without cloning the plan
+    // on every edit; reuse the slot storage in place instead of rebuilding it.
+    pub fn hot_swap_graph(&mut self, graph: Graph) -> Result<BranchPlan, ControlError> {
+        let plan = graph.execution_plan()?;
+        let runner = GraphRunner::new_carrying(&plan, &self.graph_runner);
+        self.graph = graph;
+        self.graph_plan = plan.clone();
+        self.graph_runner = runner;
+        Ok(plan)
+    }
+
+    /// Applies a single graph edit and hot-swaps it atomically: if the edit
+    /// fails or the edited graph does not compile, the previous graph stays.
+    pub fn apply_graph_edit<E>(&mut self, edit: E) -> Result<BranchPlan, ControlError>
+    where
+        E: FnOnce(&mut Graph) -> Result<(), GraphError>,
+    {
+        let mut candidate = self.graph.clone();
+        edit(&mut candidate)?;
+        self.hot_swap_graph(candidate)
+    }
+
+    /// Recompiles the branch plan from the current graph with a carrying
+    /// runner (metrics and sequence are preserved across the recompile).
+    pub fn recompile_graph(&mut self) -> Result<BranchPlan, ControlError> {
+        let candidate = self.graph.clone();
+        self.hot_swap_graph(candidate)
+    }
+
+    pub fn graph_plan(&self) -> &BranchPlan {
+        &self.graph_plan
+    }
+
+    pub fn graph_metrics(&self) -> GraphMetrics {
+        self.graph_runner.metrics()
+    }
+
+    /// Refreshes asynchronous output drop counters and returns graph metrics.
+    pub fn graph_metrics_synced(&mut self) -> GraphMetrics {
+        self.sync_output_metrics();
+        self.graph_runner.metrics()
+    }
+
+    pub fn graph_runner(&self) -> &GraphRunner {
+        &self.graph_runner
+    }
+
+    /// `[B]` toggle: skips node evaluation, wires resolve to upstream producer.
+    /// The flag is toggled on a candidate copy and hot-swapped atomically.
+    pub fn toggle_node_bypass(&mut self, node: u64) -> Result<bool, ControlError> {
+        let mut candidate = self.graph.clone();
+        let flag = candidate.toggle_node_bypass(node)?;
+        self.hot_swap_graph(candidate)?;
+        Ok(flag)
+    }
+
+    /// `[M]` toggle: node leaves the active plan, unrelated lanes keep running.
+    pub fn toggle_node_mute(&mut self, node: u64) -> Result<bool, ControlError> {
+        let mut candidate = self.graph.clone();
+        let flag = candidate.toggle_node_muted(node)?;
+        self.hot_swap_graph(candidate)?;
+        Ok(flag)
+    }
+
+    /// `[S]` toggle: keeps solo node plus ancestors/descendants active.
+    pub fn toggle_node_solo(&mut self, node: u64) -> Result<bool, ControlError> {
+        let mut candidate = self.graph.clone();
+        let flag = candidate.toggle_node_solo(node)?;
+        self.hot_swap_graph(candidate)?;
+        Ok(flag)
+    }
+
+    /// Deterministic mapping from an output config id to the graph output node
+    /// that represents it. The preset owns nodes 4 (MKV 16:9) and 6 (TikTok
+    /// 9:16); extra outputs fall back to a stable kind-by-index rule.
+    // TODO(opt-hw): store the graph node id on `OutputConfig` so the mapping is
+    // explicit instead of positional.
+    fn output_node_for(&self, output: &OutputConfig) -> Option<u64> {
+        let kind = match output.transport {
+            TransportKind::File => match output.canvas.width.cmp(&output.canvas.height) {
+                std::cmp::Ordering::Greater => OutputNodeKind::Mkv,
+                _ => OutputNodeKind::TikTok,
+            },
+            TransportKind::Rtmp => OutputNodeKind::Rtmp,
+            TransportKind::Rtmps => OutputNodeKind::Rtmps,
+            TransportKind::Srt => OutputNodeKind::Srt,
+            TransportKind::Whip => OutputNodeKind::Whip,
+        };
+        let mut candidates: Vec<u64> = self
+            .graph
+            .nodes
+            .iter()
+            .filter(|node| node.kind == NodeKind::Output(kind))
+            .map(|node| node.id)
+            .collect();
+        candidates.sort_unstable();
+        if candidates.is_empty() {
+            return None;
+        }
+        let index = self
+            .profile
+            .outputs
+            .iter()
+            .filter(|item| item.transport == output.transport)
+            .position(|item| item.id == output.id)
+            .unwrap_or(0);
+        candidates
+            .get(index)
+            .copied()
+            .or_else(|| candidates.first().copied())
+    }
+
+    fn note_output_drops(&mut self, output_id: u64, before: Option<&OutputStats>) {
+        let _ = before;
+        let Some(after) = self
+            .active
+            .as_ref()
+            .and_then(|stream| stream.output_stats(output_id))
+        else {
+            return;
+        };
+        let Some(node) = self.output_node_for_id(output_id) else {
+            return;
+        };
+        let previous = self
+            .last_output_drops
+            .get(&output_id)
+            .copied()
+            .unwrap_or([0; 5]);
+        let current = [
+            after.drop_reasons.queue_full,
+            after.drop_reasons.awaiting_keyframe,
+            after.drop_reasons.sink_failed,
+            after.drop_reasons.output_closed,
+            after.drop_reasons.synthetic_blocked,
+        ];
+        let kinds = [
+            DropKind::QueueFull,
+            DropKind::AwaitingKeyframe,
+            DropKind::SinkFailed,
+            DropKind::OutputClosed,
+            DropKind::SyntheticBlocked,
+        ];
+        for index in 0..5 {
+            let delta = current[index].saturating_sub(previous[index]);
+            for _ in 0..delta {
+                self.graph_runner.note_drop(node, kinds[index]);
+            }
+        }
+        self.last_output_drops.insert(output_id, current);
+    }
+
+    /// Synchronizes asynchronous output drop counters from the stream workers
+    /// into the graph node metrics. Safe to call at any time.
+    pub fn sync_output_metrics(&mut self) {
+        let ids: Vec<u64> = self
+            .active
+            .as_ref()
+            .map(|stream| stream.stats().into_iter().map(|stats| stats.id).collect())
+            .unwrap_or_default();
+        for id in ids {
+            self.note_output_drops(id, None);
+        }
+    }
+
+    fn output_node_for_id(&self, output_id: u64) -> Option<u64> {
+        let output = self
+            .profile
+            .outputs
+            .iter()
+            .find(|item| item.id == output_id)?;
+        self.output_node_for(output)
     }
 
     /// Explicit test-only override for sending RAW/synthetic video to external
@@ -394,7 +624,12 @@ impl StudioController {
             .encoder
             .as_mut()
             .ok_or_else(|| ControlError::InvalidConfig("encoder is not configured".into()))?;
+        self.frame_seq = self.frame_seq.saturating_add(1);
+        self.graph_runner.begin_frame(self.frame_seq);
+        let started = std::time::Instant::now();
         let packets = encoder.session.encode_video(frame)?;
+        self.graph_runner
+            .note_evaluated(GRAPH_VIDEO_FILTER_NODE, started.elapsed().as_nanos() as u64);
         self.frames_encoded += 1;
         self.bytes_encoded += packets
             .iter()
@@ -411,7 +646,12 @@ impl StudioController {
             .encoder
             .as_mut()
             .ok_or_else(|| ControlError::InvalidConfig("encoder is not configured".into()))?;
+        let started = std::time::Instant::now();
         let packets = encoder.session.encode_audio(audio)?;
+        self.graph_runner.note_evaluated(
+            GRAPH_AUDIO_CAPTURE_NODE,
+            started.elapsed().as_nanos() as u64,
+        );
         self.audio_buffers_encoded += 1;
         self.bytes_encoded += packets
             .iter()
@@ -518,10 +758,13 @@ impl StudioController {
         &mut self,
         packet: &EncodedPacket,
     ) -> Result<Vec<OutputSendResult>, ControlError> {
-        self.active
+        let results = self
+            .active
             .as_mut()
             .map(|stream| stream.broadcast(packet))
-            .ok_or(ControlError::NotStreaming)
+            .ok_or(ControlError::NotStreaming)?;
+        self.sync_output_metrics();
+        Ok(results)
     }
 
     pub fn broadcast_packets(
@@ -533,6 +776,7 @@ impl StudioController {
         for packet in packets {
             results.extend(stream.broadcast(packet));
         }
+        self.sync_output_metrics();
         Ok(results)
     }
 
@@ -560,6 +804,7 @@ impl StudioController {
                 .unwrap_or_default(),
             encoder,
             streaming: self.active.is_some(),
+            graph: self.graph_runner.metrics(),
         }
     }
 
@@ -649,6 +894,7 @@ mod tests {
                 OutputProfile::twitch_youtube_1080p60(),
                 OutputProfile::tiktok_vertical_1080x1920_30(),
             ],
+            smoke_verifications: vec![],
             rationale: vec!["test".into()],
             warnings: vec![],
         };
@@ -822,6 +1068,502 @@ mod tests {
                 }),
             )])
             .unwrap();
+        controller.stop_outputs().unwrap();
+    }
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if condition() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(condition(), "condition not reached in time");
+    }
+
+    struct BlockingSink {
+        entered: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        packets: Arc<Mutex<Vec<EncodedPacket>>>,
+    }
+
+    impl PacketSink for BlockingSink {
+        fn send(&mut self, packet: &EncodedPacket) -> Result<(), SinkError> {
+            let (lock, cv) = &*self.entered;
+            let mut seen = lock.lock().unwrap();
+            if !*seen {
+                *seen = true;
+                cv.notify_all();
+            }
+            drop(seen);
+            let (lock, cv) = &*self.release;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+            drop(released);
+            self.packets.lock().unwrap().push(packet.clone());
+            Ok(())
+        }
+    }
+
+    fn test_packet(track_id: u64, pts: i64, keyframe: bool) -> EncodedPacket {
+        EncodedPacket::new(Codec::Video(VideoCodec::H264), pts, vec![1; 64])
+            .with_track(track_id)
+            .with_timebase(1, 90_000)
+            .with_keyframe(keyframe)
+    }
+
+    #[test]
+    fn controller_owns_the_graph_preset_and_exposes_branch_metrics() {
+        let controller = StudioController::new(StudioProfile::new("graph"));
+        assert_eq!(controller.graph().nodes.len(), 6);
+        assert_eq!(controller.graph_plan().branches.len(), 2);
+        let metrics = controller.graph_metrics();
+        assert_eq!(metrics.branches.len(), 2);
+        let mkv = metrics
+            .branches
+            .iter()
+            .find(|branch| branch.node == 4)
+            .expect("MKV branch");
+        assert!(mkv.active);
+        let tiktok = metrics
+            .branches
+            .iter()
+            .find(|branch| branch.node == 6)
+            .expect("TikTok branch");
+        // Real host: TikTok stays Contract (not Live) and degrades out.
+        assert!(!tiktok.active);
+        let telemetry = controller.telemetry();
+        assert_eq!(telemetry.graph.branches.len(), 2);
+        assert!(telemetry.graph.nodes.iter().any(|node| node.node == 3));
+    }
+
+    #[test]
+    fn toggling_control_flags_recompiles_without_breaking_the_recording_branch() {
+        let mut controller = StudioController::new(StudioProfile::new("graph"));
+        // Mute the TikTok output: MKV lane stays active.
+        assert!(controller.toggle_node_mute(6).unwrap());
+        assert!(controller.graph().node(6).unwrap().muted);
+        let mkv = controller
+            .graph_metrics()
+            .branches
+            .into_iter()
+            .find(|branch| branch.node == 4)
+            .unwrap();
+        assert!(mkv.active);
+        let tiktok = controller
+            .graph_metrics()
+            .branches
+            .into_iter()
+            .find(|branch| branch.node == 6)
+            .unwrap();
+        assert!(!tiktok.active);
+        assert_eq!(tiktok.reason, Some(liucast_graph::DegradeReason::Muted(6)));
+        // Un-mute restores the branch.
+        assert!(!controller.toggle_node_mute(6).unwrap());
+        // Bypass the color filter: no node is degraded, filter is skipped.
+        assert!(controller.toggle_node_bypass(3).unwrap());
+        let plan = controller.graph_plan();
+        let branch4 = plan
+            .branches
+            .iter()
+            .find(|branch| branch.output_node == Some(4))
+            .unwrap();
+        let filter = branch4.steps.iter().find(|step| step.node == 3).unwrap();
+        assert!(filter.bypassed);
+        let out = branch4.steps.iter().find(|step| step.node == 4).unwrap();
+        assert_eq!(out.inputs[0].from, Some((1, 0)));
+        assert_eq!(
+            out.inputs[0].conversion,
+            liucast_graph::Conversion::BgraToNv12
+        );
+        // Solo keeps MKV + ancestors active and drops the TikTok output.
+        assert!(controller.toggle_node_solo(4).unwrap());
+        assert!(controller.graph_plan().active_order.contains(&4));
+        assert!(!controller.graph_plan().active_order.contains(&6));
+        assert!(!controller.toggle_node_solo(4).unwrap());
+        assert!(matches!(
+            controller.toggle_node_mute(99),
+            Err(ControlError::Graph(GraphError::UnknownNode(99)))
+        ));
+    }
+
+    #[test]
+    fn encode_and_drop_oldest_deltas_show_up_in_graph_metrics() {
+        let mut profile = StudioProfile::raw_reference("graph-drops");
+        let mut slow = OutputConfig::new(1, "MKV 16:9", Canvas::landscape_1080p60());
+        slow.transport = TransportKind::File;
+        slow.queue_capacity = 1;
+        slow.drop_policy = liucast_stream::DropPolicy::DropOldest;
+        let mut fast = OutputConfig::new(2, "TikTok 9:16", Canvas::portrait_1080x1920_60());
+        fast.queue_capacity = 64;
+        profile.outputs = vec![slow, fast];
+        let mut controller = StudioController::new(profile);
+        controller.set_allow_synthetic(true);
+        let settings = EncoderSettings::new(
+            Some(controller.profile().video.clone()),
+            Some(controller.profile().audio.clone()),
+        );
+        controller
+            .configure_encoder(settings, Some(EncoderBackendKind::Software))
+            .unwrap();
+
+        let entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let slow_packets = Arc::new(Mutex::new(Vec::new()));
+        let fast_packets = Arc::new(Mutex::new(Vec::new()));
+        controller
+            .start_with_sinks(vec![
+                (
+                    1,
+                    Box::new(BlockingSink {
+                        entered: Arc::clone(&entered),
+                        release: Arc::clone(&release),
+                        packets: Arc::clone(&slow_packets),
+                    }),
+                ),
+                (
+                    2,
+                    Box::new(CollectSink {
+                        packets: Arc::clone(&fast_packets),
+                    }),
+                ),
+            ])
+            .unwrap();
+
+        // First keyframe blocks the slow sink; remaining frames overflow the
+        // capacity-1 queue with DropOldest evictions.
+        let _ = controller.broadcast(&test_packet(1, 0, true));
+        {
+            let (lock, cv) = &*entered;
+            let mut seen = lock.lock().unwrap();
+            while !*seen {
+                seen = cv.wait(seen).unwrap();
+            }
+        }
+        for pts in 1..=6 {
+            let _ = controller.broadcast(&test_packet(1, pts, pts == 5));
+        }
+        let graph = controller.graph_metrics();
+        // The MKV (file) output maps to node 4 based on landscape canvas.
+        let node4 = graph.nodes.iter().find(|node| node.node == 4);
+        let queue_full = node4.map(|node| node.drop_counters.queue_full).unwrap_or(0);
+        assert!(
+            queue_full > 0,
+            "DropOldest evictions must be attributed to the MKV node: {graph:?}"
+        );
+        // Fast output never blocked and received every broadcast.
+        wait_until(|| fast_packets.lock().unwrap().len() == 7);
+
+        // Release the slow sink and wait for it to drain; the worker drops the
+        // queued non-keyframe and enters resync (awaiting_keyframe counter).
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+        wait_until(|| {
+            controller
+                .telemetry()
+                .outputs
+                .iter()
+                .find(|stats| stats.id == 1)
+                .map(|stats| stats.drop_reasons.awaiting_keyframe >= 1)
+                .unwrap_or(false)
+        });
+        // Resume at a keyframe so the output leaves resync; the broadcast
+        // captures the pending awaiting_keyframe delta into the graph.
+        let _ = controller.broadcast(&test_packet(1, 100, true));
+        wait_until(|| {
+            controller
+                .telemetry()
+                .outputs
+                .iter()
+                .find(|stats| stats.id == 1)
+                .map(|stats| !stats.awaiting_keyframe && stats.queued == 0)
+                .unwrap_or(false)
+        });
+        // Sync asynchronous worker drops (resync) into the graph and inspect
+        // the node metrics.
+        let node4 = controller
+            .graph_metrics_synced()
+            .nodes
+            .into_iter()
+            .find(|node| node.node == 4)
+            .expect("MKV node metrics");
+        assert!(node4.drop_counters.queue_full > 0);
+        assert!(
+            node4.drop_counters.awaiting_keyframe > 0,
+            "resync drops must be attributed: {node4:?}"
+        );
+
+        // Encoding a frame marks the filter node evaluated with timing.
+        let frame = RawVideoFrame {
+            width: 64,
+            height: 64,
+            format: PixelFormat::Rgba8,
+            stride: 64 * 4,
+            pts: 0,
+            dts: 0,
+            timebase_num: 1,
+            timebase_den: 60,
+            data: vec![3; 64 * 64 * 4],
+        };
+        let _ = controller.encode_video(&frame).unwrap();
+        let node3 = controller
+            .graph_metrics()
+            .nodes
+            .into_iter()
+            .find(|node| node.node == 3)
+            .unwrap();
+        assert_eq!(node3.evals, 1);
+        assert!(node3.total_eval_ns > 0);
+        controller.stop_outputs().unwrap();
+    }
+
+    struct FailingSink {
+        attempts: Arc<Mutex<u32>>,
+    }
+
+    impl PacketSink for FailingSink {
+        fn send(&mut self, _packet: &EncodedPacket) -> Result<(), SinkError> {
+            *self.attempts.lock().unwrap() += 1;
+            Err(SinkError::fatal("sink down"))
+        }
+    }
+
+    fn chaos_controller(name: &str, portrait_sink: Box<dyn PacketSink>) -> StudioController {
+        let mut profile = StudioProfile::raw_reference(name);
+        let mut landscape = OutputConfig::new(1, "MKV 16:9", Canvas::landscape_1080p60());
+        landscape.transport = TransportKind::File;
+        let mut portrait = OutputConfig::new(2, "MKV 9:16", Canvas::portrait_1080x1920_60());
+        portrait.transport = TransportKind::File;
+        portrait.queue_capacity = 8;
+        profile.outputs = vec![landscape, portrait];
+        let mut controller = StudioController::new(profile);
+        controller.set_allow_synthetic(true);
+        let settings = EncoderSettings::new(
+            Some(controller.profile().video.clone()),
+            Some(controller.profile().audio.clone()),
+        );
+        controller
+            .configure_encoder(settings, Some(EncoderBackendKind::Software))
+            .unwrap();
+        let landscape_packets = Arc::new(Mutex::new(Vec::new()));
+        controller
+            .start_with_sinks(vec![
+                (
+                    1,
+                    Box::new(CollectSink {
+                        packets: landscape_packets,
+                    }),
+                ),
+                (2, portrait_sink),
+            ])
+            .unwrap();
+        controller
+    }
+
+    fn rgba_frame(width: u32, height: u32) -> RawVideoFrame {
+        let stride = width as usize * 4;
+        RawVideoFrame {
+            width,
+            height,
+            format: PixelFormat::Rgba8,
+            stride,
+            pts: 0,
+            dts: 0,
+            timebase_num: 1,
+            timebase_den: 60,
+            data: vec![7; stride * height as usize],
+        }
+    }
+
+    #[test]
+    fn hot_swap_graph_is_atomic_and_keeps_streaming_and_metrics() {
+        let packets = Arc::new(Mutex::new(Vec::new()));
+        let mut controller = chaos_controller(
+            "hot-swap",
+            Box::new(CollectSink {
+                packets: Arc::clone(&packets),
+            }),
+        );
+        let frame = rgba_frame(64, 64);
+        let encoded = controller.encode_video(&frame).unwrap();
+        controller.broadcast_packets(&encoded).unwrap();
+        let node3_before = controller
+            .graph_metrics()
+            .nodes
+            .into_iter()
+            .find(|node| node.node == 3)
+            .unwrap();
+        assert_eq!(node3_before.evals, 1);
+        assert!(controller.is_streaming());
+
+        // 1) Valid hot-swap: disconnect the optional widget control wire.
+        let mut edited = controller.graph().clone();
+        assert!(edited.disconnect(5, 1, 4, 3));
+        let plan = controller.hot_swap_graph(edited.clone()).unwrap();
+        assert_eq!(controller.graph(), &edited);
+        assert_eq!(controller.graph_plan(), &plan);
+        assert!(controller.is_streaming());
+        // Node metrics survived the swap (same node id, same runner).
+        let node3_after = controller
+            .graph_metrics()
+            .nodes
+            .into_iter()
+            .find(|node| node.node == 3)
+            .unwrap();
+        assert_eq!(node3_after.evals, 1);
+        assert!(node3_after.total_eval_ns > 0);
+        assert!(controller.broadcast(&test_packet(1, 10, false)).is_ok());
+
+        // 2) Invalid hot-swap: removing the required video wire must fail
+        // without touching the graph, the plan or the active outputs.
+        let mut broken = controller.graph().clone();
+        assert!(broken.disconnect(1, 0, 3, 0));
+        let error = controller.hot_swap_graph(broken).unwrap_err();
+        assert!(matches!(
+            error,
+            ControlError::Graph(GraphError::MissingRequiredInput { node: 3, port: 0 })
+        ));
+        assert_eq!(controller.graph(), &edited);
+        assert_eq!(controller.graph_plan(), &plan);
+        assert!(controller.is_streaming());
+        assert!(controller.broadcast(&test_packet(1, 11, false)).is_ok());
+        // Encoding keeps advancing the same runner sequence after failed swaps.
+        let encoded = controller.encode_video(&frame).unwrap();
+        controller.broadcast_packets(&encoded).unwrap();
+        let node3 = controller
+            .graph_metrics()
+            .nodes
+            .into_iter()
+            .find(|node| node.node == 3)
+            .unwrap();
+        assert_eq!(node3.evals, 2);
+
+        // 3) Single-edit helper: move a node and keep the stream alive.
+        controller
+            .apply_graph_edit(|graph| graph.move_node(3, 10, 10))
+            .unwrap();
+        assert_eq!(controller.graph().node(3).unwrap().x, 10);
+        assert!(controller.is_streaming());
+
+        // 4) Failed edit closure leaves the graph untouched.
+        let error = controller
+            .apply_graph_edit(|graph| graph.set_node_bypass(99, true))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ControlError::Graph(GraphError::UnknownNode(99))
+        ));
+        assert_eq!(controller.graph().node(3).unwrap().x, 10);
+
+        let stats = controller.stop_outputs().unwrap();
+        assert_eq!(stats.len(), 2);
+        assert!(!packets.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hot_swap_rejects_cycles_without_touching_state() {
+        let mut controller = chaos_controller(
+            "cycles",
+            Box::new(CollectSink {
+                packets: Arc::new(Mutex::new(Vec::new())),
+            }),
+        );
+        let before = controller.graph().clone();
+        let plan_before = controller.graph_plan().clone();
+
+        // Two audio mixers wired in a closed ring: a clean forward cycle.
+        let mut cyclic = Graph::new();
+        let mic = cyclic
+            .add_node(
+                NodeKind::Capture(liucast_graph::CaptureNodeKind::AlsaAudio),
+                0,
+                0,
+                None,
+            )
+            .unwrap();
+        let first = cyclic
+            .add_node(
+                NodeKind::Filter(liucast_graph::FilterKind::AudioMix),
+                120,
+                0,
+                None,
+            )
+            .unwrap();
+        let second = cyclic
+            .add_node(
+                NodeKind::Filter(liucast_graph::FilterKind::AudioMix),
+                240,
+                0,
+                None,
+            )
+            .unwrap();
+        cyclic.connect(mic, 0, first, 0).unwrap();
+        cyclic.connect(first, 0, second, 0).unwrap();
+        // Bypass the connect() guard to craft the invalid cycle on purpose.
+        cyclic
+            .edges
+            .push(liucast_graph::GraphEdge::forward(second, 0, first, 1));
+        assert_eq!(cyclic.validate(), Err(GraphError::Cycle));
+
+        let error = controller.hot_swap_graph(cyclic).unwrap_err();
+        assert!(matches!(error, ControlError::Graph(GraphError::Cycle)));
+        assert_eq!(controller.graph(), &before);
+        assert_eq!(controller.graph_plan(), &plan_before);
+        assert!(controller.is_streaming());
+        // A valid toggle still works after the rejected swap.
+        assert!(controller.toggle_node_bypass(3).unwrap());
+        assert!(controller.is_streaming());
+        controller.stop_outputs().unwrap();
+    }
+
+    #[test]
+    fn resolution_change_and_sink_failure_keep_the_other_lane_recording() {
+        let attempts = Arc::new(Mutex::new(0));
+        let mut controller = chaos_controller(
+            "chaos-sink",
+            Box::new(FailingSink {
+                attempts: Arc::clone(&attempts),
+            }),
+        );
+        // Input resolution changes mid-recording (64x64 -> 1280x720) and keeps
+        // encoding without reconfiguring the controller.
+        assert!(controller.encode_video(&rgba_frame(64, 64)).is_ok());
+        assert!(controller.encode_video(&rgba_frame(1280, 720)).is_ok());
+        assert_eq!(controller.telemetry().encoder.unwrap().frames_encoded, 2);
+        // The 9:16 sink fails hard; the 16:9 lane and the controller survive.
+        assert!(controller.broadcast(&test_packet(1, 0, true)).is_ok());
+        assert!(controller.broadcast(&test_packet(1, 1, false)).is_ok());
+        wait_until(|| {
+            controller
+                .telemetry()
+                .outputs
+                .iter()
+                .find(|stats| stats.id == 2)
+                .is_some_and(|stats| stats.drop_reasons.sink_failed >= 1)
+        });
+        assert!(*attempts.lock().unwrap() >= 1);
+        assert!(controller.is_streaming());
+        let portrait = controller
+            .graph_metrics_synced()
+            .nodes
+            .into_iter()
+            .find(|node| node.node == 6)
+            .expect("portrait output node metrics");
+        assert!(
+            portrait.drop_counters.sink_failed >= 1,
+            "sink failures must be attributed to the 9:16 node: {portrait:?}"
+        );
+        // The 16:9 recording lane keeps receiving broadcasts.
+        assert!(controller.broadcast(&test_packet(1, 2, false)).is_ok());
+        let landscape = controller
+            .telemetry()
+            .outputs
+            .into_iter()
+            .find(|stats| stats.id == 1)
+            .unwrap();
+        assert!(landscape.packets_sent >= 1);
         controller.stop_outputs().unwrap();
     }
 }

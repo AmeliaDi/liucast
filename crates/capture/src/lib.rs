@@ -1,6 +1,10 @@
 #[cfg(target_os = "linux")]
 mod linux;
 mod native;
+#[cfg(any(target_os = "windows", test))]
+mod wasapi_format;
+#[cfg(target_os = "windows")]
+mod windows;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -309,7 +313,7 @@ impl AudioCaptureSource for SyntheticAudioSource {
     }
 }
 
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(any(target_os = "linux", target_os = "windows"), allow(dead_code))]
 pub(crate) struct NativeCaptureBackend {
     info: CaptureBackendInfo,
 }

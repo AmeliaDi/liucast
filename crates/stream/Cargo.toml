@@ -6,7 +6,9 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+liucast-log = { path = "../log" }
 liucast-codec = { path = "../codec" }
+liucast-video = { path = "../video" }
 
 [lib]
 name = "liucast_stream"

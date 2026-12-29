@@ -9,7 +9,12 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use liucast_core::{Rect, Scene, SceneId, SourceId};
-use liucast_ui_core::{ChromeState, UiCore, UiModuleKind, UiModuleStatus};
+use liucast_graph::{Graph, NodeKind};
+pub use liucast_ui_core::ViewMode;
+use liucast_ui_core::{
+    AudioChannel, ChromeState, ConfigAction, ConfigState, LeftTab, NodeInspector, OutputDraft,
+    PaletteCategory, RecentEvent, UiCore, UiModuleKind, UiModuleStatus,
+};
 use liucast_widget::{CanvasSpec, WidgetKind, WidgetLayout};
 
 mod native;
@@ -61,6 +66,19 @@ pub enum UiEvent {
     AddWidget(WidgetKind),
     SelectModule(UiModuleKind),
     SelectWidget(u64),
+    Emit,
+    StopEmit,
+    SelectLeftTab(LeftTab),
+    OpenConfigWidget(u64),
+    OpenConfigModule(UiModuleKind),
+    Config(ConfigAction),
+    CloseConfig,
+    ToggleModule(UiModuleKind),
+    LayerUp(u64),
+    LayerDown(u64),
+    LayerToggleVisible(u64),
+    LayerToggleLock(u64),
+    ToggleMute(AudioChannel),
     BeginDrag {
         widget: u64,
         x: f64,
@@ -76,6 +94,87 @@ pub enum UiEvent {
         width: f64,
         height: f64,
     },
+    // Node-graph view (mode Nodos).
+    SetViewMode(ViewMode),
+    ApplyGraphPreset,
+    SelectNode(u64),
+    MoveNode {
+        node: u64,
+        x: i32,
+        y: i32,
+    },
+    ToggleSubgraph(u32),
+    BeginLink {
+        node: u64,
+        port: u8,
+        out: bool,
+    },
+    CompleteLink {
+        node: u64,
+        port: u8,
+        out: bool,
+    },
+    CancelLink,
+    ToggleNodeBypass(u64),
+    ToggleNodeMute(u64),
+    ToggleNodeSolo(u64),
+    // Multi-selection, marquee, snapping and quick disconnect.
+    ToggleNodeSelection(u64),
+    ClearNodeSelection,
+    BeginMarquee {
+        x: i32,
+        y: i32,
+    },
+    UpdateMarquee {
+        x: i32,
+        y: i32,
+    },
+    EndMarquee,
+    MoveNodes(Vec<(u64, i32, i32)>),
+    DeleteSelectedNodes,
+    DisconnectNode(u64),
+    DisconnectPort {
+        node: u64,
+        port: u8,
+        out: bool,
+    },
+    ToggleSnapGrid,
+    // Node palette (category/search/add).
+    TogglePalette,
+    SetPaletteCategory(PaletteCategory),
+    PaletteChar(char),
+    PaletteBackspace,
+    PaletteAdd(NodeKind),
+    // Contextual inspector edits.
+    NodeCropDelta {
+        node: u64,
+        delta: i32,
+    },
+    NodeScaleDelta {
+        node: u64,
+        delta: i32,
+    },
+    NodeGainDelta {
+        node: u64,
+        delta: i32,
+    },
+    ToggleNodeParamMute(u64),
+    ToggleNodeMock(u64),
+    ToggleNodeTextFocus(u64),
+    ToggleNodeIngestFocus(u64),
+    NodeTextChar {
+        node: u64,
+        ch: char,
+    },
+    NodeTextBackspace(u64),
+    NodeIngestChar {
+        node: u64,
+        ch: char,
+    },
+    NodeIngestBackspace(u64),
+    InspectorChar(char),
+    InspectorBackspace,
+    BlurInspector,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,8 +201,41 @@ pub struct UiSnapshot {
     pub layout: WidgetLayout,
     pub canvases: Vec<CanvasSpec>,
     pub selected_widget: Option<u64>,
-    pub outputs_streaming: bool,
+    pub streaming: bool,
+    pub active_outputs: usize,
     pub packets_dropped: u64,
+    pub left_tab: LeftTab,
+    pub config: Option<ConfigState>,
+    pub enabled_modules: Vec<UiModuleKind>,
+    pub output_drafts: Vec<(UiModuleKind, OutputDraft)>,
+    pub hardware_status: String,
+    pub mic_muted: bool,
+    pub system_muted: bool,
+    pub encoder_backend: Option<String>,
+    pub view_mode: ViewMode,
+    pub graph: Graph,
+    pub selected_node: Option<u64>,
+    pub graph_valid: bool,
+    pub graph_status: String,
+    pub bitrate_bps: u64,
+    pub cpu_load_percent: Option<f32>,
+    pub link_source: Option<(u64, u8, bool)>,
+    /// Selection set of the node view (Ctrl/Shift+click and marquee).
+    pub selected_nodes: Vec<u64>,
+    /// Active marquee box in graph-local pixels `(x0, y0, x1, y1)`.
+    pub marquee: Option<(i32, i32, i32, i32)>,
+    pub snap_enabled: bool,
+    pub palette_open: bool,
+    pub palette_category: PaletteCategory,
+    pub palette_query: String,
+    pub palette_results: Vec<NodeKind>,
+    pub node_inspector: Option<NodeInspector>,
+    pub inspector_text_focus: bool,
+    /// Target frame rate of the active canvas (used by the compact telemetry
+    /// line while recording; zero means unknown).
+    pub target_fps: u32,
+    /// Recent live platform events (chat/alerts/donations) for widget previews.
+    pub recent_events: Vec<RecentEvent>,
 }
 
 impl UiSnapshot {
@@ -116,13 +248,44 @@ impl UiSnapshot {
             .iter()
             .map(|output| output.packets_dropped)
             .sum();
+        let streaming = snapshot.telemetry.streaming;
+        let active_outputs = if streaming {
+            snapshot
+                .telemetry
+                .outputs
+                .iter()
+                .filter(|output| output.connected)
+                .count()
+        } else {
+            0
+        };
+        let encoder_backend = snapshot
+            .telemetry
+            .encoder
+            .as_ref()
+            .map(|encoder| encoder.backend.name().to_string());
+        let active_spec = snapshot
+            .canvases
+            .iter()
+            .find(|canvas| canvas.id == snapshot.active_canvas);
+        let target_fps = active_spec
+            .and_then(|spec| {
+                profile
+                    .outputs
+                    .iter()
+                    .find(|output| {
+                        output.canvas.width == spec.width && output.canvas.height == spec.height
+                    })
+                    .map(|output| output.canvas.fps)
+            })
+            .unwrap_or(profile.video.frame_rate.numerator);
         Self {
             target_os: std::env::consts::OS.into(),
             target_arch: std::env::consts::ARCH.into(),
             scenes: profile.scenes.clone(),
             active_scene: profile.active_scene,
             recording: snapshot.recording,
-            bytes_written: 0,
+            bytes_written: snapshot.bytes_written,
             status: snapshot.status,
             chrome: snapshot.chrome,
             active_canvas: snapshot.active_canvas,
@@ -131,8 +294,36 @@ impl UiSnapshot {
             layout: snapshot.layout,
             canvases: snapshot.canvases,
             selected_widget: snapshot.selected_widget,
-            outputs_streaming: snapshot.telemetry.streaming,
+            streaming,
+            active_outputs,
             packets_dropped,
+            left_tab: snapshot.left_tab,
+            config: snapshot.config,
+            enabled_modules: snapshot.enabled_modules,
+            output_drafts: snapshot.output_drafts,
+            hardware_status: snapshot.hardware_status,
+            mic_muted: snapshot.mic_muted,
+            system_muted: snapshot.system_muted,
+            encoder_backend,
+            view_mode: snapshot.view_mode,
+            graph: snapshot.graph,
+            selected_node: snapshot.selected_node,
+            graph_valid: snapshot.graph_valid,
+            graph_status: snapshot.graph_status,
+            bitrate_bps: snapshot.bitrate_bps,
+            cpu_load_percent: liucast_sys::cpu_load_percent(),
+            link_source: snapshot.link_source,
+            selected_nodes: snapshot.selected_nodes,
+            marquee: snapshot.marquee,
+            snap_enabled: snapshot.snap_enabled,
+            palette_open: snapshot.palette_open,
+            palette_category: snapshot.palette_category,
+            palette_query: snapshot.palette_query,
+            palette_results: snapshot.palette_results,
+            node_inspector: snapshot.node_inspector,
+            inspector_text_focus: snapshot.inspector_text_focus,
+            target_fps,
+            recent_events: snapshot.recent_events,
         }
     }
 
@@ -238,7 +429,60 @@ impl UiModel {
             | UiEvent::BeginDrag { .. }
             | UiEvent::DragTo { .. }
             | UiEvent::EndDrag
-            | UiEvent::ResizeWidget { .. } => Ok(None),
+            | UiEvent::ResizeWidget { .. }
+            | UiEvent::Emit
+            | UiEvent::StopEmit
+            | UiEvent::SelectLeftTab(_)
+            | UiEvent::OpenConfigWidget(_)
+            | UiEvent::OpenConfigModule(_)
+            | UiEvent::Config(_)
+            | UiEvent::CloseConfig
+            | UiEvent::ToggleModule(_)
+            | UiEvent::LayerUp(_)
+            | UiEvent::LayerDown(_)
+            | UiEvent::LayerToggleVisible(_)
+            | UiEvent::LayerToggleLock(_)
+            | UiEvent::ToggleMute(_)
+            | UiEvent::SetViewMode(_)
+            | UiEvent::ApplyGraphPreset
+            | UiEvent::SelectNode(_)
+            | UiEvent::MoveNode { .. }
+            | UiEvent::ToggleSubgraph(_)
+            | UiEvent::BeginLink { .. }
+            | UiEvent::CompleteLink { .. }
+            | UiEvent::CancelLink
+            | UiEvent::ToggleNodeBypass(_)
+            | UiEvent::ToggleNodeMute(_)
+            | UiEvent::ToggleNodeSolo(_)
+            | UiEvent::ToggleNodeSelection(_)
+            | UiEvent::ClearNodeSelection
+            | UiEvent::BeginMarquee { .. }
+            | UiEvent::UpdateMarquee { .. }
+            | UiEvent::EndMarquee
+            | UiEvent::MoveNodes(_)
+            | UiEvent::DeleteSelectedNodes
+            | UiEvent::DisconnectNode(_)
+            | UiEvent::DisconnectPort { .. }
+            | UiEvent::ToggleSnapGrid
+            | UiEvent::TogglePalette
+            | UiEvent::SetPaletteCategory(_)
+            | UiEvent::PaletteChar(_)
+            | UiEvent::PaletteBackspace
+            | UiEvent::PaletteAdd(_)
+            | UiEvent::NodeCropDelta { .. }
+            | UiEvent::NodeScaleDelta { .. }
+            | UiEvent::NodeGainDelta { .. }
+            | UiEvent::ToggleNodeParamMute(_)
+            | UiEvent::ToggleNodeMock(_)
+            | UiEvent::ToggleNodeTextFocus(_)
+            | UiEvent::ToggleNodeIngestFocus(_)
+            | UiEvent::NodeTextChar { .. }
+            | UiEvent::NodeTextBackspace(_)
+            | UiEvent::NodeIngestChar { .. }
+            | UiEvent::NodeIngestBackspace(_)
+            | UiEvent::InspectorChar(_)
+            | UiEvent::InspectorBackspace
+            | UiEvent::BlurInspector => Ok(None),
         }
     }
 
@@ -276,8 +520,36 @@ impl UiModel {
             layout: WidgetLayout::new(),
             canvases: Vec::new(),
             selected_widget: None,
-            outputs_streaming: false,
+            streaming: false,
+            active_outputs: 0,
             packets_dropped: 0,
+            left_tab: LeftTab::Add,
+            config: None,
+            enabled_modules: Vec::new(),
+            output_drafts: Vec::new(),
+            hardware_status: String::new(),
+            mic_muted: false,
+            system_muted: false,
+            encoder_backend: None,
+            view_mode: ViewMode::Rapido,
+            graph: Graph::default(),
+            selected_node: None,
+            graph_valid: true,
+            graph_status: String::new(),
+            bitrate_bps: 0,
+            cpu_load_percent: None,
+            link_source: None,
+            selected_nodes: Vec::new(),
+            marquee: None,
+            snap_enabled: false,
+            palette_open: false,
+            palette_category: PaletteCategory::Entrada,
+            palette_query: String::new(),
+            palette_results: Vec::new(),
+            node_inspector: None,
+            inspector_text_focus: false,
+            target_fps: 0,
+            recent_events: Vec::new(),
         }
     }
 

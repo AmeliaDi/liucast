@@ -8,6 +8,9 @@ license.workspace = true
 [dependencies]
 liucast-codec = { path = "../codec" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+liucast-log = { path = "../log" }
+
 [lib]
 name = "liucast_encoder"
 path = "src/lib.rs"

@@ -1,5 +1,5 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
@@ -7,28 +7,31 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(blood_skip_build)");
     println!("cargo:rerun-if-env-changed=BLOOD");
     println!("cargo:rerun-if-env-changed=LIOCAST_BLOOD_SKIP_BUILD");
+    println!("cargo:rerun-if-env-changed=LIB");
+    println!("cargo:rerun-if-env-changed=XWIN_CACHE_DIR");
     println!("cargo:rerun-if-changed=../../blood/probe/probe.blood");
     println!("cargo:rerun-if-changed=../../blood/probe/package.blood");
+    println!("cargo:rerun-if-changed=../../blood/probe-win/probe.blood");
+    println!("cargo:rerun-if-changed=../../blood/probe-win/package.blood");
 
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
-    let blood_package = manifest_dir.join("../../blood/probe");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let target = env::var("TARGET").expect("TARGET");
     let host = env::var("HOST").expect("HOST");
     let cross = target != host;
+    let windows = target.contains("windows");
 
     let skip_build = blood_skip_requested();
 
     if skip_build {
         // LIOCAST_BLOOD_SKIP_BUILD is the single cross-compilation escape hatch.
         // Linux targets get an explicit stub when the Blood compiler/linker is
-        // unavailable. Windows keeps compiling its dynamic loader, but the Blood
-        // DLL itself cannot be linked until Blood has native Windows linking and
-        // can resolve the Rust host-callback import (liucast_host_emit).
-        if target.contains("windows") {
+        // unavailable. Windows keeps compiling its dynamic loader; without the
+        // flag the DLL is built with the `blood/probe-win` import-free export.
+        if windows {
             println!("cargo:rustc-cfg=blood_skip_build");
             println!(
-                "cargo:warning=Blood DLL build skipped for Windows; only the optional dynamic loader is compiled. liucast probe will report Blood unavailable at runtime until native DLL linking is available"
+                "cargo:warning=Blood DLL build skipped for Windows; only the optional dynamic loader is compiled. liucast probe will report Blood unavailable at runtime unless liucast_blood_probe.dll is built separately"
             );
         } else {
             println!("cargo:rustc-cfg=blood_stub");
@@ -40,30 +43,34 @@ fn main() {
         return;
     }
 
-    let (blood_target, emit, entry, library_name) = match target.as_str() {
+    let (blood_target, emit, entry, library_name, package_dir) = match target.as_str() {
         "x86_64-unknown-linux-gnu" => (
             "linux-x64",
             "staticlib",
             "liucast_blood_probe.probe",
             "libliucast_blood_probe.a",
+            manifest_dir.join("../../blood/probe"),
         ),
         "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl" => (
             "linux-arm64",
             "staticlib",
             "liucast_blood_probe.probe",
             "libliucast_blood_probe.a",
+            manifest_dir.join("../../blood/probe"),
         ),
         "x86_64-pc-windows-msvc" => (
             "windows-x64",
             "cdylib",
-            "liucast_blood_probe.probe_pure",
+            "liucast_blood_probe_win.probe_pure",
             "liucast_blood_probe.dll",
+            manifest_dir.join("../../blood/probe-win"),
         ),
         "aarch64-pc-windows-msvc" => (
             "windows-arm64",
             "cdylib",
-            "liucast_blood_probe.probe_pure",
+            "liucast_blood_probe_win.probe_pure",
             "liucast_blood_probe.dll",
+            manifest_dir.join("../../blood/probe-win"),
         ),
         other => {
             if cross {
@@ -76,11 +83,9 @@ fn main() {
         }
     };
 
-    let library = out_dir.join(library_name);
-    let header = out_dir.join("liucast_blood_probe.h");
-    let blood = blood_binary();
-    let status = Command::new(&blood)
-        .current_dir(&blood_package)
+    let mut command = Command::new(blood_binary());
+    command
+        .current_dir(&package_dir)
         .arg("build")
         .arg(entry)
         .arg("--target")
@@ -88,11 +93,30 @@ fn main() {
         .arg("--emit")
         .arg(emit)
         .arg("--emit-header")
-        .arg(&header)
-        .arg("-o")
-        .arg(&library)
+        .arg(out_dir.join("liucast_blood_probe.h"));
+
+    if windows {
+        // `blood build --target windows-*` drives lld-link, which resolves the
+        // MSVC/UCRT import libraries from `LIB`. In a cross build we borrow the
+        // libraries unpacked by cargo-xwin; on a native Windows host a pre-set
+        // `LIB` (Developer Command Prompt) is respected as-is.
+        if let Some(lib_path) = windows_link_lib_path(&target) {
+            command.env("LIB", lib_path);
+        } else {
+            println!(
+                "cargo:warning=Blood DLL build skipped for {target}: no MSVC import libraries (LIB) or cargo-xwin cache found. Install cargo-xwin or run from a Visual Studio developer prompt"
+            );
+            println!("cargo:rustc-cfg=blood_skip_build");
+            println!("cargo:rustc-env=LIOCAST_BLOOD_LIBRARY=");
+            return;
+        }
+    }
+
+    let library = out_dir.join(library_name);
+    command.arg("-o").arg(&library);
+    let status = command
         .status()
-        .unwrap_or_else(|error| panic!("failed to run {}: {error}", blood.display()));
+        .unwrap_or_else(|error| panic!("failed to run blood: {error}"));
 
     if !status.success() {
         panic!("Blood runtime build failed for {target} with {status}");
@@ -105,7 +129,71 @@ fn main() {
     if emit == "staticlib" {
         println!("cargo:rustc-link-search=native={}", out_dir.display());
         println!("cargo:rustc-link-lib=static=liucast_blood_probe");
+    } else {
+        // Place the DLL next to the built executable (`target/<triple>/<profile>`)
+        // so `liucast.exe` finds it through `current_exe().parent()`.
+        if let Some(profile_dir) = profile_directory(&out_dir) {
+            let destination = profile_dir.join(library_name);
+            if let Err(error) = std::fs::copy(&library, &destination) {
+                println!(
+                    "cargo:warning=could not copy {library_name} to {}: {error}",
+                    destination.display()
+                );
+            }
+        }
     }
+}
+
+/// Returns the `;`-separated MSVC/UCRT import library directories for a
+/// Windows target, preferring `LIB` from the environment and falling back to
+/// the cargo-xwin cache (`XWIN_CACHE_DIR`, `XDG_CACHE_HOME` or `~/.cache`).
+fn windows_link_lib_path(target: &str) -> Option<String> {
+    if let Some(existing) = env::var_os("LIB").filter(|value| !value.is_empty()) {
+        return Some(existing.to_string_lossy().into_owned());
+    }
+    let arch = if target.starts_with("aarch64") {
+        "aarch64"
+    } else {
+        "x86_64"
+    };
+    let cache_roots: Vec<PathBuf> = [
+        env::var_os("XWIN_CACHE_DIR").map(PathBuf::from),
+        env::var_os("XDG_CACHE_HOME").map(|base| PathBuf::from(base).join("cargo-xwin")),
+        env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache/cargo-xwin")),
+        env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("cargo-xwin")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for root in cache_roots {
+        let xwin = root.join("xwin");
+        let candidates = [
+            xwin.join("crt/lib").join(arch),
+            xwin.join("sdk/lib/um").join(arch),
+            xwin.join("sdk/lib/ucrt").join(arch),
+        ];
+        if candidates.iter().all(|path| path.is_dir()) {
+            return Some(
+                candidates
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(";"),
+            );
+        }
+    }
+    None
+}
+
+/// `OUT_DIR` is `<target>/<profile>/build/<pkg>/<hash>/out`; walking four
+/// levels up yields `<target>/<profile>`.
+fn profile_directory(out_dir: &Path) -> Option<PathBuf> {
+    out_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
 }
 
 fn blood_skip_requested() -> bool {

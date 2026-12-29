@@ -453,6 +453,14 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
 
     let store = SystemSecretStore::new(options.keyring_service.clone());
     let credential = load_platform_credential(&store, options.platform);
+    liucast_log::info!(
+        "app::preflight",
+        "platform={} keyring={} ingest={} credential={}",
+        options.platform.name(),
+        options.keyring_service,
+        options.ingest_url,
+        liucast_log::secret_presence(credential.as_ref().ok().map(String::as_str))
+    );
     let credential_check = credential
         .as_ref()
         .map(|_| credential_detail(options.platform, &options.keyring_service))
@@ -492,16 +500,22 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
     let mut failed = 0;
     for (name, result) in &checks {
         match result {
-            Ok(detail) => println!("preflight/{name}: ok — {detail}"),
+            Ok(detail) => {
+                liucast_log::info!("app::preflight", "check {name}: ok ({detail})");
+                println!("preflight/{name}: ok — {detail}")
+            }
             Err(detail) => {
+                liucast_log::warn!("app::preflight", "check {name}: error ({detail})");
                 failed += 1;
                 println!("preflight/{name}: error — {detail}");
             }
         }
     }
     if failed > 0 {
+        liucast_log::error!("app::preflight", "preflight failed ({failed} check(s))");
         return Err(format!("preflight failed ({failed} check(s))"));
     }
+    liucast_log::info!("app::preflight", "preflight ok");
     println!("preflight: ok");
     Ok(())
 }

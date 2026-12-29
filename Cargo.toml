@@ -13,6 +13,7 @@ members = [
     "crates/container",
     "crates/encoder",
     "crates/capture",
+    "crates/audio",
     "crates/stream",
     "crates/transport",
     "crates/auth",
@@ -24,13 +25,16 @@ members = [
     "crates/replay",
     "crates/ui-core",
     "crates/ui",
+    "crates/video",
     "crates/app",
     "crates/xtask",
+    "crates/log",
+    "crates/graph",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 publish = false
 license = "GPL-3.0-only"

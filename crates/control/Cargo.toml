@@ -11,6 +11,7 @@ liucast-codec = { path = "../codec" }
 liucast-container = { path = "../container" }
 liucast-core = { path = "../core" }
 liucast-encoder = { path = "../encoder" }
+liucast-graph = { path = "../graph" }
 liucast-hw-probe = { path = "../hw-probe" }
 liucast-stream = { path = "../stream" }
 liucast-transport = { path = "../transport" }

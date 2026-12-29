@@ -1,6 +1,8 @@
 pub mod tls;
+pub mod ws;
 
 pub use tls::{SystemTls, TlsTransport};
+pub use ws::{WebSocketClient, WsRead};
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -15,6 +17,9 @@ pub enum NetError {
     Tls(String),
     Unsupported(&'static str),
     Closed,
+    /// A socket read/write exceeded its configured timeout. Callers poll and
+    /// retry without treating this as a connection failure.
+    Timeout,
 }
 
 impl fmt::Display for NetError {
@@ -25,6 +30,7 @@ impl fmt::Display for NetError {
             Self::Tls(message) => write!(f, "TLS error: {message}"),
             Self::Unsupported(feature) => write!(f, "unsupported: {feature}"),
             Self::Closed => write!(f, "connection closed"),
+            Self::Timeout => write!(f, "network timeout"),
         }
     }
 }
@@ -35,6 +41,13 @@ pub trait Transport: Send {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, NetError>;
     fn write_all(&mut self, buffer: &[u8]) -> Result<(), NetError>;
     fn flush(&mut self) -> Result<(), NetError>;
+
+    /// Configures the read timeout. `None` blocks indefinitely. Transports
+    /// without timers (in-memory tests) accept the call as a no-op.
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> Result<(), NetError> {
+        let _ = timeout;
+        Ok(())
+    }
 }
 
 pub struct TcpTransport {
@@ -74,27 +87,34 @@ impl TcpTransport {
     pub fn into_inner(self) -> TcpStream {
         self.stream
     }
+
+    fn map_io(error: std::io::Error) -> NetError {
+        // Unix reports a read timeout as `WouldBlock`; Windows reports
+        // `TimedOut`. Both mean "no data yet", never a dead socket.
+        match error.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => NetError::Timeout,
+            _ => NetError::Io(error.to_string()),
+        }
+    }
 }
 
 impl Transport for TcpTransport {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, NetError> {
-        self.stream
-            .read(buffer)
-            .map_err(|error| NetError::Io(error.to_string()))
+        self.stream.read(buffer).map_err(Self::map_io)
     }
 
     fn write_all(&mut self, buffer: &[u8]) -> Result<(), NetError> {
-        self.stream
-            .write_all(buffer)
-            .map_err(|error| NetError::Io(error.to_string()))
+        self.stream.write_all(buffer).map_err(Self::map_io)
     }
 
     // TODO(opt-hw): one syscall per flush is acceptable for control traffic; use
     // vectored/batched output for media packets if profiling shows syscall cost.
     fn flush(&mut self) -> Result<(), NetError> {
-        self.stream
-            .flush()
-            .map_err(|error| NetError::Io(error.to_string()))
+        self.stream.flush().map_err(Self::map_io)
+    }
+
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> Result<(), NetError> {
+        self.stream.set_read_timeout(timeout).map_err(Self::map_io)
     }
 }
 
@@ -157,6 +177,10 @@ impl<T: Transport + ?Sized> Transport for Box<T> {
 
     fn flush(&mut self) -> Result<(), NetError> {
         (**self).flush()
+    }
+
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> Result<(), NetError> {
+        (**self).set_read_timeout(timeout)
     }
 }
 

@@ -1,5 +1,7 @@
-//! Twitch: OAuth + RTMP/RTMPS module. The connector is real and the RTMP
-//! transport is live; chat and a real publish are not validated yet.
+//! Twitch: OAuth + RTMP/RTMPS module and live chat over IRC (WSS/TLS 1.3 or
+//! raw TLS). The connector is real, the RTMP transport is live, and chat
+//! parsing is covered by simulated-server tests; a real publish is not
+//! validated yet.
 
 use liucast_platform::PlatformKind;
 
@@ -8,7 +10,7 @@ use super::{social_platform_status, UiModuleKind, UiModuleStatus};
 pub fn status() -> UiModuleStatus {
     let (state, detail) = social_platform_status(
         PlatformKind::Twitch,
-        "OAuth and RTMP/RTMPS module; chat and real publish are not validated",
+        "OAuth + RTMP/RTMPS + IRC chat (WSS/TLS 1.3; simulated tests only); real publish not validated",
     );
     UiModuleStatus {
         kind: UiModuleKind::Twitch,

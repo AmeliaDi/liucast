@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -51,18 +53,28 @@ enum ShaBackend {
 }
 
 fn sha256_backend() -> ShaBackend {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("sha")
         && std::arch::is_x86_feature_detected!("ssse3")
         && std::arch::is_x86_feature_detected!("sse4.1")
     {
+        log_backend_once(&LOGGED, "x86_64 sha+ssse3+sse4.1");
         return ShaBackend::Hardware;
     }
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("sha2") {
+        log_backend_once(&LOGGED, "aarch64 sha2");
         return ShaBackend::Hardware;
     }
+    log_backend_once(&LOGGED, "portable");
     ShaBackend::Portable
+}
+
+fn log_backend_once(logged: &AtomicBool, backend: &str) {
+    if !logged.swap(true, Ordering::Relaxed) {
+        liucast_log::info!("net::tls::crypto", "sha256 backend={backend}");
+    }
 }
 
 fn sha256_compress_portable(state: &mut [u32; 8], chunk: &[u8]) {

@@ -4,6 +4,7 @@ use std::ffi::c_char;
 use std::ffi::CStr;
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -45,7 +46,10 @@ struct BloodThreadGuard;
 impl BloodThreadGuard {
     fn new() -> Self {
         if let Ok(runtime) = global_runtime() {
-            let _ = runtime.thread_enter();
+            let status = runtime.thread_enter();
+            if !THREAD_GUARD_LOGGED.swap(true, Ordering::Relaxed) {
+                liucast_log::debug!("blood::ffi", "blood_thread_enter status={status}");
+            }
         }
         Self
     }
@@ -55,6 +59,7 @@ impl Drop for BloodThreadGuard {
     fn drop(&mut self) {
         if let Ok(runtime) = global_runtime() {
             runtime.thread_leave();
+            liucast_log::trace!("blood::ffi", "blood_thread_leave");
         }
     }
 }
@@ -68,6 +73,12 @@ impl Drop for BloodThreadGuard {
 /// unwinds into Blood.
 #[no_mangle]
 pub unsafe extern "C" fn liucast_host_emit(data: *const u8, len: usize) {
+    liucast_log::trace!(
+        "blood::ffi",
+        "liucast_host_emit entry data={} len={}",
+        if data.is_null() { "null" } else { "non-null" },
+        len
+    );
     let _ = std::panic::catch_unwind(|| {
         let bytes = if len == 0 {
             &[]
@@ -83,6 +94,7 @@ pub unsafe extern "C" fn liucast_host_emit(data: *const u8, len: usize) {
             state.bytes.clear();
             state.bytes.extend_from_slice(bytes);
         });
+        liucast_log::trace!("blood::ffi", "liucast_host_emit stored len={len}");
     });
 }
 
@@ -99,9 +111,18 @@ pub struct BloodRuntime {
 
 impl BloodRuntime {
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, BloodError> {
+        liucast_log::debug!(
+            "blood::ffi",
+            "load_from_path path={} abi=slice-v1",
+            path.as_ref().display()
+        );
         #[cfg(blood_stub)]
         {
             let _ = path;
+            liucast_log::warn!(
+                "blood::ffi",
+                "load_from_path: blood_stub build, runtime unavailable"
+            );
             Err(BloodError::Unavailable(
                 "Blood was not built for this target; rerun without LIOCAST_BLOOD_SKIP_BUILD"
                     .into(),
@@ -109,13 +130,14 @@ impl BloodRuntime {
         }
         #[cfg(all(not(blood_stub), target_os = "windows"))]
         {
-            Ok(Self {
-                library: windows::WindowsLibrary::open(path.as_ref())?,
-            })
+            let library = windows::WindowsLibrary::open(path.as_ref())?;
+            liucast_log::info!("blood::ffi", "Blood DLL loaded");
+            Ok(Self { library })
         }
         #[cfg(all(not(blood_stub), not(target_os = "windows")))]
         {
             let _ = path;
+            liucast_log::info!("blood::ffi", "Blood static library linked (slice ABI)");
             Ok(Self { _private: () })
         }
     }
@@ -123,16 +145,25 @@ impl BloodRuntime {
     pub fn load_default() -> Result<Self, BloodError> {
         #[cfg(target_os = "windows")]
         {
+            // Resolution order: runtime `LIOCAST_BLOOD_LIBRARY`, a DLL shipped
+            // next to the executable (self-contained copy), then the build-time
+            // path (useful while running out of target/<triple>/<profile>).
+            if let Some(path) =
+                std::env::var_os("LIOCAST_BLOOD_LIBRARY").filter(|path| !path.is_empty())
+            {
+                return Self::load_from_path(std::path::PathBuf::from(path));
+            }
+            let sibling = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("liucast_blood_probe.dll")));
+            if let Some(path) = sibling.filter(|path| path.is_file()) {
+                return Self::load_from_path(path);
+            }
             let from_env = option_env!("LIOCAST_BLOOD_LIBRARY")
                 .filter(|path| !path.is_empty())
                 .map(std::path::PathBuf::from);
-            let path = from_env
-                .or_else(|| {
-                    std::env::current_exe()
-                        .ok()
-                        .and_then(|exe| exe.parent().map(|dir| dir.join("liucast_blood_probe.dll")))
-                })
-                .unwrap_or_else(|| std::path::PathBuf::from("liucast_blood_probe.dll"));
+            let path =
+                from_env.unwrap_or_else(|| std::path::PathBuf::from("liucast_blood_probe.dll"));
             Self::load_from_path(path)
         }
         #[cfg(not(target_os = "windows"))]
@@ -151,6 +182,14 @@ impl BloodRuntime {
         capacity: usize,
     ) -> Result<Vec<u8>, BloodError> {
         BLOOD_THREAD.with(|_| {});
+        liucast_log::trace!(
+            "blood::ffi",
+            "probe_with_capacity entry input_len={} output_len={} input_ptr={} output_ptr={}",
+            input.len(),
+            capacity,
+            if input.is_empty() { "null" } else { "non-null" },
+            if capacity == 0 { "null" } else { "non-null" }
+        );
         let mut output = vec![0_u8; capacity];
         let input_ptr = if input.is_empty() {
             std::ptr::null()
@@ -165,10 +204,22 @@ impl BloodRuntime {
 
         let status = self.probe_raw(input_ptr, input.len(), output_ptr, output.len())?;
         let trap_code = self.trap_code();
+        liucast_log::trace!(
+            "blood::ffi",
+            "probe_with_capacity return status={status} trap_code={trap_code} input_len={} output_len={}",
+            input.len(),
+            output.len()
+        );
         if trap_code != 0 {
+            let message = self.trap_message();
+            liucast_log::error!(
+                "blood::ffi",
+                "Blood trap code={trap_code} message_len={}",
+                message.len()
+            );
             return Err(BloodError::BloodTrap {
                 code: trap_code,
-                message: self.trap_message(),
+                message,
             });
         }
         match status {
@@ -188,6 +239,7 @@ impl BloodRuntime {
         #[cfg(blood_stub)]
         {
             let _ = (input, input_len, output, output_len);
+            liucast_log::debug!("blood::ffi", "probe_raw: blood_stub build");
             Err(BloodError::Unavailable(
                 "Blood runtime was not built".into(),
             ))
@@ -299,6 +351,7 @@ unsafe extern "C" {
 }
 
 static RUNTIME: OnceLock<Result<BloodRuntime, BloodError>> = OnceLock::new();
+static THREAD_GUARD_LOGGED: AtomicBool = AtomicBool::new(false);
 
 pub fn load(path: impl AsRef<Path>) -> Result<(), BloodError> {
     let runtime = BloodRuntime::load_from_path(path)?;

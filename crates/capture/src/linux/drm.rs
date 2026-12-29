@@ -238,6 +238,15 @@ fn map_active_framebuffer(path: &Path) -> Result<MappedFramebuffer, String> {
             std::io::Error::last_os_error()
         ));
     }
+    liucast_log::debug!(
+        "capture::drm",
+        "{}: fbs={} crtcs={} connectors={} encoders={}",
+        path.display(),
+        resources.count_fbs,
+        resources.count_crtcs,
+        resources.count_connectors,
+        resources.count_encoders
+    );
     let mut errors = Vec::new();
     for &crtc_id in crtc_ids.iter().take(resources.count_crtcs as usize) {
         let mut crtc = zeroed_crtc();
@@ -337,6 +346,14 @@ fn map_active_framebuffer(path: &Path) -> Result<MappedFramebuffer, String> {
             ));
             continue;
         }
+        liucast_log::info!(
+            "capture::drm",
+            "{}: mapped framebuffer {}x{} fourcc=0x{:08x} stride={stride} bytes={map_len} format={format:?}",
+            path.display(),
+            fb.width,
+            fb.height,
+            fb.pixel_format
+        );
         return Ok(MappedFramebuffer {
             address: mapping as usize,
             length: map_len,
@@ -459,11 +476,28 @@ pub(crate) fn open_drm_kms_video(
             reason: "no /dev/dri/card* nodes found".into(),
         });
     }
+    liucast_log::debug!(
+        "capture::drm",
+        "DRM/KMS candidate cards: {:?}",
+        cards
+            .iter()
+            .map(|card| card.display().to_string())
+            .collect::<Vec<_>>()
+    );
     let mut errors = Vec::new();
     for card in cards {
         match map_active_framebuffer(&card) {
             Ok(mapped) => {
                 let fps = 30;
+                liucast_log::info!(
+                    "capture::drm",
+                    "DRM/KMS capture selected {} {}x{} {:?} stride={} fps={fps}",
+                    card.display(),
+                    mapped.width,
+                    mapped.height,
+                    mapped.format,
+                    mapped.stride
+                );
                 return Ok(Box::new(DrmKmsVideoSource {
                     address: mapped.address,
                     length: mapped.length,
@@ -477,9 +511,17 @@ pub(crate) fn open_drm_kms_video(
                     last_instant: None,
                 }));
             }
-            Err(error) => errors.push(error),
+            Err(error) => {
+                liucast_log::debug!("capture::drm", "{}: {error}", card.display());
+                errors.push(error);
+            }
         }
     }
+    liucast_log::warn!(
+        "capture::drm",
+        "DRM/KMS capture unavailable: {}",
+        errors.join("; ")
+    );
     Err(CaptureError::NotLive {
         backend: crate::CaptureBackendKind::DrmKms,
         reason: errors.join("; "),

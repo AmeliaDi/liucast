@@ -248,6 +248,7 @@ unsafe extern "C" fn state_changed_callback(
     // remains alive until the stream is destroyed.
     let context = unsafe { &*(data as *const CaptureContext) };
     if let Ok(mut state) = context.shared.queue.lock() {
+        let previous = state.state;
         state.state = new_state;
         if new_state == PW_STREAM_STATE_STREAMING {
             state.streaming = true;
@@ -262,8 +263,17 @@ unsafe extern "C" fn state_changed_callback(
                     .to_string_lossy()
                     .into_owned()
             };
+            liucast_log::error!(
+                "capture::pipewire",
+                "state_changed old={previous} new={new_state} error={detail}"
+            );
             state.error = Some(detail);
             state.closed = true;
+        } else {
+            liucast_log::debug!(
+                "capture::pipewire",
+                "state_changed old={previous} new={new_state}"
+            );
         }
         context.shared.ready.notify_all();
     }
@@ -299,6 +309,11 @@ unsafe extern "C" fn param_changed_callback(data: *mut c_void, id: u32, param: *
             } else {
                 state.format.fps
             };
+            liucast_log::info!(
+                "capture::pipewire",
+                "param_changed format width={width} height={height} spa_format={} fps={fps}",
+                parsed.format
+            );
             state.format = FormatState {
                 width,
                 height,
@@ -362,6 +377,11 @@ fn copy_pipewire_buffer(context: &CaptureContext, buffer: *mut PwBuffer) {
         (state.format, state.frame_index)
     };
     let Some(pixel_format) = format_to_pixel_format(format.format) else {
+        liucast_log::error!(
+            "capture::pipewire",
+            "unsupported negotiated spa_format={} (expected BGRx/RGBx)",
+            format.format
+        );
         context.shared.fail(format!(
             "PipeWire negotiated unsupported video format {} (expected BGRx/RGBx)",
             format.format
@@ -420,6 +440,7 @@ fn copy_pipewire_buffer(context: &CaptureContext, buffer: *mut PwBuffer) {
     // SAFETY: checked available >= copy_len bytes starting at data + offset.
     let bytes = unsafe { std::slice::from_raw_parts(data.data.cast::<u8>().add(offset), copy_len) };
     let data_copy = bytes.to_vec();
+    let data_len = data_copy.len();
     let instant = Instant::now();
     let frame = RawVideoFrame {
         width: format.width,
@@ -437,9 +458,25 @@ fn copy_pipewire_buffer(context: &CaptureContext, buffer: *mut PwBuffer) {
             return;
         }
         state.frame_index = state.frame_index.wrapping_add(1);
+        if frame_index == 0 {
+            liucast_log::info!(
+                "capture::pipewire",
+                "first frame {}x{} format={format:?} stride={stride} len={} chunk_size={} chunk_stride={}",
+                format.width,
+                format.height,
+                data_len,
+                chunk.size,
+                chunk.stride
+            );
+        }
         if state.frames.len() >= QUEUE_CAPACITY {
             state.frames.pop_front();
             state.dropped += 1;
+            liucast_log::warn!(
+                "capture::pipewire",
+                "queue full: dropped oldest frame (dropped_total={})",
+                state.dropped
+            );
         }
         state.frames.push_back(CapturedFrame { frame, instant });
         context.shared.ready.notify_one();
@@ -582,6 +619,10 @@ impl VideoCaptureSource for PipeWireVideoSource {
 
 impl Drop for PipeWireVideoSource {
     fn drop(&mut self) {
+        liucast_log::debug!(
+            "capture::pipewire",
+            "PipeWireVideoSource drop: stopping loop thread"
+        );
         if let Ok(mut state) = self.shared.queue.lock() {
             state.closed = true;
             state.frames.clear();
@@ -590,6 +631,7 @@ impl Drop for PipeWireVideoSource {
         self.loop_thread.stop();
         self.resources.take();
         let _ = &self.context;
+        liucast_log::debug!("capture::pipewire", "PipeWireVideoSource dropped");
     }
 }
 
@@ -599,7 +641,18 @@ pub(crate) fn open_pipewire_video(
     portal: Option<PortalSession>,
 ) -> Result<Box<dyn VideoCaptureSource>, CaptureError> {
     let mut portal_ref = portal;
-    let api = PipeWireApi::load().map_err(CaptureError::Backend)?;
+    liucast_log::info!(
+        "capture::pipewire",
+        "open_pipewire_video requested {}x{}@{} target={:?}",
+        settings.width,
+        settings.height,
+        settings.fps,
+        direct_target
+    );
+    let api = PipeWireApi::load().map_err(|error| {
+        liucast_log::error!("capture::pipewire", "libpipewire load failed: {error}");
+        CaptureError::Backend(error)
+    })?;
     // SAFETY: pw_init initializes process-global state; argc/argv pointers are
     // valid (argc=0 means no arguments are inspected).
     unsafe {
@@ -845,8 +898,10 @@ pub(crate) fn open_pipewire_video(
     let join = thread::Builder::new()
         .name("liucast-pipewire".into())
         .spawn(move || {
+            liucast_log::debug!("capture::pipewire", "main loop thread started");
             // SAFETY: main loop lives until LoopThread stop/join before destroy.
             let _ = unsafe { run(run_loop as *mut c_void) };
+            liucast_log::debug!("capture::pipewire", "main loop thread exiting");
         })
         .map_err(|error| CaptureError::Backend(format!("spawn PipeWire loop thread: {error}")))?;
     let loop_thread = LoopThread {
@@ -901,10 +956,12 @@ pub(crate) fn open_pipewire_video(
         last_instant: None,
     };
     if let Err(error) = wait_result {
+        liucast_log::error!("capture::pipewire", "stream did not start: {error}");
         // Drop stops the loop and destroys resources.
         drop(source);
         return Err(CaptureError::Backend(error));
     }
+    liucast_log::info!("capture::pipewire", "stream streaming");
     Ok(Box::new(source))
 }
 

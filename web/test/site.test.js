@@ -92,13 +92,13 @@ describe("readme del repositorio", () => {
       expect(existsSync(join(ROOT, "..", ref)), ref).toBe(true);
     }
     for (const file of [
-      "liucast_0.1.1_amd64.deb",
-      "liucast_0.1.1_arm64.deb",
-      "liucast_0.1.1_windows_x64.exe",
-      "liucast_0.1.1_windows_arm64.exe",
+      "liucast_0.2.0_amd64.deb",
+      "liucast_0.2.0_arm64.deb",
+      "liucast_0.2.0_windows_x64.exe",
+      "liucast_0.2.0_windows_arm64.exe",
       "SHA256SUMS.txt",
     ]) {
-      expect(readme).toContain(`releases/download/v0.1.1/${file}`);
+      expect(readme).toContain(`releases/download/v0.2.0/${file}`);
     }
     expect(readme).not.toContain("../HANDOFF_OPT.md");
     expect(readme).not.toMatch(/se conserva en `legacy\/`/);
@@ -123,7 +123,7 @@ describe("modelo de plataformas", () => {
     for (const platform of Object.values(PLATFORMS)) {
       for (const id of platform.downloads) {
         expect(DOWNLOADS[id]).toBeDefined();
-        expect(DOWNLOADS[id].url).toMatch(/^https:\/\/github\.com\/AmeliaDi\/liucast\/releases\/download\/v0\.1\.1\//);
+        expect(DOWNLOADS[id].url).toMatch(/^https:\/\/github\.com\/AmeliaDi\/liucast\/releases\/download\/v0\.2\.0\//);
       }
     }
   });
@@ -133,14 +133,14 @@ describe("descargas", () => {
   test("el sitio enlaza los cuatro paquetes del release y sus checksums", async () => {
     const { DOWNLOADS } = await import("../app.js");
     const expected = [
-      "liucast_0.1.1_amd64.deb",
-      "liucast_0.1.1_arm64.deb",
-      "liucast_0.1.1_windows_x64.exe",
-      "liucast_0.1.1_windows_arm64.exe",
+      "liucast_0.2.0_amd64.deb",
+      "liucast_0.2.0_arm64.deb",
+      "liucast_0.2.0_windows_x64.exe",
+      "liucast_0.2.0_windows_arm64.exe",
       "SHA256SUMS.txt",
     ];
     for (const file of expected) {
-      expect(html).toContain(`releases/download/v0.1.1/${file}`);
+      expect(html).toContain(`releases/download/v0.2.0/${file}`);
       expect(html).toContain(`download="${file}"`);
     }
     for (const item of Object.values(DOWNLOADS)) {

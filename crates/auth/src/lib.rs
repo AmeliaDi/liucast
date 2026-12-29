@@ -662,6 +662,42 @@ pub mod http {
         }
     }
 
+    /// Read-only GET over an injected transport (loopback contract tests).
+    /// HTTPS is rejected because an injected transport cannot prove TLS use.
+    pub fn get<T: Transport>(
+        transport: &mut T,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<HttpResponse, AuthError> {
+        let url = HttpUrl::parse(url)?;
+        if url.https {
+            return Err(AuthError::TlsUnavailable);
+        }
+        require_loopback(&url)?;
+        send_request_on(transport, &url, "GET", headers, None, false)
+    }
+
+    /// GET with a transport chosen from the URL scheme. HTTPS always uses the
+    /// fail-closed TLS 1.3 client; plaintext HTTP is accepted only for loopback.
+    pub fn get_system(
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<HttpResponse, AuthError> {
+        let url = HttpUrl::parse(url)?;
+        if url.https {
+            let mut transport = SystemTls::new()
+                .connect(&url.host, url.port, timeout)
+                .map_err(map_net_error)?;
+            send_request_on(&mut transport, &url, "GET", headers, None, true)
+        } else {
+            require_loopback(&url)?;
+            let mut transport =
+                TcpTransport::connect(&url.host, url.port, timeout).map_err(map_net_error)?;
+            send_request_on(&mut transport, &url, "GET", headers, None, false)
+        }
+    }
+
     pub(super) fn validate_system_url(url: &str) -> Result<(), AuthError> {
         let url = HttpUrl::parse(url)?;
         if !url.https {
@@ -692,6 +728,7 @@ pub mod http {
             NetError::Tls(message) => AuthError::Tls(message),
             NetError::Unsupported(feature) => AuthError::Unsupported(feature),
             NetError::Closed => AuthError::Io("connection closed".into()),
+            NetError::Timeout => AuthError::Io("network timeout".into()),
         }
     }
 
@@ -702,18 +739,38 @@ pub mod http {
         body: &str,
         authenticated_https: bool,
     ) -> Result<HttpResponse, AuthError> {
+        send_request_on(
+            transport,
+            url,
+            "POST",
+            headers,
+            Some(body),
+            authenticated_https,
+        )
+    }
+
+    fn send_request_on<T: Transport>(
+        transport: &mut T,
+        url: &HttpUrl,
+        method: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+        authenticated_https: bool,
+    ) -> Result<HttpResponse, AuthError> {
         if url.https && !authenticated_https {
             return Err(AuthError::TlsUnavailable);
         }
+        let body = body.unwrap_or("");
         if body.len() > MAX_REQUEST_BODY {
             return Err(AuthError::Http("OAuth form body exceeds 64 KiB".into()));
         }
         let host_header = url.host_header();
-        let mut request = format!(
-            "POST {} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n",
-            url.path,
-            body.len()
-        );
+        let mut request = format!("{method} {} HTTP/1.1\r\nHost: {host_header}\r\n", url.path);
+        if method == "POST" {
+            request.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
+            request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        request.push_str("Connection: close\r\n");
         for (name, value) in headers {
             if !valid_header_name(name)
                 || value
@@ -1185,6 +1242,49 @@ pub mod http {
             assert!(parse_chunked_body(b"4\r\nWiki").unwrap().is_none());
             assert!(parse_chunked_body(b"0\r\n\r\ntrailing").is_err());
             assert!(parse_chunked_body(b"1;x=y\r\na\r\n0\r\n\r\n").is_err());
+        }
+
+        #[test]
+        fn get_sends_a_read_only_request_and_parses_json() {
+            let body = r#"{"items":[]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let mut transport = liucast_net::MemoryTransport::new(response.into_bytes());
+            let parsed = get(
+                &mut transport,
+                "http://localhost/liveChat/messages?liveChatId=abc&maxResults=200",
+                &[("Authorization", "Bearer token")],
+            )
+            .unwrap();
+            assert_eq!(parsed.status, 200);
+            assert_eq!(parsed.body, body.as_bytes());
+            let written = String::from_utf8(transport.written().to_vec()).unwrap();
+            assert!(written
+                .starts_with("GET /liveChat/messages?liveChatId=abc&maxResults=200 HTTP/1.1\r\n"));
+            assert!(written.contains("Authorization: Bearer token\r\n"));
+            assert!(!written.contains("Content-Length"));
+        }
+
+        #[test]
+        fn get_rejects_https_on_injected_transport_and_non_loopback_http() {
+            let mut transport = liucast_net::MemoryTransport::default();
+            assert!(matches!(
+                get(
+                    &mut transport,
+                    "https://youtube.googleapis.com/youtube/v3/liveChat/messages",
+                    &[]
+                ),
+                Err(AuthError::TlsUnavailable)
+            ));
+            assert!(transport.written().is_empty());
+            let mut transport = liucast_net::MemoryTransport::default();
+            assert!(matches!(
+                get(&mut transport, "http://example.com/messages", &[]),
+                Err(AuthError::InvalidConfig(_))
+            ));
         }
     }
 }

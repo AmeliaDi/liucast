@@ -1,4 +1,5 @@
 mod package;
+mod windows_dll;
 
 use std::env;
 use std::ffi::OsString;
@@ -27,6 +28,7 @@ fn main() -> ExitCode {
         [command] if command == "matrix" => matrix(false),
         [command, option] if command == "matrix" && option == "--allow-missing" => matrix(true),
         [command, rest @ ..] if command == "package" => package::command(rest),
+        [command, rest @ ..] if command == "windows-dll" => windows_dll::command(rest),
         [command] => Err(format!("unknown command `{command}`; run `xtask help`")),
         _ => Err("too many arguments; run `xtask help`".into()),
     };
@@ -50,7 +52,9 @@ Usage:\n\
   cargo run -p xtask -- matrix --allow-missing\n\
                                              Skip targets whose Rust std is absent\n\
   cargo run -p xtask -- package [--output DIR]\n\
-                                             Build and write deterministic release artifacts\n"
+                                             Build and write deterministic release artifacts\n\
+  cargo run -p xtask -- windows-dll [--target TRIPLE] [--release] [--no-build]\n\
+                                             Build and validate the Windows Blood DLL (PE exports)\n"
     );
 }
 
@@ -84,7 +88,7 @@ fn verify() -> Result<(), String> {
     )?;
 
     let blood = blood_binary()?;
-    for package in ["blood/probe", "blood/core"] {
+    for package in ["blood/probe", "blood/probe-win", "blood/core"] {
         let directory = root.join(package);
         for command in ["check", "test", "lint"] {
             run_path(&blood, [OsString::from(command)], &directory, &[])?;

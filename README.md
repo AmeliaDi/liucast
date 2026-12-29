@@ -16,44 +16,80 @@ workspace. El sitio promocional vive en `web/` y se publica en Vercel con
 
 ## Descargas
 
-Binarios del release [v0.1.1](https://github.com/AmeliaDi/liucast/releases/tag/v0.1.1),
+Binarios del release [v0.2.0](https://github.com/AmeliaDi/liucast/releases/tag/v0.2.0),
 compilados desde este mismo repositorio. Cada artefacto se verifica con su
-SHA-256 publicado en [`SHA256SUMS.txt`](https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/SHA256SUMS.txt).
+SHA-256 publicado en [`SHA256SUMS.txt`](https://github.com/AmeliaDi/liucast/releases/download/v0.2.0/SHA256SUMS.txt).
+Cambios por versión en [`CHANGELOG.md`](CHANGELOG.md).
 
 | Plataforma | Paquete | Notas |
 |---|---|---|
-| Linux x86_64 | [`liucast_0.1.1_amd64.deb`](https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/liucast_0.1.1_amd64.deb) | glibc ≥ 2.34, runtime Blood real enlazado |
-| Linux ARM64 | [`liucast_0.1.1_arm64.deb`](https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/liucast_0.1.1_arm64.deb) | Binario estático musl con runtime Blood |
-| Windows x86_64 | [`liucast_0.1.1_windows_x64.exe`](https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/liucast_0.1.1_windows_x64.exe) | MSVC (cargo-xwin); DLL de Blood omitida en compilación cruzada |
-| Windows ARM64 | [`liucast_0.1.1_windows_arm64.exe`](https://github.com/AmeliaDi/liucast/releases/download/v0.1.1/liucast_0.1.1_windows_arm64.exe) | MSVC (cargo-xwin); DLL de Blood omitida en compilación cruzada |
+| Linux x86_64 | [`liucast_0.2.0_amd64.deb`](https://github.com/AmeliaDi/liucast/releases/download/v0.2.0/liucast_0.2.0_amd64.deb) | glibc ≥ 2.34, runtime Blood real enlazado |
+| Linux ARM64 | [`liucast_0.2.0_arm64.deb`](https://github.com/AmeliaDi/liucast/releases/download/v0.2.0/liucast_0.2.0_arm64.deb) | Binario estático musl con runtime Blood |
+| Windows x86_64 | [`liucast_0.2.0_windows_x64.exe`](https://github.com/AmeliaDi/liucast/releases/download/v0.2.0/liucast_0.2.0_windows_x64.exe) | MSVC (cargo-xwin); la DLL de Blood (`liucast_blood_probe.dll`, x64/ARM64) se compila y copia junto al `.exe` cuando hay librerías MSVC (cargo-xwin o `LIB`) |
+| Windows ARM64 | [`liucast_0.2.0_windows_arm64.exe`](https://github.com/AmeliaDi/liucast/releases/download/v0.2.0/liucast_0.2.0_windows_arm64.exe) | MSVC (cargo-xwin); la DLL de Blood (`liucast_blood_probe.dll`, x64/ARM64) se compila y copia junto al `.exe` cuando hay librerías MSVC (cargo-xwin o `LIB`) |
 
 ## Rutas funcionales end-to-end
 
 - **Codecs y bitstream:** generación de H.264 SPS/PPS/avcC, H.265 VPS/SPS/PPS/hvcC,
   AV1 sequence header/av1C, VP9 vpcC, AAC-LC ASC/ADTS, OpusHead/OpusTags y FLAC
   STREAMINFO. Conversión Annex-B ↔ length-prefixed y paquetes con PTS/DTS.
+  **AAC-LC interno funcional (`liucast-codec`):** encoder propio `no_std` sin
+  dependencias (44.1/48 kHz, mono/estéreo, CBR 16–320 kbps, ADTS + ASC) con
+  fixtures bit-exactos en `crates/codec/fixtures/aac_*.adts.hex`. Limitaciones
+  conocidas: un `global_gain`/factor de escala por canal, sin modelo
+  psicoacústico, sin M/S y sólo bloques largos (el ruido blanco reconstruye con
+  SNR bajo; el material tonal sale bien). **Opus** es sólo contrato
+  (`OpusEncoderConfig`/TOC + `OpusHead`/`OpusTags`); no hay encoder CELT/SILK.
 - **Contenedores:** MKV con H.264/H.265/AV1/VP9 + AAC/Opus/FLAC/PCM; FLV con
   H.264/AAC para RTMP; fMP4 fragmentado con init segment, `moof`/`mdat`,
-  H.264/H.265/AV1/VP9 + AAC/Opus/FLAC/PCM.
+  H.264/H.265/AV1/VP9 + AAC/Opus/FLAC/PCM. MKV y fMP4 escriben de forma
+  incremental (flush por bloque/fragmento) y toleran cortes bruscos; los
+  parsers internos aceptan archivos truncados.
+- **Fuzzing de parsers:** `liucast-mkv`, `liucast-container` (fMP4),
+  `liucast-rtmp` (AMF0, chunk, URL) y `liucast-net` (TLS 1.3: records,
+  handshake, AES-GCM, DER, curvas, RSA, X.509) incluyen corpus deterministas de
+  entradas malformadas en sus tests (LCG propio, sin `cargo-fuzz`).
+  Correcciones asociadas: `trun` acotado por bytes restantes, profundidad AMF0
+  máxima 32 y `chunk_size` máximo 16 MiB.
 - **Software de referencia:** captura sintética RGBA/PCM, codificador software
-  RAW/PCM, mezclador de audio y grabación a MKV. Es una ruta real y verificable,
-  pero no comprime vídeo ni audio.
-- **VA-API H.264 en Linux:** sesión real sobre `renderD*` AMD/amdgpu mediante
-  carga dinámica de `libva`/`libva-drm`, superficies NV12, CBR, 30/60 FPS e
-  intervalo de keyframes. `liucast vaapi-smoke` codifica 60–120 frames reales a
-  MKV y valida avcC, NAL y bloques. En el host se probaron `1002:73ff` y
-  `1002:1681`.
+  RAW/PCM + **AAC-LC real** (`AudioCodec::AacLc` codifica PCM S16_LE a frames
+  ADTS), mezclador de audio y grabación a MKV/FLV/fMP4. La ruta RAW/PCM no
+  comprime vídeo; el audio AAC-LC sí se comprime de verdad.
+- **VA-API H.264 y H.265 en Linux:** sesión real sobre `renderD*` AMD/amdgpu
+  mediante carga dinámica de `libva`/`libva-drm`, superficies NV12, CBR,
+  30/60 FPS e intervalo de keyframes. `liucast vaapi-smoke --codec h264|hevc|av1`
+  codifica 60–120 frames reales a MKV y valida avcC/hvcC, NAL y bloques; el
+  HEVC emite VPS/SPS/PPS + IDR + TRAIL_R con RPS correcto y decodifica limpio en
+  FFmpeg. AV1 se detecta en el render node pero sin entrypoint de encode en la
+  AMD RX 6600M: `vaapi-smoke --codec av1` devuelve error honesto y no cae a
+  H.264. En el host se probaron `1002:73ff` y `1002:1681` con H.264 y H.265.
+  Tras un smoke correcto, `hw-probe` registra `smoke_verifications` y marca
+  `Verified` solo ese códec+perfil.
 - **Captura real Linux:** vídeo de escritorio por `xdg-desktop-portal` ScreenCast
   + PipeWire (`WaylandPortal`), con PipeWire directo a un nodo explícito y
   respaldo DRM/KMS sobre framebuffer lineal 8-bit. Audio por ALSA (`S16_LE`)
   conectado al `AudioMixer` interno. `liucast record-live` graba 10 s reales a
-  MKV con VA-API H.264 + PCM, sincroniza PTS/DTS en un timeline común y reporta
-  latencia, CPU/GPU y `drop_reasons` de `liucast-stream`.
+  MKV con VA-API H.264 + **AAC-LC por defecto** (`--audio-codec aac|pcm`,
+  `--audio-bitrate` 16–320 kbps), sincroniza PTS/DTS en un timeline común y
+  reporta latencia, CPU/GPU y `drop_reasons` de `liucast-stream`. Para pruebas
+  sin portal/ALSA acepta `--video-source synthetic --audio-capture synthetic`
+  (fuentes paced a 30 fps / 20 ms sobre reloj monotónico real).
+- **Grabación dual 16:9 + 9:16:** `record-live --dual-output PATH` abre una
+  segunda sesión VA-API H.264, compone cada frame al lienzo vertical con
+  `Compositor`, lo convierte a NV12 y lo codifica en su propio `MultiStream` +
+  `PacketRecorder` MKV. Ambas salidas tienen colas, métricas y validación A/V
+  independientes (`av_first_offset_ms`, `av_last_offset_ms`, `av_drift_ms`).
+  Reporta `rss_kb` y `vram_bytes` (start/peak/end), `elapsed_ms` y
+  `fps_effective`. **Medido:** 5 min continuos 1280x720@30 + 720x1280@30 con
+  0 drops, 0 resyncs y deriva A/V de -8 ms; a 1920x1080 + 1080x1920 el carril
+  vertical cae a ~21.7 fps por coste CPU de composición.
 - **TLS 1.3 mínimo fail-closed:** X25519, AES-128-GCM, SHA-256/HKDF, X.509 con
-  raíces del sistema Linux, hostname/SAN, vigencia, BasicConstraints/EKU y
-  firmas P-256/RSA. RTMPS y OAuth de producción usan TLS sin degradar a texto
-  plano; handshakes reales sin credenciales contra Twitch y Google pasan. En
-  Windows las raíces del sistema aún no están implementadas: falla cerrado.
+  raíces del sistema Linux (PEM) y de Windows (almacén `ROOT` vía `crypt32`
+  nativo), hostname/SAN, vigencia, BasicConstraints/EKU y firmas P-256/RSA.
+  RTMPS y OAuth de producción usan TLS sin degradar a texto plano; handshakes
+  reales sin credenciales contra Twitch y Google pasan. En Windows las raíces
+  del sistema ya se cargan desde `CertOpenStore(CERT_STORE_PROV_SYSTEM_W)`
+  (compilado en la matriz; sin ejecución nativa Windows).
 - **Multistreaming:** salidas independientes con lienzos 16:9 y 9:16, FPS,
   bitrates, colas acotadas, descarte por salida, workers, reconexión con backoff
   y métricas. Una salida lenta no bloquea a las demás. El video RAW/sintético
@@ -83,17 +119,26 @@ SHA-256 publicado en [`SHA256SUMS.txt`](https://github.com/AmeliaDi/liucast/rele
 
 ## Contratos, detección y límites reales
 
-- **Encoders comprimidos:** VA-API H.264 es `Live` en Linux cuando abre una
-  sesión real y pasa validación de NAL; no hay codificador H.264 software.
-  Vulkan Video, V4L2/M2M, NVENC, AMF, QSV, Media Foundation y DXGI se detectan
+- **Encoders comprimidos:** VA-API H.264 y H.265 son `Live` en Linux cuando
+  abren una sesión real y pasan validación de NAL; no hay codificador H.264/H.265
+  software. AV1 queda en contrato (sin encode entrypoint en el hardware probado).
+  El codificador software `Live` cubre RAW RGBA, PCM S16_LE y **AAC-LC**
+  (encoder interno), con `flush()` para el bloque parcial final. Opus/FLAC
+  siguen siendo contrato/headers sin encoder. Vulkan Video, V4L2/M2M, NVENC,
+  AMF, QSV, Media Foundation y DXGI se detectan
   mediante APIs nativas cuando existen, pero sus sesiones de codificación no
   están implementadas y se reportan como `Detected` o `Unavailable`.
 - **Captura nativa:** en Linux, `WaylandPortal`, `PipeWire`, `DrmKms` y `Alsa`
   son `Live` cuando el runtime y los permisos están presentes; `record-live`
-  usó portal + PipeWire y ALSA reales en el host. V4L2, DXGI Desktop Duplication,
-  WGC y WASAPI siguen siendo sondas `Detected` sin sesión. La importación
-  DMA-BUF zero-copy y la conversión SIMD están marcadas con `TODO(opt-hw)` en
-  captura y VA-API; hoy hay una copia CPU por frame y conversión escalar.
+  usó portal + PipeWire y ALSA reales en el host. En Windows, `DxgiDesktopDuplication`
+  (`dxgi.dll`+`d3d11.dll`, staging readback BGRA/RGBA) y `Wasapi`
+  (`mmdevapi.dll`+`ole32.dll`, shared-mode PCM S16_LE con conversión
+  `AUTOCONVERTPCM` y respaldo F32→S16; loopback si el dispositivo contiene
+  `loopback`) son `Live` (compilados en la matriz cross x64/ARM64, sin
+  ejecución nativa Windows). V4L2 y WGC siguen siendo sondas `Detected`/`Contrato`.
+  La importación DMA-BUF/zero-copy y la conversión SIMD están marcadas con
+  `TODO(opt-hw)` en captura y VA-API; hoy hay una copia CPU por frame y
+  conversión escalar.
 - **Transportes:** RTMPS usa TLS 1.3 fail-closed en Linux; `preflight` verifica
   el handshake real contra el endpoint `rtmps://` antes de emitir, pero no se
   validó un publish completo contra un ingest externo. SRT tiene codecs de
@@ -106,8 +151,8 @@ SHA-256 publicado en [`SHA256SUMS.txt`](https://github.com/AmeliaDi/liucast/rele
   destinos externos. Las salidas locales `File`/MKV no se bloquean.
 - **TLS:** el subconjunto mínimo acepta TLS 1.3, X25519 y AES-128-GCM-SHA256.
   Rechaza TLS 1.2, HelloRetryRequest, PSK/resumption, 0-RTT, grupos no X25519,
-  revocación online y raíces de sistema no Linux; siempre falla cerrado. No se
-  ha ejecutado un flujo OAuth completo con secretos reales.
+  revocación online y raíces de sistema fuera de Linux/Windows; siempre falla
+  cerrado. No se ha ejecutado un flujo OAuth completo con secretos reales.
 - **OAuth:** en Linux el exchange/refresh de producción usa
   `SystemOAuthClient` sobre TLS verificado y guarda tokens en el llavero;
   `auth-token` expone ese flujo. El contrato HTTP local sigue disponible para
@@ -119,17 +164,42 @@ SHA-256 publicado en [`SHA256SUMS.txt`](https://github.com/AmeliaDi/liucast/rele
   `Live`/`Contract`/`Unavailable`. `liucast-ui` ofrece el modelo headless y
   ventanas nativas mínimas X11 (`dlopen libX11.so.6`) y Win32 (user32/gdi32)
   con render software retro 960x540; sin display cae a headless de forma
-  segura. No hay edición con puntero ni renderer completo de widgets todavía.
+  segura. La ventana incluye pestañas `ESCENAS`/`CAPAS`/`AGREGAR` (CAPAS con
+  orden Z, visibilidad `O` y bloqueo `L`), arrastrar y redimensionar widgets
+  en el canvas con snap, previsualización `MOCK SI` (chat, alerta, donación,
+  métricas, texto, imagen y cámara) y modal `CFG` (título del widget por
+  teclado, tamaño, opacidad y zona segura; o ingest, formato 16:9/9:16 y
+  bitrate de la salida). `GRABAR`/`DETENER` (F5) graba MKV local en un hilo
+  aparte y `EMITIR` conecta las salidas `Live` activadas usando las claves del
+  llavero (RTMP real; los cuadros de vídeo todavía no se reenvían desde la
+  UI). Modo dual de vista (`RAPIDO`/`NODOS`, botones o `Tab`/`F6`): el modo
+  rápido dibuja canvas 16:9/9:16 y capas, y el modo `NODOS` dibuja el grafo de
+  `liucast-graph` (puertos tipados Video/Audio/Widget/Control, cables
+  ortogonales, subgrafos plegables `[-]`/`[+]`, preset `PRESET 1 MIN`,
+  arrastrar nodos y conectar puertos). Barra inferior dividida: mezclador
+  `MIC`/`SISTEMA` con mute a la izquierda y telemetría real a la derecha
+  (`CPU`/`GPU`/`ENC`/`FPS`/`DROPS`/`BITRATE`/salidas activas). Dithering Bayer
+  4x4 en la pasada de trama y estado de hardware al abrir la ventana.
+- **Chat de plataformas:** `liucast-platform` expone `twitch_chat` (IRCv3
+  sobre WSS/TLS 1.3 `irc-ws.chat.twitch.tv:443` o IRC crudo `6697`; `PRIVMSG`
+  → chat, `USERNOTICE` → alertas, `PING`/`PONG`, `RECONNECT` y
+  `msg_channel_suspended`), `youtube_chat` (`liveChatMessages.list` con
+  `Bearer`, `pollingIntervalMillis`, `nextPageToken`, `offlineAt` y backoff
+  403/429/5xx) y `tiktok_bridge` (servidor loopback no oficial con secreto
+  opcional). `liucast chat --platform twitch|youtube` imprime los eventos
+  (`[CHAT]`/`[ALERTA]`/`[DONACION]`). La UI pinta los últimos eventos reales
+  en los widgets `CHAT`/`ALERTA`/`DONAC`. Los protocolos se probaron contra
+  servidores simulados; no hubo sesión autenticada real en tests.
 - **Hardware/plataformas/widgets:** `hw-probe` detecta hardware real y caché;
   un perfil solo pasa a `Verified` tras una sesión de encode real con sus
   parámetros y NAL válidos. Los perfiles fallidos o no ejecutables permanecen
-  `ProbeFailed`/`Unverified`. No se ha validado una hora a 1080p60 ni deriva A/V.
-  TikTok requiere acceso aprobado. Los widgets son funcionales en headless; el
-  renderer visual nativo sigue pendiente.
-- **Criterios de producto:** 1080p60 durante una hora, deriva A/V prolongada y
-  pérdida de cuadros bajo carga sostenida no están verificados. La grabación real
-  de escritorio se verificó 10 s en el host (2560x1440@30, portal/PipeWire +
-  ALSA + VA-API + MKV), no en sesiones largas ni en otros compositores.
+  `ProbeFailed`/`Unverified`. TikTok requiere acceso aprobado. Los widgets son
+  funcionales en el renderer nativo y en headless.
+- **Criterios de producto:** la grabación dual se verificó 5 min continuos
+  (1280x720@30 + 720x1280@30, fuentes sintéticas) con 0 drops y deriva A/V de
+  -8 ms; la grabación real de escritorio se verificó 10 s (2560x1440@30,
+  portal/PipeWire + ALSA + VA-API + MKV). No se verificó 1 h ni 1080p60
+  sostenidos en hardware real, ni otros compositores/hardware.
 
 ## Ejecutar
 
@@ -145,6 +215,7 @@ cargo run -p liucast-app -- hw-probe --refresh --json
 cargo run -p liucast-app -- hw-probe --apply
 cargo run -p liucast-app -- platforms
 cargo run -p liucast-app -- platform validate --platform twitch --stream-key KEY
+cargo run -p liucast-app -- platform save-key --platform twitch --stream-key KEY
 cargo run -p liucast-app -- preflight --platform twitch \
   --ingest rtmps://id.twitch.tv:443/app --width 1920 --height 1080 --fps 60 \
   --bitrate 6000 --keyframe-interval 120
@@ -153,13 +224,27 @@ cargo run -p liucast-app -- widget mock --layout /tmp/liucast-layout.json
 cargo run -p liucast-app -- replay test --output /tmp/liucast-replay.mkv
 cargo run -p liucast-app -- self-test
 cargo run -p liucast-app -- ui --headless --mock
+cargo run -p liucast-app -- ui --headless --mock --duration-ms 60000
 cargo run -p liucast-app -- ui
 cargo run -p liucast-app -- auth-url --provider twitch --client-id CLIENT_ID
-```
 
-Grabación sintética con selección explícita:
+# Leer chat/alerta/donación en vivo de Twitch (IRC sobre WSS/TLS 1.3 o --raw-irc)
+# Sin --token usa el token OAuth guardado en el llavero por `auth-token`
+cargo run -p liucast-app -- chat --platform twitch --user BOT --channel CANAL
+cargo run -p liucast-app -- chat --platform twitch --user BOT --channel CANAL --dry-run
 
-```sh
+# Leer chat/alerta/donación de YouTube (liveChatMessages.list + Bearer)
+cargo run -p liucast-app -- chat --platform youtube --live-chat-id ID
+# TikTok: sin API oficial pública; requiere aprobación y el puente local no oficial
+cargo run -p liucast-app -- chat --platform tiktok
+
+# Grabación sintética con AAC-LC real (MKV con pista A_AAC, verificado con ffprobe)
+cargo run -p liucast-app -- record --synthetic \
+  --output /tmp/liucast-aac.mkv --container mkv \
+  --video-codec raw --audio-codec aac \
+  --width 64 --height 36 --fps 10 --duration-ms 2000
+
+# Grabación sintética con selección explícita (PCM passthrough)
 cargo run -p liucast-app -- record --synthetic \
   --output /tmp/liucast.mkv --container mkv \
   --video-codec raw --audio-codec pcm \
@@ -169,9 +254,31 @@ cargo run -p liucast-app -- record --synthetic \
 cargo run -p liucast-app -- vaapi-smoke \
   --output /tmp/liucast-vaapi-smoke.mkv --frames 60 --fps 30
 
-# Grabación local real Linux de 10 s (portal/PipeWire + ALSA + VA-API + MKV)
+# Encode H.265 (HEVC) real por VA-API; marca h265/main Verified en hw-probe
+cargo run -p liucast-app -- vaapi-smoke --codec hevc \
+  --output /tmp/liucast-vaapi-hevc.mkv --frames 60 --fps 30
+
+# AV1: devuelve error honesto si el render node no expone encode AV1
+cargo run -p liucast-app -- vaapi-smoke --codec av1
+
+# Grabación local real Linux de 10 s (portal/PipeWire + ALSA + VA-API + AAC-LC + MKV)
 cargo run --release -p liucast-app -- record-live \
-  --output /tmp/liucast-live-10s.mkv --duration-ms 10000
+  --output /tmp/liucast-live-10s.mkv --duration-ms 10000 \
+  --audio-codec aac --audio-bitrate 160000
+
+# Grabación dual 16:9 + 9:16 (sintética, sin portal ni ALSA) y métricas de estabilidad
+cargo run --release -p liucast-app -- record-live \
+  --video-source synthetic --audio-capture synthetic \
+  --width 1280 --height 720 --fps 30 --bitrate 4000 \
+  --output /tmp/liucast-16x9.mkv \
+  --dual-output /tmp/liucast-9x16.mkv --dual-width 720 --dual-height 1280 \
+  --dual-bitrate 4000 --duration-ms 30000 --audio-codec aac
+
+# Verificación del resultado
+ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate -of default=nw=1 /tmp/liucast-9x16.mkv
+
+# Bucle de estabilidad de UI headless con eventos mock y muestreo de RSS
+cargo run --release -p liucast-app -- ui --headless --mock --duration-ms 60000
 
 # Intercambio OAuth de producción sobre TLS (guarda el token en el llavero)
 cargo run -p liucast-app -- auth-token --provider twitch --client-id ID \
@@ -190,6 +297,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 cargo run -p xtask -- verify
 cargo run -p xtask -- matrix
 cargo run -p xtask -- package
+cargo run -p xtask -- windows-dll --target x86_64-pc-windows-msvc
 cargo test -p liucast-secrets -- --ignored -- --test-threads=1
 ```
 
@@ -207,14 +315,80 @@ y `cargo clippy -- -D warnings` para:
 Las pruebas de runtime solo se ejecutan en el host. En compilación cruzada se
 omite la generación de Blood con el único flag `LIOCAST_BLOOD_SKIP_BUILD=1`; en
 Linux se usa un stub Rust explícito y en Windows solo se compila el cargador
-dinámico. La DLL de Blood no se enlaza en Windows hasta contar con enlace nativo
-contra el callback del host; el ejecutable informa Blood no disponible. Consulta
+dinámico. Sin el flag, `cargo check -p liucast-blood --target *-windows-msvc`
+compila la DLL real (`blood/probe-win`, export `liucast_blood_probe_pure`) usando
+las librerías MSVC del caché de cargo-xwin (`LIB`) y la copia junto al ejecutable
+en `target/<triple>/<profile>/liucast_blood_probe.dll`. Consulta
 `docs/blood-rust-boundary.md`.
 
 `package` escribe en `dist/` (ignorado por Git) los cuatro artefactos de release
 y `SHA256SUMS.txt` con metadatos fijos, gzip almacenado y ar/tar implementados en
 Rust puro. El workflow `.github/workflows/release.yml` ejecuta `verify`, `matrix`
-y `package` en tags `v*` y comprueba checksums además de exigir un checkout limpio.
+y `package` en tags `v*`, comprueba checksums, exige un checkout limpio y crea o
+actualiza el release de GitHub con los artefactos (`gh release`).
+
+### Estabilidad prolongada y fuzzing (medido, host Linux x64)
+
+Prueba de 5 min continuos con fuentes sintéticas en un `AMD Ryzen 9 6900HX` /
+`Radeon RX 6600M` + `680M`, KDE Wayland, `--release`:
+
+```sh
+liucast record-live --video-source synthetic --audio-capture synthetic \
+  --width 1280 --height 720 --fps 30 --bitrate 4000 \
+  --output /tmp/16x9.mkv \
+  --dual-output /tmp/9x16.mkv --dual-width 720 --dual-height 1280 \
+  --dual-bitrate 4000 --duration-ms 300000 --audio-codec aac
+liucast ui --headless --mock --duration-ms 300000
+```
+
+| Métrica | 16:9 | 9:16 |
+|---|---:|---:|
+| Duración | 300.025 s | 300.025 s |
+| FPS efectivo | 30.00 | 30.00 |
+| Paquetes vídeo / audio | 9002 / 14067 | 9002 / 14067 |
+| Keyframes | 301 | 301 |
+| `packets_dropped` / `resyncs` | 0 / 0 | 0 / 0 |
+| Deriva A/V (`av_drift_ms`) | -8 ms | -8 ms |
+| Tamaño MKV | 156 654 046 B | 156 654 046 B |
+
+- RSS del proceso `record-live`: 65 960 kB inicio → 67 416 kB fin (pico 76 632 kB
+  durante el arranque); VRAM: 1 370 816 512 B inicio → 1 352 462 336 B fin, pico
+  1 387 728 896 B. Sin crecimiento sostenido.
+- UI headless (`--mock`, 300 s): 5 976 eventos y 5 976 snapshots; RSS 48 652 kB
+  inicio → 48 716 kB fin (+64 kB, sin fugas); `recent_events` acotado a 8.
+- `ffprobe` confirma H.264 1280x720@30 + AAC 48 kHz estéreo y H.264 720x1280@30
+  + AAC 48 kHz estéreo, 9002/14067 paquetes cada uno.
+- Prueba de 15 s a 1920x1080 + 1080x1920: 131.6 % CPU máximo, `fps_effective`
+  21.72 en ambos carriles (`capture_skipped=120`), 0 drops, deriva -25 ms. La
+  composición vertical CPU es el cuello de botella; está marcada `TODO(opt-hw)`.
+- Fuzzing: corpus deterministas en `liucast-mkv` (9 tests), `liucast-container`
+  (15), `liucast-rtmp` (17) y `liucast-net` (62), incluidos todos en `verify`.
+
+Estos datos son del host de desarrollo; no equivalen a 1 h de captura real de
+escritorio ni a 1080p60 sostenido en todas las plataformas.
+
+### DLL de Blood en Windows
+
+`cargo run -p xtask -- windows-dll [--target x86_64-pc-windows-msvc |
+aarch64-pc-windows-msvc] [--release] [--no-build]` compila
+`liucast_blood_probe.dll` con `blood/probe-win` (export
+`liucast_blood_probe_pure`) y valida con un parser PE interno que la máquina sea
+`0x8664`/`0xAA64` y que estén las seis exportaciones requeridas
+(`liucast_blood_probe_pure`, `blood_thread_enter/leave`,
+`blood_last_trap_code/msg`, `blood_cdylib_last_trap`).
+
+- **Desde Linux (cruzado):** necesita `cargo-xwin` y sus librerías MSVC en
+  `~/.cache/cargo-xwin/xwin/...`; el comando los usa automáticamente y escribe
+  `target/<triple>/<profile>/liucast_blood_probe.dll`.
+- **En un host Windows nativo:** ejecuta el comando desde *Developer Command
+  Prompt for VS* (o cualquier shell con `LIB` apuntando a las librerías
+  `crt/lib`, `sdk/lib/um` y `sdk/lib/ucrt` de `<arch>`) para que `lld-link`
+  resuelva `kernel32.lib`; `--target` es opcional y toma por defecto el triple
+  del host. Si `LIB` no está definido y no hay caché de cargo-xwin, `build.rs`
+  emite un warning y omite la DLL en lugar de romper la compilación.
+- Copia `liucast_blood_probe.dll` junto a `liucast.exe` antes de distribuir; en
+  runtime se busca en `LIOCAST_BLOOD_LIBRARY`, junto al `.exe` y en la ruta de
+  compilación.
 
 ## Estructura
 
@@ -226,6 +400,8 @@ y `package` en tags `v*` y comprueba checksums además de exigir un checkout lim
 - `crates/container`: trait `Muxer`, FLV, fMP4 y adaptador MKV.
 - `crates/mkv`: muxer/parser EBML/Matroska.
 - `crates/stream`: multistreaming, doble lienzo, colas, reconexión y métricas.
+- `crates/graph`: grafo DAG tipado (puertos Video/Audio/Widget/Control), preset
+  `local-mkv-1min`, validación, subgrafos colapsables y JSON determinista.
 - `crates/transport`: RTMP/RTMPS, SRT y WHIP.
 - `crates/auth`: OAuth/PKCE, SHA-256, loopback y tokens en llavero.
 - `crates/control`: perfiles, escenas, salidas, encoder y telemetría.
@@ -244,10 +420,14 @@ y `package` en tags `v*` y comprueba checksums además de exigir un checkout lim
 - `crates/ui`: modelo/eventos UI, backend headless y ventanas nativas mínimas
   X11/Win32 con fallback seguro.
 - `crates/app`: CLI.
-- `crates/xtask`: verificación y matriz.
+- `crates/xtask`: verificación, matriz, empaquetado y `windows-dll`.
 - `web/`: sitio promocional estático (Bun, sin dependencias; se publica en
   https://liucast.lol vía Vercel). Pruebas en `web/test` con `bun test`.
-- `docs/`: notas históricas de fases, frontera Blood/Rust y `banner.svg`.
+- `docs/`: `ARCHITECTURE_SPEC.md`, notas históricas de fases, frontera
+  Blood/Rust, `banner.svg` y `badges.svg`.
+- `CHANGELOG.md`, `HANDOFF_OPT.md`, `PROJECT_CONTEXT_AND_PROMPTS.md`,
+  `BITACORA_PROMPTS_Y_CAMBIOS.md`: cambios por versión, handoff de optimización
+  de hardware/`TODO(opt-hw)`, contexto del proyecto y bitácora de prompts.
 - `.github/workflows/release.yml`: verificación, matriz y empaquetado en tags
   `v*`.
 

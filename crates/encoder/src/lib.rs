@@ -245,10 +245,11 @@ impl EncoderBackend for SoftwareBackend {
             supported_codecs: vec![
                 Codec::Video(VideoCodec::RawRgba),
                 Codec::Audio(AudioCodec::PcmS16Le),
+                Codec::Audio(AudioCodec::AacLc),
             ],
             availability: Availability::Live,
             reason:
-                "RAW video and PCM passthrough are live; compressed codecs need a native backend"
+                "RAW video, PCM passthrough and AAC-LC encoding are live; other compressed codecs need a native backend"
                     .into(),
         }
     }
@@ -263,9 +264,17 @@ impl EncoderBackend for SoftwareBackend {
                 });
             }
         }
+        let aac = match &settings.audio {
+            Some(audio) if audio.codec == AudioCodec::AacLc => Some(
+                liucast_codec::aac::AacLcEncoder::new(audio.clone())
+                    .map_err(|error| EncoderError::InvalidConfig(error.to_string()))?,
+            ),
+            _ => None,
+        };
         Ok(Box::new(SoftwareSession {
             video: settings.video.clone(),
             audio: settings.audio.clone(),
+            aac,
         }))
     }
 }
@@ -273,6 +282,7 @@ impl EncoderBackend for SoftwareBackend {
 struct SoftwareSession {
     video: Option<VideoParameters>,
     audio: Option<AudioParameters>,
+    aac: Option<liucast_codec::aac::AacLcEncoder>,
 }
 
 impl EncoderSession for SoftwareSession {
@@ -325,6 +335,35 @@ impl EncoderSession for SoftwareSession {
                 "audio was not configured for this session".into(),
             ));
         };
+        if let Some(encoder) = self.aac.as_mut() {
+            if audio.format != AudioSampleFormat::PcmS16Le {
+                return Err(EncoderError::UnsupportedCodec {
+                    backend: EncoderBackendKind::Software,
+                    codec: Codec::Audio(settings.codec),
+                });
+            }
+            if audio.sample_rate != settings.sample_rate || audio.channels != settings.channels {
+                return Err(EncoderError::InvalidConfig(format!(
+                    "AAC-LC expects {} Hz/{} ch PCM, got {} Hz/{} ch",
+                    settings.sample_rate, settings.channels, audio.sample_rate, audio.channels
+                )));
+            }
+            // TODO(opt-hw): the encoder copies every PCM block into its FIFO and
+            // rebuilds the frame ~20 times per gain/filler search; see the
+            // SIMD/zero-copy notes in crates/codec/src/aac.rs.
+            let frames = encoder
+                .encode_s16le(
+                    &audio.data,
+                    audio.pts,
+                    audio.timebase_num,
+                    audio.timebase_den,
+                )
+                .map_err(|error| EncoderError::Backend(error.to_string()))?;
+            return Ok(frames
+                .into_iter()
+                .map(|frame| aac_packet(frame, settings))
+                .collect());
+        }
         if settings.codec != AudioCodec::PcmS16Le || audio.format != AudioSampleFormat::PcmS16Le {
             return Err(EncoderError::UnsupportedCodec {
                 backend: EncoderBackendKind::Software,
@@ -353,8 +392,38 @@ impl EncoderSession for SoftwareSession {
     }
 
     fn flush(&mut self) -> Result<Vec<EncodedPacket>, EncoderError> {
-        Ok(Vec::new())
+        let Some(encoder) = self.aac.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let Some(settings) = &self.audio else {
+            return Ok(Vec::new());
+        };
+        let frames = encoder
+            .flush()
+            .map_err(|error| EncoderError::Backend(error.to_string()))?;
+        Ok(frames
+            .into_iter()
+            .map(|frame| aac_packet(frame, settings))
+            .collect())
     }
+}
+
+fn aac_packet(frame: liucast_codec::AacFrame, settings: &AudioParameters) -> EncodedPacket {
+    let duration = if frame.timebase_num == 0 || frame.timebase_den == 0 {
+        0
+    } else {
+        let samples = u128::from(frame.samples);
+        let ticks = samples * u128::from(frame.timebase_den)
+            / (u128::from(settings.sample_rate.max(1)) * u128::from(frame.timebase_num));
+        ticks.min(u128::from(u64::MAX)) as u64
+    };
+    let mut packet = EncodedPacket::new(Codec::Audio(AudioCodec::AacLc), frame.pts, frame.adts)
+        .with_timebase(frame.timebase_num, frame.timebase_den)
+        .with_duration(duration)
+        .with_format(liucast_codec::BitstreamFormat::AacAdts)
+        .with_keyframe(true);
+    packet.track_id = 2;
+    packet
 }
 
 pub(crate) struct NativeProbeBackend {
@@ -619,6 +688,113 @@ mod tests {
             EncoderRegistry::new(vec![Box::new(FailingBackend), Box::new(SoftwareBackend)]);
         let opened = registry.open(&raw_settings(), None).unwrap();
         assert_eq!(opened.info.kind, EncoderBackendKind::Software);
+    }
+
+    #[test]
+    fn software_aac_lc_session_is_end_to_end() {
+        let registry = EncoderRegistry::new(vec![Box::new(SoftwareBackend)]);
+        let audio = AudioParameters {
+            codec: AudioCodec::AacLc,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_bps: 128_000,
+        };
+        let settings = EncoderSettings::new(None, Some(audio.clone()));
+        let mut opened = registry.open(&settings, None).unwrap();
+        assert_eq!(opened.info.kind, EncoderBackendKind::Software);
+        let mut packets = Vec::new();
+        for buffer in 0..25_u32 {
+            let mut data = Vec::with_capacity(960 * 4);
+            for sample in 0..960_u32 {
+                let value: i16 = if (sample < 480) == (buffer % 2 == 0) {
+                    1_000
+                } else {
+                    -1_000
+                };
+                data.extend_from_slice(&value.to_le_bytes());
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            let buffer = AudioBuffer {
+                sample_rate: 48_000,
+                channels: 2,
+                format: AudioSampleFormat::PcmS16Le,
+                pts: i64::from(buffer) * 960,
+                timebase_num: 1,
+                timebase_den: 48_000,
+                data,
+            };
+            packets.extend(opened.session.encode_audio(&buffer).unwrap());
+        }
+        let flushed = opened.session.flush().unwrap();
+        assert_eq!(flushed.len(), 1);
+        packets.extend(flushed);
+        assert!(opened.session.flush().unwrap().is_empty());
+        assert_eq!(packets.len(), 24);
+        let mut total_samples = 0_u32;
+        for (index, packet) in packets.iter().enumerate() {
+            assert_eq!(packet.codec, Codec::Audio(AudioCodec::AacLc));
+            assert_eq!(packet.track_id, 2);
+            assert_eq!(packet.format, liucast_codec::BitstreamFormat::AacAdts);
+            assert!(packet.keyframe);
+            assert_eq!(&packet.data[..2], &[0xff, 0xf1]);
+            assert!(packet.data.len() <= 341 + 7);
+            assert_eq!(packet.duration, 1024);
+            assert_eq!(packet.pts, index as i64 * 1024);
+            assert_eq!(packet.timebase_den, 48_000);
+            total_samples += 1024;
+        }
+        // 24000 input samples -> 23 full frames + 1 zero-padded flush frame.
+        assert_eq!(total_samples, 24 * 1024);
+    }
+
+    #[test]
+    fn software_aac_lc_accepts_mono_and_44100_and_rejects_bad_input() {
+        let registry = EncoderRegistry::new(vec![Box::new(SoftwareBackend)]);
+        for (rate, channels, bitrate) in [(48_000, 1, 64_000), (44_100, 2, 128_000)] {
+            let audio = AudioParameters {
+                codec: AudioCodec::AacLc,
+                sample_rate: rate,
+                channels,
+                bitrate_bps: bitrate,
+            };
+            let settings = EncoderSettings::new(None, Some(audio));
+            let mut opened = registry.open(&settings, None).unwrap();
+            let buffer = AudioBuffer {
+                sample_rate: rate,
+                channels,
+                format: AudioSampleFormat::PcmS16Le,
+                pts: 0,
+                timebase_num: 1,
+                timebase_den: rate,
+                data: vec![0; 1024 * usize::from(channels) * 2],
+            };
+            let packets = opened.session.encode_audio(&buffer).unwrap();
+            assert_eq!(packets.len(), 1);
+            assert_eq!(packets[0].codec, Codec::Audio(AudioCodec::AacLc));
+            // Sample rate mismatch must be rejected instead of producing wrong rate audio.
+            let wrong_rate = AudioBuffer {
+                sample_rate: 22_050,
+                ..buffer
+            };
+            assert!(opened.session.encode_audio(&wrong_rate).is_err());
+        }
+        // H.264 + AAC still has no live backend (no software H.264).
+        let video = VideoParameters::new(VideoCodec::H264, 1280, 720, FrameRate::fps(30));
+        let audio = AudioParameters::new(AudioCodec::AacLc, 48_000, 2);
+        let settings = EncoderSettings::new(Some(video), Some(audio));
+        assert!(matches!(
+            registry.open(&settings, None),
+            Err(EncoderError::NoLiveBackend { .. })
+        ));
+        // Opus stays contract-only.
+        let opus = EncoderSettings::new(
+            None,
+            Some(AudioParameters::new(AudioCodec::Opus, 48_000, 2)),
+        );
+        assert!(matches!(
+            registry.open(&opus, None),
+            Err(EncoderError::NoLiveBackend { .. })
+        ));
     }
 
     #[test]
