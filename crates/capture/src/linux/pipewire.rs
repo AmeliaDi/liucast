@@ -472,11 +472,15 @@ fn copy_pipewire_buffer(context: &CaptureContext, buffer: *mut PwBuffer) {
         if state.frames.len() >= QUEUE_CAPACITY {
             state.frames.pop_front();
             state.dropped += 1;
-            liucast_log::warn!(
-                "capture::pipewire",
-                "queue full: dropped oldest frame (dropped_total={})",
-                state.dropped
-            );
+            // Log the first loss and every 120 afterwards so a slow consumer
+            // cannot flood the trace with one line per frame.
+            if state.dropped == 1 || state.dropped % 120 == 0 {
+                liucast_log::warn!(
+                    "capture::pipewire",
+                    "queue full: dropped oldest frame (dropped_total={})",
+                    state.dropped
+                );
+            }
         }
         state.frames.push_back(CapturedFrame { frame, instant });
         context.shared.ready.notify_one();

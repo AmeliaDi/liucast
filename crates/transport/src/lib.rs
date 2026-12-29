@@ -37,7 +37,7 @@ pub fn protocol_statuses() -> Vec<TransportStatus> {
         TransportStatus {
             protocol: TransportProtocol::Rtmp,
             availability: TransportAvailability::Live,
-            reason: "RTMP/FLV packetization and TCP publish are implemented; not validated against a real ingest"
+            reason: "empaquetado RTMP/FLV y publicacion TCP implementados; sin validar contra una ingesta real"
                 .into(),
         },
         TransportStatus {
@@ -48,22 +48,22 @@ pub fn protocol_statuses() -> Vec<TransportStatus> {
                 TransportAvailability::Unavailable
             },
             reason: if cfg!(target_os = "linux") {
-                "RTMPS uses fail-closed TLS 1.3 with Linux system roots; live ingest is not validated"
+                "RTMPS usa TLS 1.3 fail-closed con raices del sistema Linux; ingesta real no validada"
             } else {
-                "RTMPS is unavailable because system trust roots are implemented only for Linux"
+                "RTMPS no disponible: las raices de confianza del sistema solo existen en Linux"
             }
             .into(),
         },
         TransportStatus {
             protocol: TransportProtocol::Srt,
             availability: TransportAvailability::Contract,
-            reason: "SRT data/control packet codecs and handshake structures are implemented; caller/listener sessions are not"
+            reason: "codecs de paquetes SRT y estructuras de handshake implementados; faltan sesiones caller/listener"
                 .into(),
         },
         TransportStatus {
             protocol: TransportProtocol::Whip,
             availability: TransportAvailability::Contract,
-            reason: "HTTP SDP signaling and offer/answer parsing work; ICE, DTLS and SRTP media are not implemented"
+            reason: "senalizacion SDP por HTTP y parseo offer/answer funcionan; ICE, DTLS y SRTP no implementados"
                 .into(),
         },
     ]

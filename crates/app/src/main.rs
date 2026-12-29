@@ -32,6 +32,8 @@ use liucast_replay::{PacketRingBuffer, ReplayConfig};
 use liucast_secrets::{SecretStore, SystemSecretStore};
 use liucast_stream::OutputConfig;
 use liucast_ui::{NativeBackend, NativeBackendKind, UiBackend, UiEvent, UiSnapshot};
+#[cfg(target_os = "linux")]
+use liucast_ui_core::AudioChannel;
 use liucast_ui_core::{OutputDraft, UiCore, UiCoreCommand, UiCoreEvent, UiModuleKind};
 use liucast_widget::{
     Anchor, CanvasSpec, EventSource, EventTopic, MockConnector, NormalizedRect, Widget,
@@ -2424,6 +2426,7 @@ impl UiRecording {
             self.preview = None;
             core.clear_preview(liucast_ui_core::CANVAS_LANDSCAPE);
             core.clear_preview(liucast_ui_core::CANVAS_PORTRAIT);
+            core.clear_recording_metrics();
             if let Some(path) = output_path {
                 if let Ok(metadata) = std::fs::metadata(&path) {
                     core.report_bytes_written(metadata.len());
@@ -2474,6 +2477,20 @@ impl UiRecording {
                         changed = true;
                     }
                 }
+                // Live audio meters: the microphone peak comes from the audio
+                // worker; the system bus stays 0.0 until a dedicated capture
+                // source exists (never faked).
+                if core.set_audio_level(AudioChannel::Mic, update.mic_level) {
+                    changed = true;
+                }
+                if core.set_audio_level(AudioChannel::System, update.system_level) {
+                    changed = true;
+                }
+                // Live recording telemetry sampled at 1 Hz by the pipeline:
+                // real FPS, bytes, bitrate, drops and encoder label.
+                if core.set_recording_metrics(update.metrics) {
+                    changed = true;
+                }
             }
         }
         if self
@@ -2493,6 +2510,15 @@ impl UiRecording {
             return true;
         }
         changed
+    }
+
+    /// Samples process RSS and GPU VRAM at 1 Hz for the telemetry bar. Kept
+    /// outside `poll` so the bar updates even when idle and not recording.
+    fn sample_system_telemetry(core: &mut UiCore) -> bool {
+        let (used, total) = liucast_sys::vram_used_total_bytes()
+            .map(|(used, total)| (Some(used), Some(total)))
+            .unwrap_or((None, None));
+        core.set_system_telemetry(liucast_sys::rss_kb(), used, total)
     }
 
     fn shutdown(&mut self) {
@@ -2543,6 +2569,10 @@ impl UiRecording {
     fn request_stop(&mut self, _core: &mut UiCore) {}
 
     fn poll(&mut self, _core: &mut UiCore) -> bool {
+        false
+    }
+
+    fn sample_system_telemetry(_core: &mut UiCore) -> bool {
         false
     }
 
@@ -2847,6 +2877,12 @@ fn apply_ui_event(
         UiEvent::ToggleMute(channel) => {
             apply_core_event(core, UiCoreEvent::ToggleMute(channel));
         }
+        UiEvent::ToggleSolo(channel) => {
+            apply_core_event(core, UiCoreEvent::ToggleSolo(channel));
+        }
+        UiEvent::ChannelGainDelta { channel, delta } => {
+            apply_core_event(core, UiCoreEvent::ChannelGainDelta { channel, delta });
+        }
         UiEvent::BeginDrag { widget, x, y } => {
             apply_core_event(core, UiCoreEvent::BeginDrag { widget, x, y });
         }
@@ -3046,23 +3082,7 @@ fn apply_ui_event(
 }
 
 fn ui_read_rss_kb() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
-                return rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|value| value.parse::<u64>().ok());
-            }
-        }
-        None
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+    liucast_sys::rss_kb()
 }
 
 /// Headless stability loop: ticks at 50 ms, builds a snapshot every tick,
@@ -3231,8 +3251,10 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
                 .recommendation
                 .encoder_gpu
                 .as_ref()
-                .map(GpuId::to_string)
-                .unwrap_or_default();
+                .and_then(|id| profile.gpus.iter().find(|gpu| &gpu.id == id))
+                .or_else(|| profile.gpus.first())
+                .map(|gpu| format!("{:04x}:{:04x}", gpu.vendor_id, gpu.device_id))
+                .unwrap_or_else(|| "--".into());
             core.set_hardware_status(format!(
                 "HW: GPU {gpu} | {backend} | {verified}/{total} perfiles verificados"
             ));
@@ -3246,6 +3268,7 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
     let mut recording = new_ui_recording();
     let mut quit = false;
     let mut redraw = true;
+    let mut last_telemetry = Instant::now() - Duration::from_secs(2);
     liucast_log::debug!("app::ui", "entering UI event loop");
     while !quit {
         if redraw || backend.wants_redraw() {
@@ -3278,6 +3301,12 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
         }
         if recording.poll(&mut core) {
             redraw = true;
+        }
+        if last_telemetry.elapsed() >= Duration::from_secs(1) {
+            last_telemetry = Instant::now();
+            if UiRecording::sample_system_telemetry(&mut core) {
+                redraw = true;
+            }
         }
         if !had_event && !redraw {
             // Idle: low-frequency polling keeps CPU near zero while the
@@ -3839,12 +3868,19 @@ mod tests {
             UiEvent::CloseConfig,
             UiEvent::ToggleMute(AudioChannel::Mic),
             UiEvent::ToggleMute(AudioChannel::System),
+            UiEvent::ToggleSolo(AudioChannel::Mic),
+            UiEvent::ChannelGainDelta {
+                channel: AudioChannel::Mic,
+                delta: 1,
+            },
         ] {
             apply_ui_event(&mut core, &mut recording, &path, event, &mut quit);
         }
         let snapshot = core.snapshot();
         assert!(snapshot.mic_muted);
         assert!(snapshot.system_muted);
+        assert!(snapshot.mic_solo);
+        assert_eq!(snapshot.mic_gain_db, 1);
         assert!(snapshot.config.is_none());
         // EMITIR without an enabled Live output never opens a socket.
         apply_ui_event(&mut core, &mut recording, &path, UiEvent::Emit, &mut quit);

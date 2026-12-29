@@ -10,7 +10,7 @@ use super::{social_platform_status, UiModuleKind, UiModuleStatus};
 pub fn status() -> UiModuleStatus {
     let (state, detail) = social_platform_status(
         PlatformKind::Twitch,
-        "OAuth + RTMP/RTMPS + IRC chat (WSS/TLS 1.3; simulated tests only); real publish not validated",
+        "OAuth + RTMP/RTMPS + chat IRC (WSS/TLS 1.3; solo pruebas simuladas); emision real no validada",
     );
     UiModuleStatus {
         kind: UiModuleKind::Twitch,
@@ -29,6 +29,6 @@ mod tests {
         let status = status();
         assert_eq!(status.kind, UiModuleKind::Twitch);
         assert_eq!(status.state, UiModuleState::Live);
-        assert!(status.detail.contains("not validated"));
+        assert!(status.detail.contains("no validada"));
     }
 }

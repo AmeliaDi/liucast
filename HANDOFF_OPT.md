@@ -86,6 +86,7 @@ WASAPI como `Live` (compilados para x64/ARM64) y WGC como `Detected`.
 | Chat YouTube | **Funcional (transporte simulado):** `platform::youtube_chat` hace `GET liveChatMessages.list` con `Authorization: Bearer` sobre `auth::http::get_system` (TLS 1.3 fail-closed), traduce `textMessageEvent`→chat, `superChatEvent`/`superStickerEvent`→donación y `member*`/`newSponsor*`→alerta; respeta `pollingIntervalMillis`, `nextPageToken`, `offlineAt` y backoff exponencial 403/429/5xx (5 s→60 s). **No validado contra la API real** (requiere token OAuth + `liveChatId`). |
 | Eventos TikTok | **Contrato honesto + puente local no oficial:** `PlatformKind::TikTok` sigue `RequiresApproval`/`Contract`; `platform::tiktok_bridge` expone `parse_bridge_payload` y un servidor loopback `TikTokBridgeServer` (POST JSON con secreto opcional `X-TikTok-Bridge-Secret`) que no simula API oficial. |
 | Widgets | **Funcional headless:** layouts JSON, placements por lienzo, snap/drag/resize, bus con backpressure y mock offline. |
+| Mezclador y telemetría UI | **Funcional (fase 44):** `AudioChannel::{Mic,System,Master}` con `[MUTE]`/`[SOLO]` y ganancia `-/+` (clamp), 8 segmentos de vúmetro con niveles reales de `PreviewSink` (~10 Hz) y `MASTER` derivado de los canales audibles (su mute silencia todos); barra inferior con `CPU`, `GPU` (`vendor:device`), `ENC`, `FPS`, `DROPS`, `BITRATE`, `SALIDAS n ACTIVAS` (conteo, no booleano) y `RSS xMB | VRAM u/tMB` desde `sys::rss_kb`/`sys::vram_used_total_bytes` (muestreo a 1 Hz). Métricas locales de grabación (`RecordingMetrics{fps,bytes_written,packets_dropped,bitrate_bps,encoder}`) publicadas a 1 Hz desde `record-live` y mostradas por `telemetry_line` mientras hay grabación activa. `SISTEMA` sigue en `0.0` honesto (sin captura del monitor sink). |
 | UI | **Funcional interactiva (v0.2.0, modo Nodos pulido):** `liucast-ui-core` con estado del estudio, snap a zonas seguras 16:9/9:16, dithering/ruido conmutables, bus mock y módulos separados `twitch`/`youtube`/`tiktok`/`rtmp`/`srt` con estados `Live`/`Contract`/`Unavailable`. `liucast-ui` añade ventana nativa X11 (`dlopen libX11.so.6`) y Win32 (user32/gdi32) con render software retro 960x540 (biseles, dithering Bayer, ruido ON/OFF), pestañas `ESCENAS`/`CAPAS`/`AGREGAR`, drag/resize/snap de widgets, modal `CFG`, vista `RAPIDO`/`NODOS` (`Tab`/`F6`), mezclador de audio en bits, telemetría, `[GRABAR]`/`[EMITIR]` separados, guardado de layout (`F1`) y grabación real a MKV en hilo aparte (`F5`); sin Wayland nativo. **Vista Nodos:** selección múltiple (`Ctrl`/`Shift+clic`), marquee (caja de selección), desconexión rápida (`Alt+clic` nodo/puerto), snap 24px, paleta/búsqueda por categoría (`ENTRADA`/`FILTRO`/`WIDGET`/`SALIDA`), miniaturas bitmap por nodo, `Supr` borra seleccionados e **inspector contextual** (panel derecho) con solo los controles del nodo (`CROP`/`ESC`, `GAN`/`MUTE`, `MOCK`, `TEXTO:` o `DESTINO:` editables con foco y `Esc`, `ESTADO:` honesto). `liucast ui [--headless] [--mock] [--duration-ms N]` abre la ventana o cae a headless sin fallar; con `--duration-ms` ejecuta bucle de estabilidad que publica eventos mock y muestrea RSS. |
 | Replay | **Funcional:** ring buffer por tiempo/bytes, alineación a keyframes y exportación MKV/FLV/fMP4. |
 | Audio comprimido | **Funcional:** encoder **AAC-LC interno** `no_std` (`crates/codec/src/aac.rs`): 44.1/48 kHz, mono/estéreo, CBR 16–320 kbps, ADTS + AudioSpecificConfig, `flush()` parcial y fixtures bit-exactos; limitado a un `global_gain` por canal, sin modelo psicoacústico ni M/S y solo bloques largos. `SoftwareSession` lo integra y `record-live` lo usa por defecto. `crates/audio` añade resampler con compensación de deriva y DSP (ganancia, soft limiter, noise gate, sidechain ducking). Opus/FLAC siguen siendo contrato/headers (sin encoder CELT/SILK ni FLAC real). |
@@ -234,6 +235,32 @@ la sección 4 (punto 28):
   camino atómico `StudioController::set_node_param` ya verificado en la fase
   de hot-swap.
 
+**Nota de verificación 2026-12-29 (fase 44: mezclador MASTER/SOLO/ganancia, telemetría de memoria y métricas de grabación en vivo):**
+sobre `HEAD` `325792f` más los cambios descritos en la sección 4 (punto 31):
+
+- `cargo run -q -p xtask -- verify`: **PASS** (all checks passed).
+- `cargo run -q -p xtask -- matrix`: **4/4 PASS** (Linux x64, Linux ARM64,
+  Windows x64, Windows ARM64; aviso esperado «Blood DLL build skipped for
+  Windows»).
+- CI simulada (`env -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u
+  XDG_RUNTIME_DIR -u DISPLAY`) con `cargo test --workspace --
+  --test-threads=1`: **555 passed, 0 failed, 12 ignored**.
+- `cargo fmt --all -- --check`: clean. Inventario: 571 `#[test]` en `crates/`,
+  80 `TODO(opt-hw)` en `crates/` (+9 tests y +3 `TODO` respecto a la fase 43).
+- QA real en host Linux (X11, 2560x1440, `./target/debug/liucast ui` con
+  `LIOCAST_LOG=trace LIOCAST_LOG_FILE=target/ui-qa.log`): arrancó
+  `modules=[("twitch", Live), ("youtube", Live), ("tiktok", Contract),
+  ("rtmp", Live), ("srt", Contract)]`; `F5` inició grabación real VA-API
+  2560x1440 H.264+AAC a MKV; la barra inferior se leyó por OCR con
+  `FPS 2 | DROPS 0 | BITRATE 1639 KBPS | SALIDAS ... ACTIVAS`; al cancelar
+  (`F5`) la UI conservó el MKV usable
+  (`grabacion guardada: /home/marcy/Videos/liucast-1798535894.mkv (3.9 MB) |
+  aviso: ...`, `ffprobe`: `h264,2560,1440` + `aac`) y el throttle de avisos
+  de cola llena registró 4 avisos en ~12 s (antes ~411). En build debug a
+  2560x1440 la grabación rinde ~2–25 fps y falla el límite de deriva 100 ms
+  por coste CPU, no por lógica; `record-live` en release a 2560x1440 mide
+  30.02 fps con 61 ms de deriva.
+
 La matriz no ejecuta binarios cruzados ni valida drivers. Los `.exe` de
 `xtask package` se generan con `cargo-xwin` y `LIOCAST_BLOOD_SKIP_BUILD=1`
 (empaquetado determinista sin DLL); en cambio `cargo xwin build -p liucast-app`
@@ -298,6 +325,8 @@ TLS 1.3 y cualquier atajo que degrade a texto plano.
 | `crates/ui/src/native/mod.rs` — `render_ui_sized`, `layout_for` (`TODO(opt-hw)`) | **Nuevo (fase 42):** viewport adaptable con base 1280x720 (MIN 960x540, MAX 3840x2160) manteniendo el modo compacto 960x540 con coordenadas históricas. El renderer wide sigue siendo software escalar; evaluar dirty-rect y SIMD fill/dither cuando el resize esté en uso continuo. |
 | `crates/control/src/lib.rs` — mapeo `OutputConfig`→nodo (`TODO(opt-hw)`) | `StudioController` no guarda aún el id del nodo del grafo en `OutputConfig`; añadirlo para refrescar `drop_reasons`/`resyncs` reales en `GraphRunner::note_drop` en cuanto el motor ejecute el grafo. |
 | `crates/app/src/record_live.rs` — `open_portrait_setup` (`TODO(opt-hw)`) | El carril 9:16 sigue siendo CPU-only (crop/scale/NV12 + encode); compartir la subida de textura/VA-API surface entre las dos salidas o usar DMA-BUF zero-copy. |
+| `crates/sys/src/lib.rs` — `rss_kb`, `vram_used_total_bytes` (`TODO(opt-hw)`) | **Nuevo (fase 44):** `rss_kb()` parsea `/proc/self/status` con un `String` nuevo por muestra y `vram_used_total_bytes()` escanea `/sys/class/drm/card*/device` en cada llamada; cachear fd/archivo y la tarjeta del encoder elegido (host con dos GPUs) y mantener el muestreo a 1 Hz. |
+| `crates/app/src/record_live.rs` — `PreviewSink::system_peak_bits` (`TODO(opt-hw)`) | **Nuevo (fase 44):** el nivel `SISTEMA` del mezclador permanece en `0.0` honesto hasta que una fuente capture el monitor sink (PipeWire/ALSA) o el loopback de WASAPI y publique su pico; hoy solo `MIC` tiene pico real. |
 | `crates/app/src/record_live.rs` — `video_worker` | Ambos encodes (landscape y portrait) comparten hilo; separar carriles para aislamiento de latencia (`// TODO(opt-hw)` de scheduling). |
 | `crates/codec/src/aac.rs` — `AacLcEncoder` (`TODO(opt-hw)`) | MDCT 2048 puntos escalar `f64` por canal y reconstrucción de frame ~20 veces en la búsqueda de ganancia; vectorizar mariposas AVX2/FMA/NEON y cachear el frame reconstruido. |
 | `crates/codec/src/opus.rs` — `OpusEncoder` (`TODO(opt-hw)`) | Contrato sin CELT/SILK; implementar MDCT/bandas/energía con bloques cortos AVX2/NEON y FEC opcional. |
@@ -771,3 +800,59 @@ reproducibles de la sección 3.
       filas del inspector dependen de `inspector_rows(kind)` y su valor se
       formatea en la UI; `LinkLayerNode` vincula la capa seleccionada al nodo
       seleccionado (`selected_node`) y no crea nodos nuevos.
+31. **Mezclador MASTER/SOLO/ganancia, telemetría de memoria y métricas de
+    grabación en vivo (fase 44).**
+    - **Mezclador:** `liucast-ui-core` añade `AudioChannel::{Mic,System,Master}`
+      (`label_es()` → `MIC`/`SISTEMA`/`MASTER`), `UiCoreEvent::{ToggleSolo,
+      ChannelGainDelta}`, `UiCore::{set_solo,toggle_solo,adjust_gain,
+      set_audio_level}`; el snapshot expone `master_muted`, `master_solo`,
+      `master_gain_db`, `master_level`, `rss_kb`, `vram_used_bytes` y
+      `vram_total_bytes`. El nivel de `MASTER` se deriva de los canales
+      audibles y su mute silencia todos. `liucast-ui` pinta el mezclador de 3
+      filas con 8 segmentos por nivel real, `[MUTE]`, `[SOLO]` y `-/+` de
+      ganancia (`UiHit::{MuteMaster,Solo,GainDown,GainUp}`); la barra inferior
+      añade `telemetry_memory_line()` (`RSS`/`VRAM`).
+    - **Muestreo de sistema:** `crates/sys/src/lib.rs` añade `rss_kb()`
+      (`VmRSS` de `/proc/self/status`) y `vram_used_total_bytes()` (mayor
+      `card*/device/mem_info_vram_used/total` en sysfs), ambos `None` fuera de
+      Linux; `app/src/main.rs` los muestrea a 1 Hz (`sample_system_telemetry`)
+      y `hardware_status` incluye `vendor:device`.
+    - **Métricas de grabación en vivo:** `RecordingMetrics{fps, bytes_written,
+      packets_dropped, bitrate_bps, encoder}` (`is_active()`),
+      `UiCore::{set_recording_metrics, clear_recording_metrics}`;
+      `PreviewSink::{record_encoded_frame, frames_encoded, set_encoder,
+      publish_live_metrics}` y `PreviewUpdate.metrics`. El bucle de muestreo de
+      `record_live.rs` calcula cada 1 s fps medido, bytes del `PacketRecorder`,
+      delta de bitrate y `packets_dropped` de `output_stats(1)`, con etiqueta
+      de encoder (`VAAPI`); `telemetry_line` usa las métricas locales mientras
+      `recording && local.is_active()` (si no, `--`).
+    - **Throttle de logs:** `crates/capture/src/linux/{alsa,pipewire}.rs` y
+      `windows/{dxgi,wasapi}.rs` avisan de cola llena solo en el primer
+      descarte y cada 120 (`dropped_total=`), evitando inundar `LIOCAST_LOG` a
+      bajo fps.
+    - **Cancelación conserva MKV:** `RecordLiveHandle::start` valida el MKV con
+      `parse_mkv`; si hay ≥ 2 bloques devuelve `Ok("grabacion guardada: <ruta>
+      (<MB> MB) | aviso: <error>")` + `warn`; si no hay MKV usable, `Err`.
+    - **Idioma y textos:** `transport::protocol_statuses()` y los módulos
+      `ui-core/modules/*` pasan a español; `wrap_words()` parte las tarjetas
+      `SALIDAS` por palabras (máx 3 líneas, sin cortar palabras) con
+      `MODULE_H = 60`; `node_type_label_es()` para etiquetas de tipo de nodo.
+    - **Tests nuevos (9):**
+      `recording_metrics_publish_live_samples_and_clear_on_stop`,
+      `master_bus_derives_level_and_solo_and_gain_clamp`,
+      `system_telemetry_stores_rss_and_vram_samples` (`ui-core`),
+      `rss_and_vram_samples_are_sane_when_available` (`sys`),
+      `mixer_meters_reflect_real_levels_and_telemetry_reports_memory`,
+      `telemetry_line_uses_live_local_metrics_while_recording`,
+      `module_detail_wraps_at_word_boundaries_without_cutting_words` (`ui`),
+      `preview_sink_exposes_mic_peak_even_when_thumbnail_is_throttled`,
+      `preview_sink_publishes_live_recording_metrics_with_encoder_label`
+      (`app`).
+    - **Deuda honesta:** `SISTEMA` sigue en `0.0` hasta que exista captura del
+      monitor sink (`// TODO(opt-hw)` en `PreviewSink::system_peak_bits`); los
+      vúmetros se refrescan a ~10 Hz y la telemetría a 1 Hz; `rss_kb()` lee
+      `/proc/self/status` con alloc por muestra y `vram_used_total_bytes()`
+      escanea `/sys/class/drm` en cada llamada (ambos con `// TODO(opt-hw)`
+      para cachear fd/tarjeta); el build debug a 2560x1440 no alcanza tiempo
+      real en grabación (usar `--release`); no hay test visual automatizado
+      del mezclador (la evidencia es el QA manual con OCR).

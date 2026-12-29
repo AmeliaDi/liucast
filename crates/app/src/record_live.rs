@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -32,7 +32,7 @@ use liucast_mkv::parse_mkv;
 use liucast_stream::{
     Canvas, DropPolicy, MultiStream, OutputConfig, PacketSink, SinkError, TransportKind,
 };
-use liucast_ui_core::{CANVAS_LANDSCAPE, CANVAS_PORTRAIT};
+use liucast_ui_core::{RecordingMetrics, CANVAS_LANDSCAPE, CANVAS_PORTRAIT};
 use liucast_video::{ColorSpace, CompositeConfig, Compositor};
 
 const TIMELINE_TIMEBASE_NUM: u32 = 1;
@@ -551,12 +551,20 @@ impl PreviewSlot {
     }
 }
 
-/// Latest preview frames and node thumbnails drained by the UI thread.
+/// Latest preview frames, audio peak levels and node thumbnails drained by the
+/// UI thread.
 pub(crate) struct PreviewUpdate {
     /// `(canvas, seq, width, height, pixels)` per changed monitor.
     pub frames: Vec<(u64, u64, u32, u32, Vec<u32>)>,
     /// `(node, thumbnail)` pairs changed since the previous drain.
     pub thumbnails: Vec<(u64, NodeThumbnail)>,
+    /// Latest microphone peak level (0..=1) published by the audio worker.
+    pub mic_level: f32,
+    /// Latest system-audio peak level (0..=1). Stays `0.0` until a dedicated
+    /// system capture source exists; never faked.
+    pub system_level: f32,
+    /// Live local-recording telemetry sampled by the pipeline (1 Hz).
+    pub metrics: RecordingMetrics,
 }
 
 /// Live-preview bridge between the recording pipeline and the UI. The video
@@ -573,6 +581,23 @@ pub(crate) struct PreviewSink {
     thumb_seq: AtomicU64,
     thumbs_dirty: AtomicBool,
     audio_last_ns: AtomicU64,
+    /// Latest microphone peak level encoded as `f32::to_bits`, updated on
+    /// every audio buffer so the UI mixer meters stay live even when the
+    /// preview thumbnail is throttled.
+    mic_peak_bits: AtomicU32,
+    /// Latest system-audio peak level encoded as `f32::to_bits`. Stays zero
+    /// until a dedicated system-audio capture source is wired.
+    // TODO(opt-hw): capture the PipeWire/ALSA monitor sink (or WASAPI loopback)
+    // separately and publish its peak here; until a HAL exposes it, the UI
+    // reports an honest `0.0`.
+    system_peak_bits: AtomicU32,
+    /// Frames successfully encoded by the main (16:9) video lane.
+    frames_encoded: AtomicU64,
+    /// Last sampled live recording metrics (1 Hz). Zeroed until the pipeline
+    /// publishes a real sample.
+    live_metrics: Mutex<RecordingMetrics>,
+    /// Video encoder label (for example `VAAPI`), set once at pipeline start.
+    encoder: std::sync::OnceLock<&'static str>,
 }
 
 impl PreviewSink {
@@ -584,6 +609,38 @@ impl PreviewSink {
             thumb_seq: AtomicU64::new(0),
             thumbs_dirty: AtomicBool::new(false),
             audio_last_ns: AtomicU64::new(0),
+            mic_peak_bits: AtomicU32::new(0),
+            system_peak_bits: AtomicU32::new(0),
+            frames_encoded: AtomicU64::new(0),
+            live_metrics: Mutex::new(RecordingMetrics::default()),
+            encoder: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Records one successfully encoded main-lane frame for the live FPS
+    /// counter.
+    pub(crate) fn record_encoded_frame(&self) {
+        self.frames_encoded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Number of main-lane frames encoded since the pipeline started.
+    pub(crate) fn frames_encoded(&self) -> u64 {
+        self.frames_encoded.load(Ordering::Relaxed)
+    }
+
+    /// Publishes the video encoder label once (`VAAPI`, `SOFTWARE`, ...).
+    pub(crate) fn set_encoder(&self, label: &'static str) {
+        let _ = self.encoder.set(label);
+    }
+
+    /// Stores a freshly sampled local-recording telemetry snapshot. Called at
+    /// 1 Hz by the pipeline sampler so the UI never blocks on media locks.
+    pub(crate) fn publish_live_metrics(&self, mut metrics: RecordingMetrics) {
+        if let Some(label) = self.encoder.get() {
+            metrics.encoder = label;
+        }
+        if let Ok(mut guard) = self.live_metrics.lock() {
+            *guard = metrics;
         }
     }
 
@@ -633,18 +690,20 @@ impl PreviewSink {
     }
 
     /// Publishes the microphone level as three bit bars (node `MIC ALSA`),
-    /// throttled to the preview cadence.
+    /// throttled to the preview cadence. The raw peak is always stored so the
+    /// UI mixer meters can read it at their own cadence.
     pub(crate) fn publish_audio(&self, peak: f32, now_ns: u64) {
-        let previous = self.audio_last_ns.load(Ordering::Relaxed);
-        if previous != 0 && now_ns >= previous && now_ns - previous < PREVIEW_INTERVAL_NS {
-            return;
-        }
-        self.audio_last_ns.store(now_ns, Ordering::Relaxed);
         let peak = if peak.is_finite() {
             peak.clamp(0.0, 1.0)
         } else {
             0.0
         };
+        self.mic_peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+        let previous = self.audio_last_ns.load(Ordering::Relaxed);
+        if previous != 0 && now_ns >= previous && now_ns - previous < PREVIEW_INTERVAL_NS {
+            return;
+        }
+        self.audio_last_ns.store(now_ns, Ordering::Relaxed);
         let width = THUMBNAIL_WIDTH;
         let height = THUMBNAIL_HEIGHT;
         let mut pixels = vec![0x0018_2028; (width * height) as usize];
@@ -694,7 +753,20 @@ impl PreviewSink {
                     .collect();
             }
         }
-        PreviewUpdate { frames, thumbnails }
+        let mic_level = f32::from_bits(self.mic_peak_bits.load(Ordering::Relaxed));
+        let system_level = f32::from_bits(self.system_peak_bits.load(Ordering::Relaxed));
+        let metrics = self
+            .live_metrics
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or_default();
+        PreviewUpdate {
+            frames,
+            thumbnails,
+            mic_level,
+            system_level,
+            metrics,
+        }
     }
 }
 
@@ -1276,6 +1348,7 @@ fn video_worker(
                     }
                 }
                 encoded_frames += 1;
+                shared.preview.record_encoded_frame();
             }
             Err(error) => {
                 let message = format!("VA-API encode: {error}");
@@ -1737,16 +1810,34 @@ impl RecordLiveHandle {
                     thread_preview,
                 );
                 match result {
-                    Err(_) if thread_cancel.load(Ordering::Acquire) => {
-                        liucast_log::info!(
-                            "app::record_live",
-                            "background pipeline cancelled output={}",
-                            thread_output.display()
-                        );
-                        Ok(format!(
-                            "grabacion cancelada antes de completar: {}",
-                            thread_output.display()
-                        ))
+                    Err(error) if thread_cancel.load(Ordering::Acquire) => {
+                        // A stopped recording can still fail the post-run
+                        // validation (for example the A/V drift bound under a
+                        // slow debug build). Never hide the reason: log it, and
+                        // only blame the cancellation when no usable MKV was
+                        // written.
+                        let bytes = std::fs::read(&thread_output).unwrap_or_default();
+                        let usable = parse_mkv(&bytes)
+                            .map(|parsed| parsed.blocks.len() >= 2)
+                            .unwrap_or(false);
+                        if usable {
+                            let size_mb = bytes.len() as f64 / 1_048_576.0;
+                            liucast_log::warn!(
+                                "app::record_live",
+                                "background pipeline stopped with a usable MKV ({} bytes); validation note: {error}",
+                                bytes.len()
+                            );
+                            Ok(format!(
+                                "grabacion guardada: {} ({size_mb:.1} MB) | aviso: {error}",
+                                thread_output.display()
+                            ))
+                        } else {
+                            liucast_log::error!(
+                                "app::record_live",
+                                "background pipeline cancelled without a usable output: {error}"
+                            );
+                            Err(error)
+                        }
                     }
                     other => {
                         match &other {
@@ -2186,6 +2277,7 @@ fn run_pipeline_with_preview(
         options.bitrate_kbps,
         options.keyframe_interval
     );
+    preview.set_encoder("VAAPI");
 
     // Optional 9:16 lane: a second VA-API session encodes a portrait canvas
     // composed from the same captured frames. Both outputs write to independent
@@ -2568,12 +2660,49 @@ fn run_pipeline_with_preview(
 
     let mut sampler = ProcessSampler::new();
     let deadline = Instant::now() + options.duration;
+    let mut last_metrics_sample = Instant::now();
+    let mut last_metrics_frames = 0_u64;
+    let mut last_metrics_bytes = 0_u64;
     while Instant::now() < deadline
         && !stop.load(Ordering::Acquire)
         && !cancel.load(Ordering::Acquire)
     {
         thread::sleep(Duration::from_millis(10));
         sampler.sample();
+        // 1 Hz live telemetry for the UI: frames encoded per second, bytes
+        // committed to the local container, instantaneous bitrate and drops
+        // reported by the output queue. All measured, never synthesized.
+        if last_metrics_sample.elapsed() >= Duration::from_secs(1) {
+            let elapsed = last_metrics_sample.elapsed().as_secs_f64().max(0.001);
+            last_metrics_sample = Instant::now();
+            let frames = preview.frames_encoded();
+            let fps = (frames.saturating_sub(last_metrics_frames) as f64 / elapsed) as f32;
+            last_metrics_frames = frames;
+            let bytes = recorder
+                .lock()
+                .ok()
+                .and_then(|recorder| recorder.bytes_written())
+                .unwrap_or(0);
+            let bitrate_bps = if bytes > last_metrics_bytes {
+                ((bytes - last_metrics_bytes) as f64 * 8.0 / elapsed) as u64
+            } else {
+                0
+            };
+            last_metrics_bytes = bytes;
+            let packets_dropped = stream
+                .lock()
+                .ok()
+                .and_then(|stream| stream.output_stats(1))
+                .map(|stats| stats.packets_dropped)
+                .unwrap_or(0);
+            preview.publish_live_metrics(RecordingMetrics {
+                fps,
+                bytes_written: bytes,
+                packets_dropped,
+                bitrate_bps,
+                encoder: "",
+            });
+        }
     }
     if cancel.load(Ordering::Acquire) {
         liucast_log::info!("app::record_live", "pipeline stop requested: cancel");
@@ -3617,5 +3746,60 @@ mod tests {
             .filter(|pixel| **pixel == 0x0000_6000)
             .count();
         assert_eq!(green_floor, 3);
+    }
+
+    #[test]
+    fn preview_sink_exposes_mic_peak_even_when_thumbnail_is_throttled() {
+        let sink = PreviewSink::new();
+        sink.publish_audio(0.9, 1_000_000_000);
+        let update = sink.take_latest();
+        assert!(
+            (update.mic_level - 0.9).abs() < 1e-6,
+            "{}",
+            update.mic_level
+        );
+        assert_eq!(update.system_level, 0.0);
+        // A peak inside the throttle window still reaches the UI meter.
+        sink.publish_audio(0.25, 1_010_000_000);
+        let update = sink.take_latest();
+        assert!(
+            (update.mic_level - 0.25).abs() < 1e-6,
+            "{}",
+            update.mic_level
+        );
+        assert!(
+            update.thumbnails.is_empty(),
+            "thumbnail should be throttled"
+        );
+        // Non-finite peaks are clamped to zero instead of poisoning the meter.
+        sink.publish_audio(f32::NAN, 2_000_000_000);
+        assert_eq!(sink.take_latest().mic_level, 0.0);
+    }
+
+    #[test]
+    fn preview_sink_publishes_live_recording_metrics_with_encoder_label() {
+        let sink = PreviewSink::new();
+        // Before the pipeline publishes anything the metrics are honest zeros.
+        let idle = sink.take_latest().metrics;
+        assert!(!idle.is_active());
+        assert!(idle.encoder.is_empty());
+        sink.set_encoder("VAAPI");
+        sink.record_encoded_frame();
+        sink.record_encoded_frame();
+        assert_eq!(sink.frames_encoded(), 2);
+        sink.publish_live_metrics(RecordingMetrics {
+            fps: 29.5,
+            bytes_written: 4_000_000,
+            packets_dropped: 1,
+            bitrate_bps: 5_900_000,
+            encoder: "",
+        });
+        let metrics = sink.take_latest().metrics;
+        assert!((metrics.fps - 29.5).abs() < 1e-3);
+        assert_eq!(metrics.bytes_written, 4_000_000);
+        assert_eq!(metrics.packets_dropped, 1);
+        assert_eq!(metrics.bitrate_bps, 5_900_000);
+        assert_eq!(metrics.encoder, "VAAPI");
+        assert!(metrics.is_active());
     }
 }

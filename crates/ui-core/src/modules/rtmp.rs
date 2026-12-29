@@ -9,7 +9,7 @@ pub fn status() -> UiModuleStatus {
         Some((availability, reason)) => (state_from_transport(availability), reason),
         None => (
             UiModuleState::Unavailable,
-            "RTMP transport is unavailable".into(),
+            "transporte RTMP no disponible".into(),
         ),
     };
     UiModuleStatus {

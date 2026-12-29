@@ -687,11 +687,13 @@ pub(crate) fn open_dxgi_video(
                             if state.frames.len() >= QUEUE_CAPACITY {
                                 state.frames.pop_front();
                                 state.dropped += 1;
-                                liucast_log::warn!(
-                                    "capture::dxgi",
-                                    "queue full: dropped oldest frame (dropped_total={})",
-                                    state.dropped
-                                );
+                                if state.dropped == 1 || state.dropped % 120 == 0 {
+                                    liucast_log::warn!(
+                                        "capture::dxgi",
+                                        "queue full: dropped oldest frame (dropped_total={})",
+                                        state.dropped
+                                    );
+                                }
                             }
                             state.frames.push_back(CapturedFrame { frame, instant });
                             thread_shared.ready.notify_one();

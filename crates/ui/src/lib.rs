@@ -13,7 +13,8 @@ use liucast_graph::{Graph, NodeKind, NodeThumbnail};
 pub use liucast_ui_core::ViewMode;
 use liucast_ui_core::{
     AudioChannel, ChromeState, ConfigAction, ConfigState, InspectorControl, LeftTab, NodeInspector,
-    OutputDraft, PaletteCategory, PreviewState, RecentEvent, UiCore, UiModuleKind, UiModuleStatus,
+    OutputDraft, PaletteCategory, PreviewState, RecentEvent, RecordingMetrics, UiCore,
+    UiModuleKind, UiModuleStatus,
 };
 use liucast_widget::{CanvasSpec, WidgetKind, WidgetLayout};
 
@@ -29,8 +30,8 @@ pub enum UiError {
 impl fmt::Display for UiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unsupported(feature) => write!(f, "unsupported UI backend: {feature}"),
-            Self::InvalidState(message) => write!(f, "invalid UI state: {message}"),
+            Self::Unsupported(feature) => write!(f, "backend de UI no soportado: {feature}"),
+            Self::InvalidState(message) => write!(f, "estado de UI invalido: {message}"),
         }
     }
 }
@@ -79,6 +80,11 @@ pub enum UiEvent {
     LayerToggleVisible(u64),
     LayerToggleLock(u64),
     ToggleMute(AudioChannel),
+    ToggleSolo(AudioChannel),
+    ChannelGainDelta {
+        channel: AudioChannel,
+        delta: i8,
+    },
     BeginDrag {
         widget: u64,
         x: f64,
@@ -228,6 +234,9 @@ pub struct UiSnapshot {
     pub active_scene: SceneId,
     pub recording: bool,
     pub bytes_written: u64,
+    /// Live recording telemetry (`FPS`, `BITRATE`, `DROPS`, `BYTES`, `ENC`)
+    /// published by the local pipeline; zero fields mean "not reported yet".
+    pub recording_metrics: RecordingMetrics,
     pub status: String,
     pub chrome: ChromeState,
     pub active_canvas: u64,
@@ -246,6 +255,19 @@ pub struct UiSnapshot {
     pub hardware_status: String,
     pub mic_muted: bool,
     pub system_muted: bool,
+    pub master_muted: bool,
+    pub mic_solo: bool,
+    pub system_solo: bool,
+    pub master_solo: bool,
+    pub mic_gain_db: i8,
+    pub system_gain_db: i8,
+    pub master_gain_db: i8,
+    pub mic_level: f32,
+    pub system_level: f32,
+    pub master_level: f32,
+    pub rss_kb: Option<u64>,
+    pub vram_used_bytes: Option<u64>,
+    pub vram_total_bytes: Option<u64>,
     pub encoder_backend: Option<String>,
     pub view_mode: ViewMode,
     pub graph: Graph,
@@ -329,6 +351,7 @@ impl UiSnapshot {
             active_scene: profile.active_scene,
             recording: snapshot.recording,
             bytes_written: snapshot.bytes_written,
+            recording_metrics: snapshot.recording_metrics,
             status: snapshot.status,
             chrome: snapshot.chrome,
             active_canvas: snapshot.active_canvas,
@@ -347,6 +370,19 @@ impl UiSnapshot {
             hardware_status: snapshot.hardware_status,
             mic_muted: snapshot.mic_muted,
             system_muted: snapshot.system_muted,
+            master_muted: snapshot.master_muted,
+            mic_solo: snapshot.mic_solo,
+            system_solo: snapshot.system_solo,
+            master_solo: snapshot.master_solo,
+            mic_gain_db: snapshot.mic_gain_db,
+            system_gain_db: snapshot.system_gain_db,
+            master_gain_db: snapshot.master_gain_db,
+            mic_level: snapshot.mic_level,
+            system_level: snapshot.system_level,
+            master_level: snapshot.master_level,
+            rss_kb: snapshot.rss_kb,
+            vram_used_bytes: snapshot.vram_used_bytes,
+            vram_total_bytes: snapshot.vram_total_bytes,
             encoder_backend,
             view_mode: snapshot.view_mode,
             graph: snapshot.graph,
@@ -399,14 +435,14 @@ pub struct UiModel {
 impl UiModel {
     pub fn new(scenes: Vec<Scene>, active_scene: SceneId) -> Result<Self, UiError> {
         if !scenes.iter().any(|scene| scene.id == active_scene) {
-            return Err(UiError::InvalidState("active scene does not exist"));
+            return Err(UiError::InvalidState("la escena activa no existe"));
         }
         Ok(Self {
             scenes,
             active_scene,
             recording: false,
             bytes_written: 0,
-            status: "ready".into(),
+            status: "listo".into(),
         })
     }
 
@@ -414,31 +450,33 @@ impl UiModel {
         match event {
             UiEvent::StartRecording => {
                 if self.recording {
-                    return Err(UiError::InvalidState("recording is already active"));
+                    return Err(UiError::InvalidState("la grabacion ya esta activa"));
                 }
                 self.recording = true;
                 self.bytes_written = 0;
-                self.status = "recording".into();
+                self.status = "grabando".into();
                 Ok(Some(UiCommand::BeginRecording))
             }
             UiEvent::StopRecording => {
                 if !self.recording {
-                    return Err(UiError::InvalidState("recording is not active"));
+                    return Err(UiError::InvalidState("la grabacion no esta activa"));
                 }
                 self.recording = false;
-                self.status = "stopped".into();
+                self.status = "detenido".into();
                 Ok(Some(UiCommand::FinishRecording))
             }
             UiEvent::SelectScene(id) => {
                 if !self.scenes.iter().any(|scene| scene.id == id) {
-                    return Err(UiError::InvalidState("selected scene does not exist"));
+                    return Err(UiError::InvalidState("la escena seleccionada no existe"));
                 }
                 self.active_scene = id;
                 Ok(None)
             }
             UiEvent::MoveSource { source, x, y } => {
                 if !x.is_finite() || !y.is_finite() {
-                    return Err(UiError::InvalidState("source position must be finite"));
+                    return Err(UiError::InvalidState(
+                        "la posicion de la fuente debe ser finita",
+                    ));
                 }
                 let item = self.source_mut(source)?;
                 item.rect.x = x;
@@ -451,7 +489,9 @@ impl UiModel {
                 height,
             } => {
                 if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-                    return Err(UiError::InvalidState("source size must be positive"));
+                    return Err(UiError::InvalidState(
+                        "el tamano de la fuente debe ser positivo",
+                    ));
                 }
                 let item = self.source_mut(source)?;
                 item.rect.width = width;
@@ -490,6 +530,8 @@ impl UiModel {
             | UiEvent::LayerToggleVisible(_)
             | UiEvent::LayerToggleLock(_)
             | UiEvent::ToggleMute(_)
+            | UiEvent::ToggleSolo(_)
+            | UiEvent::ChannelGainDelta { .. }
             | UiEvent::SetViewMode(_)
             | UiEvent::ApplyGraphPreset
             | UiEvent::SelectNode(_)
@@ -557,7 +599,7 @@ impl UiModel {
             .iter()
             .any(|scene| scene.id == self.active_scene)
         {
-            return Err(UiError::InvalidState("active scene does not exist"));
+            return Err(UiError::InvalidState("la escena activa no existe"));
         }
         let item = self.source_mut(source)?;
         item.rect = item.rect.snap(canvas, threshold).clamp_to(canvas);
@@ -572,6 +614,7 @@ impl UiModel {
             active_scene: self.active_scene,
             recording: self.recording,
             bytes_written: self.bytes_written,
+            recording_metrics: RecordingMetrics::default(),
             status: self.status.clone(),
             chrome: ChromeState::default(),
             active_canvas: 1,
@@ -590,6 +633,19 @@ impl UiModel {
             hardware_status: String::new(),
             mic_muted: false,
             system_muted: false,
+            master_muted: false,
+            mic_solo: false,
+            system_solo: false,
+            master_solo: false,
+            mic_gain_db: 0,
+            system_gain_db: 0,
+            master_gain_db: 0,
+            mic_level: 0.0,
+            system_level: 0.0,
+            master_level: 0.0,
+            rss_kb: None,
+            vram_used_bytes: None,
+            vram_total_bytes: None,
             encoder_backend: None,
             view_mode: ViewMode::Rapido,
             graph: Graph::default(),
@@ -623,7 +679,7 @@ impl UiModel {
             .find(|scene| scene.id == self.active_scene)
             .and_then(|scene| scene.source_mut(source))
             .ok_or(UiError::InvalidState(
-                "source does not exist in active scene",
+                "la fuente no existe en la escena activa",
             ))
     }
 }
@@ -707,7 +763,7 @@ mod tests {
             ]
         );
         assert_eq!(backend.presented().len(), 5);
-        assert_eq!(model.snapshot("linux", "x86_64").status, "stopped");
+        assert_eq!(model.snapshot("linux", "x86_64").status, "detenido");
     }
 
     #[test]

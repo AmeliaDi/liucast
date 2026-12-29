@@ -95,6 +95,7 @@ cambios acumulados.
 | 42 | Viewport adaptable 1280x720+ con grilla nítida (headless y fallback X11/Win32 intactos), separar `[GRABAR]` de `[EMITIR]`; monitor dual `PREVIA/PROGRAMA 16:9` + visor `9:16` con zonas seguras alimentado por el último frame real del pipeline (`GraphRunner::cache`) o mock etiquetado; thumbnails cacheados por nodo con `// TODO(opt-hw)` (zero-copy/DMA-BUF/dirty-rect); mantener `LIOCAST_LOG` + panic hook y tests de resize, 16:9/9:16, caché de miniaturas y estados `Live`/`Contract`/`Unavailable` en `ui-core` y `ui`. | `crates/ui/src/native/mod.rs`: `WIDE_WIDTH=1280`/`WIDE_HEIGHT=720`, `MIN_*` 960x540, `MAX_*` 3840x2160, `Layout`/`layout_for`/`render_ui_sized` (compacto 960x540 = coordenadas históricas exactas), `draw_rapido_center` con monitor 16:9 + visor 9:16 (~30 %) que solo publica `Widget`/`Grip` para el visor editable, `draw_preview_monitor` (`Real` blit nearest / `Mock` patrón dither / `None` `SIN SENAL`), `draw_preview_badge`, `paint_monitor` + nueva `paint_canvas_safe_area` (**bug corregido:** antes `paint_canvas_frame` se dibujaba después del preview y lo borraba), `draw_node_thumbnail(..., cached)` con blit puro sin outline si hay caché; `native/x11.rs`: ventana 1280x720, `PMinSize` 960x540, `ConfigureEvent`/`CONFIGURE_NOTIFY` → `resize()` con imagen nueva y `XDestroyImage` vieja; `native/win32.rs`: `WM_SIZE` → `RawInput::Resize` y campos 1280x720; `native/interaction.rs`: `clamp_window` con `hitmap.window` y `request_redraw` cfg linux/windows. `crates/ui-core/src/lib.rs`: `PreviewSource::{None,Mock,Real}`, `PreviewSlot`, `PreviewState`, `CANVAS_LANDSCAPE/PORTRAIT`, `PREVIEW_MAX_*`, `UiCore::{set_preview_frame, clear_preview, preview, set_node_thumbnail, node_thumbnail}` (valida lienzo/tamaño/len, ignora `seq <=` si el actual es `Real`, swap de buffers); `can_emit()` deja de depender de `recording`. `crates/ui/src/lib.rs`: `UiSnapshot` expone `preview` y `node_thumbnails`. `crates/graph/src/lib.rs`: `NodeThumbnail{seq,width,height,pixels}` (máx 12x10, `new()->Option`, `pixel_at()->Option`), `GraphRunner::{record_thumbnail, thumbnail, thumbnails}`, `new_carrying` conserva thumbnails de nodos supervivientes. `crates/control/src/lib.rs`: reexport `NodeThumbnail` y `StudioController::{record_node_thumbnail, graph_thumbnails}`. `crates/app/src/record_live.rs`: `PreviewSink` con `publish_frame` (downscale nearest `downscale_frame_to_rgb` para `Rgba8`/`Bgra8`/`Nv12`/`Yuv420p` a 160x90 / 90x160, throttle 500 ms, swap de buffers), `publish_audio` (barras en nodo 2), `take_latest() -> PreviewUpdate`, `RecordLiveHandle::preview()`; `run_pipeline` conserva firma vía `run_pipeline_with_preview`. `crates/app/src/main.rs`: `UiRecording` guarda `preview`, `poll()` drena cada ~100 ms y aplica `set_preview_frame`/`set_node_thumbnail`, limpia con `clear_preview` al terminar. Tests nuevos (5 en `ui`, 2 en `record_live`) y corrección de lints `needless_late_init`, `manual_contains`, `chunks_exact_to_as_chunks`. | **Verificado en esta sesión**: `xtask verify` PASS, `xtask matrix` 4/4 PASS (-D warnings), CI simulada 526 passed / 0 failed / 11 ignored; `cargo fmt --all -- --check` clean |
 | 42 | Viewport adaptable 1280x720+ con grilla nítida (headless y fallback X11/Win32 intactos), separar `[GRABAR]` de `[EMITIR]`; monitor dual `PREVIA/PROGRAMA 16:9` + visor `9:16` con zonas seguras alimentado por el último frame real del pipeline (`GraphRunner::cache`) o mock etiquetado; thumbnails cacheados por nodo con `// TODO(opt-hw)` (zero-copy/DMA-BUF/dirty-rect); mantener `LIOCAST_LOG` + panic hook y tests de resize, 16:9/9:16, caché de miniaturas y estados `Live`/`Contract`/`Unavailable` en `ui-core` y `ui`. | `crates/ui/src/native/mod.rs`: `WIDE_WIDTH=1280`/`WIDE_HEIGHT=720`, `MIN_*` 960x540, `MAX_*` 3840x2160, `Layout`/`layout_for`/`render_ui_sized` (compacto 960x540 = coordenadas históricas exactas), `draw_rapido_center` con monitor 16:9 + visor 9:16 (~30 %) que solo publica `Widget`/`Grip` para el visor editable, `draw_preview_monitor` (`Real` blit nearest / `Mock` patrón dither / `None` `SIN SENAL`), `draw_preview_badge`, `paint_monitor` + nueva `paint_canvas_safe_area` (**bug corregido:** antes `paint_canvas_frame` se dibujaba después del preview y lo borraba), `draw_node_thumbnail(..., cached)` con blit puro sin outline si hay caché; `native/x11.rs`: ventana 1280x720, `PMinSize` 960x540, `ConfigureEvent`/`CONFIGURE_NOTIFY` → `resize()` con imagen nueva y `XDestroyImage` vieja; `native/win32.rs`: `WM_SIZE` → `RawInput::Resize` y campos 1280x720; `native/interaction.rs`: `clamp_window` con `hitmap.window` y `request_redraw` cfg linux/windows. `crates/ui-core/src/lib.rs`: `PreviewSource::{None,Mock,Real}`, `PreviewSlot`, `PreviewState`, `CANVAS_LANDSCAPE/PORTRAIT`, `PREVIEW_MAX_*`, `UiCore::{set_preview_frame, clear_preview, preview, set_node_thumbnail, node_thumbnail}` (valida lienzo/tamaño/len, ignora `seq <=` si el actual es `Real`, swap de buffers); `can_emit()` deja de depender de `recording`. `crates/ui/src/lib.rs`: `UiSnapshot` expone `preview` y `node_thumbnails`. `crates/graph/src/lib.rs`: `NodeThumbnail{seq,width,height,pixels}` (máx 12x10, `new()->Option`, `pixel_at()->Option`), `GraphRunner::{record_thumbnail, thumbnail, thumbnails}`, `new_carrying` conserva thumbnails de nodos supervivientes. `crates/control/src/lib.rs`: reexport `NodeThumbnail` y `StudioController::{record_node_thumbnail, graph_thumbnails}`. `crates/app/src/record_live.rs`: `PreviewSink` con `publish_frame` (downscale nearest `downscale_frame_to_rgb` para `Rgba8`/`Bgra8`/`Nv12`/`Yuv420p` a 160x90 / 90x160, throttle 500 ms, swap de buffers), `publish_audio` (barras en nodo 2), `take_latest() -> PreviewUpdate`, `RecordLiveHandle::preview()`; `run_pipeline` conserva firma vía `run_pipeline_with_preview`. `crates/app/src/main.rs`: `UiRecording` guarda `preview`, `poll()` drena cada ~100 ms y aplica `set_preview_frame`/`set_node_thumbnail`, limpia con `clear_preview` al terminar. Tests nuevos (5 en `ui`, 2 en `record_live`) y corrección de lints `needless_late_init`, `manual_contains`, `chunks_exact_to_as_chunks`. | **Verificado en esta sesión**: `xtask verify` PASS, `xtask matrix` 4/4 PASS (-D warnings), CI simulada 526 passed / 0 failed / 11 ignored; `cargo fmt --all -- --check` clean |
 | 43 | Panel izquierdo modular (`ESCENAS` CRUD, `CAPAS` con orden Z/`[O]`/`[L]` y vínculo capa↔nodo, `AGREGAR` con entradas de video/audio, filtros y widgets) e inspector contextual por tipo de nodo con controles reales (video, audio, filtros COLOR/TRAMA, widgets, salidas MKV/TWITCH/YOUTUBE/TIKTOK/RTMP/SRT), cero placeholders, aplicando cada edición por `StudioController::hot_swap_graph`/`apply_graph_edit` con rollback. | `crates/ui-core/src/lib.rs` (42 tests): `NodeParams::{value_for,set_value,step_control,toggle_control,cycle_control}` con clamps, labels públicos `format_label/scale_label/colorspace_label/range_label/bayer_label/color_label/codec_label`, `InspectorControl::{kind,step,param_key,label_es}`, `inspector_rows(kind)` (filas completas por tipo), `NodeInspector.{kind,rows}`, `UiCore::{commit_node_param,node_param_step,node_param_toggle,node_param_cycle,node_param_text_focus,node_param_trigger,create_scene,duplicate_scene,begin_rename_scene,scene_rename_char,scene_rename_backspace,scene_rename_commit,link_layer_node,unlink_layer_node}`, `UiCoreEvent::{CreateScene,DuplicateScene,BeginRenameScene,SceneRenameChar,SceneRenameBackspace,SceneRenameCommit,NodeParamStep,NodeParamToggle,NodeParamCycle,NodeParamTextFocus,NodeParamTrigger,LinkLayerNode,UnlinkLayerNode}`, snapshot `scene_rename`/`inspector_focus_control`. `crates/ui/src/lib.rs`: espejo de eventos/campos en `UiEvent`/`UiSnapshot`. `crates/ui/src/native/mod.rs`: `UiHit::{InspectorRow(control,action),AddNode,SceneAdd,SceneDup,SceneRename,LayerLink}`, `InspectorRowAction`, `NODE_PALETTE` (16 nodos), paleta compacta 2 columnas + rejilla `NODOS:` en wide/compacto, `[+]`/`[D]`/`[R]` en ESCENAS con campo de renombrado, botón `N` en CAPAS, `draw_node_inspector` pinta `inspector.rows` completas (Step/Toggle/Cycle/Text/Trigger) con valores reales en español. `crates/ui/src/native/interaction.rs`: `Key::Enter`, `scene_renaming` + `sync_flags` de 3 args, brazos de todos los hits nuevos. `crates/ui/src/native/{x11,win32}.rs`: `sync_flags(..., scene_rename.is_some())`. `crates/app/src/main.rs`: `apply_ui_event` con los 13 eventos nuevos. Tests: `ui-core` 7 nuevos, `ui` 5 nuevos + `dump_ui_bmps_for_visual_review` (`#[ignore]`, BMPs en `/tmp`), `interaction` 1 nuevo (`scene_renaming_owns_characters_and_enter_commits`). Lints corregidos: `needless_return`, `unnecessary_get_then_check`. | **Verificado en esta sesión**: `xtask verify` PASS, `xtask matrix` 4/4 PASS (-D warnings), CI simulada 546 passed / 0 failed / 12 ignored; `liucast-ui` 51 passed + 1 ignored, `liucast-ui-core` 42 passed, `liucast-app` 35 passed + 1 ignored |
+| 44 | Grafo de nodos robusto (puertos tipados, conectores, subgrafos colapsables, `[B][M][S]`, selección múltiple/marquee/desconexión rápida/búsqueda por categoría, todo en español, sin booleano crudo ni texto truncado) + mezclador inferior con vúmetros `MIC`/`SISTEMA`/`MASTER` (`[MUTE]`/`[SOLO]`/ganancia) y telemetría `CPU`/`GPU`/`ENC`/`FPS`/`DROPS`/`BITRATE`/`RSS`/`VRAM` + QA visual y estabilidad. | `crates/sys/src/lib.rs`: `rss_kb()`, `vram_used_total_bytes()` (Linux; `None` en otros objetivos) con `// TODO(opt-hw)`. `crates/ui-core/src/lib.rs`: `AudioChannel::{Mic,System,Master}` (`label_es`), `RecordingMetrics{fps,bytes_written,packets_dropped,bitrate_bps,encoder}` (`is_active`), `UiCoreEvent::{ToggleSolo,ChannelGainDelta}`, `UiCore::{set_solo,toggle_solo,adjust_gain,set_audio_level,set_system_telemetry,set_recording_metrics,clear_recording_metrics}`; snapshot con `master_muted/master_solo/master_gain_db/master_level/rss_kb/vram_used_bytes/vram_total_bytes/recording_metrics`; `StartRecording` resetea métricas y `report_recording_end` las limpia. `crates/ui/src/lib.rs`: `UiSnapshot.{recording_metrics}`. `crates/ui/src/native/mod.rs`: mezclador de 3 filas con 8 segmentos por nivel real, `[MUTE]`/`[SOLO]`/`-/+` (`UiHit::{MuteMaster,Solo,GainDown,GainUp}`), `telemetry_memory_line()` (`RSS`/`VRAM`), `telemetry_line()` con métricas locales si `recording && local.is_active()`, `wrap_words()` (3 líneas sin cortar palabras) + `MODULE_H=60`, `node_type_label_es()`. `crates/ui/src/native/interaction.rs`: brazos de los hits nuevos. `crates/app/src/main.rs`: `sample_system_telemetry` a 1 Hz, `hardware_status` con `vendor:device`, `apply_ui_event` con `ToggleSolo`/`ChannelGainDelta`, `UiRecording::poll` aplica `set_recording_metrics`/`clear_recording_metrics`. `crates/app/src/record_live.rs`: `PreviewSink::{record_encoded_frame,frames_encoded,set_encoder,publish_live_metrics}`, `PreviewUpdate.metrics`, muestreo a 1 Hz (fps, bytes, bitrate delta, `packets_dropped`), `system_peak_bits` con `// TODO(opt-hw)`, cancelación conserva MKV usable (`grabacion guardada: … | aviso: …`). `crates/capture/src/{linux,windows}/*`: throttle de avisos de cola llena (1.º y cada 120). `crates/transport/src/lib.rs` y `crates/ui-core/src/modules/*`: textos en español. Tests nuevos (9): `recording_metrics_publish_live_samples_and_clear_on_stop`, `master_bus_derives_level_and_solo_and_gain_clamp`, `system_telemetry_stores_rss_and_vram_samples` (`ui-core`), `rss_and_vram_samples_are_sane_when_available` (`sys`), `mixer_meters_reflect_real_levels_and_telemetry_reports_memory`, `telemetry_line_uses_live_local_metrics_while_recording`, `module_detail_wraps_at_word_boundaries_without_cutting_words` (`ui`), `preview_sink_exposes_mic_peak_even_when_thumbnail_is_throttled`, `preview_sink_publishes_live_recording_metrics_with_encoder_label` (`app`). | **Verificado en esta sesión**: `cargo fmt --all -- --check` clean; `xtask verify` PASS; `xtask matrix` 4/4 PASS (-D warnings); CI simulada 555 passed / 0 failed / 12 ignored; QA real X11 con OCR (`FPS 2 | DROPS 0 | BITRATE 1639 KBPS | SALIDAS ... ACTIVAS`), MKV conservado al cancelar (3.9 MB, `ffprobe` H.264 2560x1440 + AAC) y throttle confirmado (4 avisos en ~12 s vs ~411). Límites: `SISTEMA` en `0.0` honesto hasta captura del monitor sink; build debug a 2560x1440 no alcanza tiempo real |
 
 ### Prompts de continuación repetidos
 
@@ -161,17 +162,28 @@ cargo run -q -p xtask -- matrix
 # → matrix: 4 of 4 targets checked; runtime tests only ran on the host target
 #   (x86_64/aarch64 Linux y Windows MSVC; aviso esperado de DLL Blood omitida en Windows cross)
 
-# Reproducción del entorno de CI (sin portal/ALSA/DRM; fase 41 y usada en la fase 42):
+# Reproducción del entorno de CI (sin portal/ALSA/DRM; fase 41 y usada en la fase 44):
 mkdir -p /tmp/empty-runtime
 env -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY \
   XDG_RUNTIME_DIR=/tmp/empty-runtime cargo test --workspace -- --test-threads=1
-# → 526 passed; 0 failed; 11 ignored
+# → 555 passed; 0 failed; 12 ignored
 
 cargo test -p liucast-ui -p liucast-ui-core -p liucast-control -p liucast-graph --lib
-# → 45 / 34 / 13 / 24 ok
+# → 45 / 34 / 13 / 24 ok (fase 42); en fase 44: ui 55, ui-core 45, app 39
 ```
 
-Fase 40 (para evidencia previa de la UI, no re-ejecutada en la fase 42):
+QA real de la fase 44 (host Linux X11, 2560x1440, build debug):
+
+```sh
+LIOCAST_LOG=trace LIOCAST_LOG_FILE=target/ui-qa.log ./target/debug/liucast ui
+# → ui: backend=X11; modules=[("twitch", Live), ("youtube", Live), ("tiktok", Contract), ("rtmp", Live), ("srt", Contract)]
+# F5 inicia grabación real VA-API 2560x1440 H.264+AAC → MKV
+# Telemetría leída por OCR (tesseract eng): FPS 2 | DROPS 0 | BITRATE 1639 KBPS | SALIDAS ... ACTIVAS
+# F5 de nuevo → "grabacion guardada: /home/marcy/Videos/liucast-1798535894.mkv (3.9 MB) | aviso: ..."
+# ffprobe: h264 2560x1440 + aac; throttle de cola llena: 4 avisos en ~12 s (antes ~411)
+```
+
+Fase 40 (para evidencia previa de la UI, no re-ejecutada en la fase 44):
 
 ```sh
 cargo build -p liucast-app --bin liucast
@@ -215,27 +227,28 @@ esta sesión; la cobertura es la suite automática (`wide_layout_1280x720_*`,
 
 | Crate | Tests | Crate | Tests | Crate | Tests |
 |---|---:|---|---:|---|---:|
-| `video` | 64 | `net` | 64 | `ui` | 45 |
-| `app` | 37 | `ui-core` | 34 | `platform` | 30 |
-| `codec` | 29 | `encoder` | 26 | `audio` | 25 |
-| `graph` | 24 | `rtmp` | 17 | `container` | 15 |
-| `control` | 13 | `auth` | 13 | `xtask` | 12 |
+| `video` | 64 | `net` | 64 | `ui` | 55 |
+| `ui-core` | 45 | `app` | 39 | `platform` | 30 |
+| `codec` | 29 | `graph` | 28 | `encoder` | 26 |
+| `audio` | 25 | `rtmp` | 17 | `control` | 15 |
+| `container` | 15 | `auth` | 13 | `xtask` | 12 |
 | `capture` | 12 | `transport` | 10 | `stream` | 9 |
 | `mkv` | 9 | `hw-probe` | 7 | `blood` | 7 |
 | `widget` | 6 | `media` | 6 | `log` | 6 |
-| `encoding` | 6 | `sys` | 4 | `core` | 4 |
+| `encoding` | 6 | `sys` | 5 | `core` | 4 |
 | `replay` | 3 | `secrets` | 2 | `hal` | 2 |
-| **Total** | **541** | | | | |
+| **Total** | **571** | | | | |
 
 ### 3.3 Conteo de `TODO(opt-hw)` y estado de git
 
-- `grep -rn "TODO(opt-hw)" crates --include='*.rs'` → **77** marcadores en
-  código fuente (antes 73).
-- `HANDOFF_OPT.md` → **22** referencias/marcadores priorizados.
-- `git log --oneline` → 18 commits en `main`; `HEAD` = `252c43f` (`origin/main`,
-  tag `v0.2.0`); la fase 42 está en el árbol de trabajo (10 archivos
-  modificados) hasta el commit de cierre.
-- `git status --porcelain` → modificado durante la fase 42; vacío tras el
+- `grep -rn "TODO(opt-hw)" crates --include='*.rs'` → **80** marcadores en
+  código fuente (antes 77).
+- `HANDOFF_OPT.md` → referencias/marcadores priorizados actualizados con la
+  fase 44.
+- `git log --oneline` → 22 commits en `main`; `HEAD` = `325792f`
+  (`origin/main` previo al commit de cierre de la fase 44); la fase 44 está en
+  el árbol de trabajo (18 archivos modificados) hasta el commit de cierre.
+- `git status --porcelain` → modificado durante la fase 44; vacío tras el
   commit de cierre.
 - Tags locales/remotos: `v0.1.0` (`9345f9c`), `v0.1.1` (`5e9d657`) y `v0.2.0`
   (creado en la fase 40).
@@ -280,9 +293,11 @@ esta sesión; la cobertura es la suite automática (`wide_layout_1280x720_*`,
    credenciales reales; TikTok sigue `Contract`/`Unavailable`.
 7. **Seguridad:** secretos en `String`/`[u8]` sin zeroización; TLS es subconjunto
    mínimo no auditado; no usar aún como garantía de producción.
-8. **Rendimiento:** 77 `TODO(opt-hw)` pendientes (SIMD/AVX2/NEON, zero-copy
+8. **Rendimiento:** 80 `TODO(opt-hw)` pendientes (SIMD/AVX2/NEON, zero-copy
    DMA-BUF/D3D11, ring buffers SPSC, TLS con AES-NI/ARMv8, UI dirty-rect, RCU
-   para hot-swap, MDCT AAC/Opus, downscale/blit del preview, etc.).
+   para hot-swap, MDCT AAC/Opus, downscale/blit del preview, caché de
+   `rss_kb`/`vram_used_total_bytes` en `crates/sys`, captura del monitor sink
+   para el nivel `SISTEMA` en `PreviewSink::system_peak_bits`).
 11. **Preview en vivo solo en Linux:** `PreviewSink` lo alimenta `record-live`
     desde el hilo de captura; en Windows el monitor wide pinta patrón `Mock` o
     `SIN SENAL` y no hay prueba de rendimiento del renderer wide a 1280x720+
@@ -293,6 +308,14 @@ esta sesión; la cobertura es la suite automática (`wide_layout_1280x720_*`,
    este documento.
 10. **`legacy/`:** referenciado en docs históricas pero ausente del árbol; no
     forma parte del workspace activo ni de esta bitácora como código.
+12. **Mezclador/telemetría (fase 44):** el nivel `SISTEMA` del mezclador
+    permanece en `0.0` honesto hasta que exista captura del monitor sink
+    (PipeWire/ALSA) o del loopback WASAPI; los vúmetros se refrescan a ~10 Hz
+    y la telemetría a 1 Hz; en build debug a 2560x1440 la grabación rinde
+    ~2–25 fps y supera el límite de deriva de 100 ms por coste CPU (usar
+    `--release` para pruebas de grabación; `record-live` release mide
+    30.02 fps con 61 ms). No hay test visual automatizado del mezclador: la
+    evidencia es QA manual con OCR sobre captura X11.
 
 ---
 

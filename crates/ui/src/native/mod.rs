@@ -5,9 +5,10 @@ use liucast_graph::{
 };
 use liucast_ui_core::{
     bayer_label, codec_label, color_label, colorspace_label, format_label, range_label,
-    scale_label, ChromeState, ConfigState, ConfigTarget, InspectorControl, InspectorControlKind,
-    LeftTab, NodeInspector, NodeParams, PaletteCategory, PreviewSlot, PreviewSource, RecentTopic,
-    UiModuleKind, UiModuleState, ViewMode, CANVAS_LANDSCAPE, CANVAS_PORTRAIT,
+    scale_label, AudioChannel, ChromeState, ConfigState, ConfigTarget, InspectorControl,
+    InspectorControlKind, LeftTab, NodeInspector, NodeParams, PaletteCategory, PreviewSlot,
+    PreviewSource, RecentTopic, UiModuleKind, UiModuleState, ViewMode, CANVAS_LANDSCAPE,
+    CANVAS_PORTRAIT,
 };
 use liucast_widget::{CanvasSpec, Widget, WidgetKind};
 
@@ -84,7 +85,7 @@ impl NativeBackend {
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             Err(UiError::Unsupported(
-                "native windows are implemented for Linux and Windows",
+                "las ventanas nativas estan implementadas para Linux y Windows",
             ))
         }
     }
@@ -201,10 +202,25 @@ const PORT_WIDGET_COLOR: u32 = 0x00e8_c030;
 const PORT_CONTROL_COLOR: u32 = 0x00d8_3838;
 
 // Bottom bar split: mixer on the left, telemetry on the right.
-const MIXER_LABEL_X: i32 = 34;
-const MIXER_BARS_X: i32 = 82;
-const MIXER_MUTE_X: i32 = 158;
-const MIXER_MUTE_W: i32 = 62;
+// Each of the three rows (MIC / SISTEMA / MASTER) holds the bitmap level
+// bars, a [MUTE] and [SOLO] toggle and a -/+ gain fader with its value in dB.
+const MIXER_LABEL_X: i32 = 32;
+const MIXER_BARS_X: i32 = 76;
+const MIXER_BARS_SEGMENTS: i32 = 8;
+const MIXER_BARS_STEP: i32 = 4;
+const MIXER_BARS_W: i32 = 3;
+const MIXER_MUTE_X: i32 = 110;
+const MIXER_MUTE_W: i32 = 28;
+const MIXER_SOLO_X: i32 = 140;
+const MIXER_SOLO_W: i32 = 28;
+const MIXER_GAIN_DEC_X: i32 = 170;
+const MIXER_GAIN_DEC_W: i32 = 10;
+const MIXER_GAIN_VAL_X: i32 = 181;
+const MIXER_GAIN_VAL_W: i32 = 32;
+const MIXER_GAIN_INC_X: i32 = 214;
+const MIXER_GAIN_INC_W: i32 = 10;
+const MIXER_ROW_STEP: i32 = 17;
+const MIXER_BUTTON_H: i32 = 13;
 const TELEMETRY_X: i32 = 232;
 const TELEMETRY_RIGHT: i32 = 936;
 
@@ -217,8 +233,8 @@ const PALETTE_STEP: i32 = 44;
 const MODULE_X: i32 = 804;
 const MODULE_Y: i32 = 116;
 const MODULE_W: i32 = 132;
-const MODULE_H: i32 = 56;
-const MODULE_STEP: i32 = 61;
+const MODULE_H: i32 = 60;
+const MODULE_STEP: i32 = 62;
 
 const MODAL_RECT: (i32, i32, i32, i32) = (240, 100, 480, 340);
 
@@ -290,6 +306,10 @@ pub(crate) enum UiHit {
     },
     MuteMic,
     MuteSystem,
+    MuteMaster,
+    Solo(AudioChannel),
+    GainDown(AudioChannel),
+    GainUp(AudioChannel),
     ConfigClose,
     ConfigFocusText,
     ConfigWidgetSize(i32),
@@ -720,6 +740,69 @@ fn clip_line(text: &str, max_chars: usize) -> String {
     line
 }
 
+/// Wraps `text` in at most `max_lines` lines of `max_chars`, breaking only at
+/// word boundaries. When the text does not fit, the last line ends with a dot
+/// instead of cutting a word in half.
+fn wrap_words(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    if text.chars().count() <= max_chars {
+        return vec![text.to_string()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut truncated = false;
+    for word in text.split_whitespace() {
+        let needed = if current.is_empty() {
+            word.chars().count()
+        } else {
+            current.chars().count() + 1 + word.chars().count()
+        };
+        if needed <= max_chars {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        } else if lines.len() + 1 >= max_lines && !current.is_empty() {
+            // There is no further line available before this word.
+            truncated = true;
+            break;
+        } else {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+            }
+            if word.chars().count() > max_chars {
+                lines.push(clip_line(word, max_chars));
+                truncated = true;
+                break;
+            }
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if truncated {
+        if let Some(last) = lines.last_mut() {
+            if last.chars().count() < max_chars {
+                last.push('.');
+            } else {
+                last.pop();
+                last.push('.');
+            }
+        }
+    }
+    lines
+}
+
+/// Spanish type label of a node kind for the palette rows.
+fn node_type_label_es(kind: NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Capture(_) => "CAPTURA",
+        NodeKind::Filter(_) => "FILTRO",
+        NodeKind::Widget(_) => "WIDGET",
+        NodeKind::Output(_) => "SALIDA",
+    }
+}
+
 fn widget_opacity(widget: &Widget) -> i32 {
     widget
         .config
@@ -780,10 +863,19 @@ struct Layout {
     mixer_bars_x: i32,
     mixer_mute_x: i32,
     mixer_mute_w: i32,
+    mixer_solo_x: i32,
+    mixer_solo_w: i32,
+    mixer_gain_dec_x: i32,
+    mixer_gain_dec_w: i32,
+    mixer_gain_val_x: i32,
+    mixer_gain_val_w: i32,
+    mixer_gain_inc_x: i32,
+    mixer_gain_inc_w: i32,
     mixer_separator_x: i32,
     telemetry_x: i32,
     telemetry_right: i32,
     mixed_rows_y: i32,
+    mixer_row_step: i32,
     modal: (i32, i32, i32, i32),
     chrome_hint_y: i32,
 }
@@ -835,10 +927,19 @@ fn layout_for(width: usize, height: usize) -> Layout {
             mixer_bars_x: MIXER_BARS_X,
             mixer_mute_x: MIXER_MUTE_X,
             mixer_mute_w: MIXER_MUTE_W,
+            mixer_solo_x: MIXER_SOLO_X,
+            mixer_solo_w: MIXER_SOLO_W,
+            mixer_gain_dec_x: MIXER_GAIN_DEC_X,
+            mixer_gain_dec_w: MIXER_GAIN_DEC_W,
+            mixer_gain_val_x: MIXER_GAIN_VAL_X,
+            mixer_gain_val_w: MIXER_GAIN_VAL_W,
+            mixer_gain_inc_x: MIXER_GAIN_INC_X,
+            mixer_gain_inc_w: MIXER_GAIN_INC_W,
             mixer_separator_x: 226,
             telemetry_x: TELEMETRY_X,
             telemetry_right: TELEMETRY_RIGHT,
             mixed_rows_y: 456,
+            mixer_row_step: MIXER_ROW_STEP,
             modal: MODAL_RECT,
             chrome_hint_y: 88,
         };
@@ -935,17 +1036,26 @@ fn layout_for(width: usize, height: usize) -> Layout {
             right_panel.0 + 8,
             right_panel.1 + 24,
             right_panel.2 - 16,
-            56,
+            60,
         ),
-        module_step: 61,
-        mixer_label_x: bottom_panel.0 + 18,
-        mixer_bars_x: bottom_panel.0 + 66,
-        mixer_mute_x: bottom_panel.0 + 142,
-        mixer_mute_w: 62,
+        module_step: 62,
+        mixer_label_x: bottom_panel.0 + 16,
+        mixer_bars_x: bottom_panel.0 + 60,
+        mixer_mute_x: bottom_panel.0 + 94,
+        mixer_mute_w: MIXER_MUTE_W,
+        mixer_solo_x: bottom_panel.0 + 124,
+        mixer_solo_w: MIXER_SOLO_W,
+        mixer_gain_dec_x: bottom_panel.0 + 154,
+        mixer_gain_dec_w: MIXER_GAIN_DEC_W,
+        mixer_gain_val_x: bottom_panel.0 + 165,
+        mixer_gain_val_w: MIXER_GAIN_VAL_W,
+        mixer_gain_inc_x: bottom_panel.0 + 198,
+        mixer_gain_inc_w: MIXER_GAIN_INC_W,
         mixer_separator_x: bottom_panel.0 + 210,
         telemetry_x: bottom_panel.0 + 216,
         telemetry_right: bottom_panel.0 + bottom_panel.2 - 8,
         mixed_rows_y: bottom_panel.1 + 20,
+        mixer_row_step: MIXER_ROW_STEP,
         modal,
         chrome_hint_y: menu_bar.1 + 44,
     }
@@ -1719,26 +1829,48 @@ pub(crate) fn render_ui_sized(
         if snapshot.recording { RED } else { GREEN },
     );
 
-    // Audio mixer (left): mic + system bit bars and mute toggles.
+    // Audio mixer (left): three rows (MIC / SISTEMA / MASTER) with bitmap
+    // level bars, MUTE/SOLO toggles and a -/+ gain fader in dB. Levels come
+    // from the live snapshot, never from a fake animation.
     draw_text(
         &mut pixels,
         width,
         height,
         layout.mixer_label_x,
-        layout.bottom_panel.1 + 8,
+        layout.bottom_panel.1 + 5,
         1,
         NAVY,
         "MEZCLADOR",
         layout.mixer_mute_x + layout.mixer_mute_w,
     );
-    for (row, (name, muted, hit)) in [
-        ("MIC", snapshot.mic_muted, UiHit::MuteMic),
-        ("SISTEMA", snapshot.system_muted, UiHit::MuteSystem),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let y = layout.mixed_rows_y + row as i32 * 20;
+    let rows = [
+        (
+            AudioChannel::Mic,
+            snapshot.mic_muted,
+            snapshot.mic_solo,
+            snapshot.mic_gain_db,
+            snapshot.mic_level,
+            UiHit::MuteMic,
+        ),
+        (
+            AudioChannel::System,
+            snapshot.system_muted,
+            snapshot.system_solo,
+            snapshot.system_gain_db,
+            snapshot.system_level,
+            UiHit::MuteSystem,
+        ),
+        (
+            AudioChannel::Master,
+            snapshot.master_muted,
+            snapshot.master_solo,
+            snapshot.master_gain_db,
+            snapshot.master_level,
+            UiHit::MuteMaster,
+        ),
+    ];
+    for (row, (channel, muted, solo, gain_db, level, mute_hit)) in rows.into_iter().enumerate() {
+        let y = layout.mixed_rows_y + row as i32 * layout.mixer_row_step;
         draw_text(
             &mut pixels,
             width,
@@ -1746,20 +1878,19 @@ pub(crate) fn render_ui_sized(
             layout.mixer_label_x,
             y + 3,
             1,
-            DARK,
-            name,
-            layout.mixer_bars_x,
+            if muted { SHADOW } else { DARK },
+            channel.label_es(),
+            layout.mixer_bars_x - 2,
         );
-        let seed = if muted { 0 } else { row as u32 + 1 };
-        for segment in 0..8u32 {
-            let level = if muted {
-                0
-            } else {
-                (7 - ((segment * 2 + seed * 3) % 5)).min(7)
-            };
+        let lit = if muted {
+            0
+        } else {
+            (level.clamp(0.0, 1.0) * MIXER_BARS_SEGMENTS as f32).round() as i32
+        };
+        for segment in 0..MIXER_BARS_SEGMENTS {
             let color = if muted {
                 SHADOW
-            } else if segment >= level {
+            } else if segment >= lit {
                 DARK
             } else if segment < 4 {
                 GREEN
@@ -1772,10 +1903,10 @@ pub(crate) fn render_ui_sized(
                 &mut pixels,
                 width,
                 height,
-                layout.mixer_bars_x + segment as i32 * 9,
+                layout.mixer_bars_x + segment * MIXER_BARS_STEP,
                 y + 1,
-                6,
-                11,
+                MIXER_BARS_W,
+                MIXER_BUTTON_H - 3,
                 color,
             );
         }
@@ -1783,13 +1914,71 @@ pub(crate) fn render_ui_sized(
             &mut pixels,
             width,
             height,
-            (layout.mixer_mute_x, y, layout.mixer_mute_w, 14),
-            if muted { "MUTE SI" } else { "MUTE NO" },
+            (layout.mixer_mute_x, y, layout.mixer_mute_w, MIXER_BUTTON_H),
+            "MUTE",
             muted,
             if muted { RED } else { FACE },
             if muted { LIGHT } else { DARK },
             &mut regions,
-            hit,
+            mute_hit,
+        );
+        small_button(
+            &mut pixels,
+            width,
+            height,
+            (layout.mixer_solo_x, y, layout.mixer_solo_w, MIXER_BUTTON_H),
+            "SOLO",
+            solo,
+            if solo { GREEN } else { FACE },
+            if solo { LIGHT } else { DARK },
+            &mut regions,
+            UiHit::Solo(channel),
+        );
+        small_button(
+            &mut pixels,
+            width,
+            height,
+            (
+                layout.mixer_gain_dec_x,
+                y,
+                layout.mixer_gain_dec_w,
+                MIXER_BUTTON_H,
+            ),
+            "-",
+            false,
+            FACE,
+            DARK,
+            &mut regions,
+            UiHit::GainDown(channel),
+        );
+        let gain_text = format!("{gain_db:+}dB");
+        draw_text(
+            &mut pixels,
+            width,
+            height,
+            layout.mixer_gain_val_x + 2,
+            y + 3,
+            1,
+            if gain_db == 0 { SHADOW } else { NAVY },
+            &gain_text,
+            layout.mixer_gain_val_x + layout.mixer_gain_val_w,
+        );
+        small_button(
+            &mut pixels,
+            width,
+            height,
+            (
+                layout.mixer_gain_inc_x,
+                y,
+                layout.mixer_gain_inc_w,
+                MIXER_BUTTON_H,
+            ),
+            "+",
+            false,
+            FACE,
+            DARK,
+            &mut regions,
+            UiHit::GainUp(channel),
         );
     }
     rectangle(
@@ -1828,7 +2017,15 @@ pub(crate) fn render_ui_sized(
         &telemetry,
         layout.telemetry_right,
     );
-    let hw_text: String = snapshot.hardware_status.chars().take(110).collect();
+    let hw_text: String = format!(
+        "{} | {}",
+        snapshot
+            .hardware_status
+            .chars()
+            .take(80)
+            .collect::<String>(),
+        telemetry_memory_line(snapshot)
+    );
     draw_text(
         &mut pixels,
         width,
@@ -1959,20 +2156,44 @@ pub(crate) fn render_ui_sized(
 /// from live snapshot fields only, so the UI never invents a connection or
 /// a raw boolean.
 fn telemetry_line(snapshot: &UiSnapshot) -> String {
+    let local = snapshot.recording_metrics;
+    let local_active = snapshot.recording && local.is_active();
     let cpu = snapshot
         .cpu_load_percent
         .map(|value| format!("{value:.0}%"))
         .unwrap_or_else(|| "--".into());
     let gpu = gpu_label(snapshot);
+    let local_encoder = if local.encoder.is_empty() {
+        None
+    } else {
+        Some(local.encoder)
+    };
     let enc = snapshot
         .encoder_backend
         .as_deref()
+        .or(local_encoder)
         .map(|name| name.to_uppercase())
         .unwrap_or_else(|| "--".into());
-    let fps = if snapshot.recording && snapshot.target_fps > 0 {
+    let fps = if local_active && local.fps > 0.0 {
+        format!("{:.0}", local.fps)
+    } else if snapshot.recording && snapshot.target_fps > 0 {
         snapshot.target_fps.to_string()
     } else {
         "--".into()
+    };
+    let drops = if snapshot.streaming {
+        snapshot.packets_dropped
+    } else if local_active {
+        local.packets_dropped
+    } else {
+        snapshot.packets_dropped
+    };
+    let bitrate_bps = if snapshot.streaming {
+        snapshot.bitrate_bps
+    } else if local_active {
+        local.bitrate_bps
+    } else {
+        snapshot.bitrate_bps
     };
     format!(
         "CPU {} | GPU {} | ENC {} | FPS {} | DROPS {} | BITRATE {} KBPS | SALIDAS {} ACTIVAS",
@@ -1980,10 +2201,27 @@ fn telemetry_line(snapshot: &UiSnapshot) -> String {
         gpu,
         enc,
         fps,
-        snapshot.packets_dropped,
-        snapshot.bitrate_bps / 1000,
+        drops,
+        bitrate_bps / 1000,
         snapshot.active_outputs
     )
+}
+
+/// Process/hardware memory part of the telemetry bar: `RSS 123MB | VRAM
+/// 512/8192MB`. Missing samples render as `--` so the UI never invents a
+/// value.
+fn telemetry_memory_line(snapshot: &UiSnapshot) -> String {
+    let rss = snapshot
+        .rss_kb
+        .map(|kb| format!("{}MB", kb / 1024))
+        .unwrap_or_else(|| "--".into());
+    let vram = match (snapshot.vram_used_bytes, snapshot.vram_total_bytes) {
+        (Some(used), Some(total)) => {
+            format!("{}/{}MB", used / (1024 * 1024), total / (1024 * 1024))
+        }
+        _ => "--".into(),
+    };
+    format!("RSS {rss} | VRAM {vram}")
 }
 
 /// Extracts the GPU id from the hardware status line (e.g. `HW: GPU 1002:73ff`)
@@ -2210,18 +2448,20 @@ fn draw_modules_panel(
                 UiHit::ModuleToggle(module.kind),
             );
         } else {
-            let detail = clip_line(&module.detail, 19);
-            draw_text(
-                pixels,
-                width,
-                height,
-                x + 5,
-                y + 38,
-                1,
-                SHADOW,
-                &detail,
-                x + mw - 6,
-            );
+            let lines = wrap_words(&module.detail, ((mw - 10) / 6).max(4) as usize, 3);
+            for (index, line) in lines.iter().enumerate() {
+                draw_text(
+                    pixels,
+                    width,
+                    height,
+                    x + 5,
+                    y + 33 + index as i32 * 9,
+                    1,
+                    SHADOW,
+                    line,
+                    x + mw - 5,
+                );
+            }
         }
     }
     if snapshot.modules.is_empty() {
@@ -3621,7 +3861,7 @@ fn draw_graph_panel(
         let row_chars = ((overlay_w - 12) / 6).max(4) as usize;
         for (index, kind) in snapshot.palette_results.iter().take(rows).enumerate() {
             let row_y = overlay_y + 2 + index as i32 * 13;
-            let line = format!("{} {}", kind.label_es(), kind.type_name());
+            let line = format!("{} {}", kind.label_es(), node_type_label_es(*kind));
             draw_text(
                 pixels,
                 width,
@@ -4783,15 +5023,50 @@ mod tests {
         let mut core = UiCore::default();
         core.apply(UiCoreEvent::ToggleMute(AudioChannel::Mic))
             .unwrap();
+        core.apply(UiCoreEvent::SetAudioLevel {
+            channel: AudioChannel::Mic,
+            level: 0.9,
+        })
+        .unwrap();
         let snapshot = UiSnapshot::from_core(&core);
         assert_eq!(snapshot.active_outputs, 0);
         assert!(snapshot.mic_muted);
         assert!(!snapshot.system_muted);
+        assert_eq!(snapshot.master_level, 0.0, "muted mic must silence master");
         let rendered = render_ui(&snapshot);
         let hit = |x: i32, y: i32| rendered.hitmap.hit(x, y);
-        // Mixer lives on the left half of the bottom bar.
-        assert_eq!(hit(189, 463), Some(UiHit::MuteMic));
-        assert_eq!(hit(189, 483), Some(UiHit::MuteSystem));
+        let center = |hit: UiHit| -> (i32, i32) {
+            let region = rendered
+                .hitmap
+                .regions
+                .iter()
+                .find(|region| region.hit == hit)
+                .unwrap_or_else(|| panic!("missing mixer region for {hit:?}"));
+            (
+                (region.rect.x + region.rect.width / 2.0) as i32,
+                (region.rect.y + region.rect.height / 2.0) as i32,
+            )
+        };
+        // Mixer lives on the left half of the bottom bar with three rows.
+        for hit_kind in [
+            UiHit::MuteMic,
+            UiHit::MuteSystem,
+            UiHit::MuteMaster,
+            UiHit::Solo(AudioChannel::Mic),
+            UiHit::Solo(AudioChannel::System),
+            UiHit::Solo(AudioChannel::Master),
+            UiHit::GainDown(AudioChannel::Mic),
+            UiHit::GainUp(AudioChannel::Mic),
+            UiHit::GainDown(AudioChannel::Master),
+            UiHit::GainUp(AudioChannel::Master),
+        ] {
+            let (x, y) = center(hit_kind);
+            assert_eq!(hit(x, y), Some(hit_kind), "region {hit_kind:?} unreachable");
+            assert!(
+                x < 232,
+                "mixer control {hit_kind:?} must stay left of telemetry"
+            );
+        }
         // The status text must carry the numeric count, never a raw `false`.
         let status = rendered_status_line(&snapshot);
         assert!(status.contains("ACTIVAS"), "status was {status:?}");
@@ -4799,6 +5074,105 @@ mod tests {
         assert!(status.contains("CPU "), "status was {status:?}");
         assert!(status.contains("GPU "), "status was {status:?}");
         assert!(status.contains("BITRATE "), "status was {status:?}");
+    }
+
+    #[test]
+    fn mixer_meters_reflect_real_levels_and_telemetry_reports_memory() {
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::SetAudioLevel {
+            channel: AudioChannel::Mic,
+            level: 0.0,
+        })
+        .unwrap();
+        let quiet = UiSnapshot::from_core(&core);
+        let quiet_pixels = render_ui(&quiet).pixels;
+        core.apply(UiCoreEvent::SetAudioLevel {
+            channel: AudioChannel::Mic,
+            level: 0.9,
+        })
+        .unwrap();
+        let loud = UiSnapshot::from_core(&core);
+        assert!((loud.mic_level - 0.9).abs() < 1e-6);
+        assert!((loud.master_level - 0.9).abs() < 1e-6);
+        let loud_pixels = render_ui(&loud).pixels;
+        let green_count = |pixels: &[u32], y_start: i32| -> usize {
+            (76..108)
+                .flat_map(|x| {
+                    (y_start..y_start + 13).map(move |y| y as usize * NATIVE_WIDTH + x as usize)
+                })
+                .filter(|offset| *offset < pixels.len())
+                .filter(|offset| pixels[*offset] == GREEN)
+                .count()
+        };
+        // Row 0 is MIC at MIXER row 0 (y=456): a loud level lights more
+        // green segments than silence.
+        assert!(
+            green_count(&loud_pixels, 456) > green_count(&quiet_pixels, 456),
+            "meter bars did not follow the measured level"
+        );
+        // Telemetry line reports RSS and VRAM, using `--` when absent.
+        core.set_system_telemetry(Some(24_576), Some(1_073_741_824), Some(8_589_934_592));
+        let snapshot = UiSnapshot::from_core(&core);
+        assert_eq!(snapshot.rss_kb, Some(24_576));
+        assert_eq!(snapshot.vram_used_bytes, Some(1_073_741_824));
+        assert_eq!(snapshot.vram_total_bytes, Some(8_589_934_592));
+        let memory = telemetry_memory_line(&snapshot);
+        assert!(memory.contains("RSS 24MB"), "{memory}");
+        assert!(memory.contains("VRAM 1024/8192MB"), "{memory}");
+        let empty = telemetry_memory_line(&UiSnapshot::from_core(&UiCore::default()));
+        assert!(empty.contains("RSS --"), "{empty}");
+        assert!(empty.contains("VRAM --"), "{empty}");
+    }
+
+    #[test]
+    fn telemetry_line_uses_live_local_metrics_while_recording() {
+        use liucast_ui_core::RecordingMetrics;
+        let mut core = UiCore::default();
+        // Idle: FPS and BITRATE are `--`/0, never invented.
+        let idle = telemetry_line(&UiSnapshot::from_core(&core));
+        assert!(idle.contains("FPS --"), "{idle}");
+        assert!(idle.contains("BITRATE 0 KBPS"), "{idle}");
+        core.apply(UiCoreEvent::StartRecording).unwrap();
+        core.set_recording_metrics(RecordingMetrics {
+            fps: 30.0,
+            bytes_written: 3_000_000,
+            packets_dropped: 4,
+            bitrate_bps: 6_100_000,
+            encoder: "VAAPI",
+        });
+        let live = telemetry_line(&UiSnapshot::from_core(&core));
+        assert!(live.contains("ENC VAAPI"), "{live}");
+        assert!(live.contains("FPS 30"), "{live}");
+        assert!(live.contains("DROPS 4"), "{live}");
+        assert!(live.contains("BITRATE 6100 KBPS"), "{live}");
+        // Stopping recording clears the live sample so a stale FPS never stays.
+        core.apply(UiCoreEvent::StopRecording).unwrap();
+        let stopped = telemetry_line(&UiSnapshot::from_core(&core));
+        assert!(stopped.contains("FPS --"), "{stopped}");
+        assert!(stopped.contains("DROPS 0"), "{stopped}");
+    }
+
+    #[test]
+    fn module_detail_wraps_at_word_boundaries_without_cutting_words() {
+        let lines = wrap_words("emision real no validada", 10, 3);
+        assert_eq!(
+            lines,
+            vec![
+                "emision".to_string(),
+                "real no".to_string(),
+                "validada".to_string()
+            ]
+        );
+        let long = wrap_words(
+            "OAuth + RTMP/RTMPS + chat IRC (WSS/TLS 1.3; solo pruebas simuladas); emision real no validada",
+            20,
+            3,
+        );
+        assert_eq!(long.len(), 3);
+        assert!(long.iter().all(|line| line.chars().count() <= 20));
+        assert!(long.last().is_some_and(|line| line.ends_with('.')));
+        let short = wrap_words("TWITCH", 20, 3);
+        assert_eq!(short, vec!["TWITCH".to_string()]);
     }
 
     /// Re-renders the compact telemetry string the right half of the bottom bar

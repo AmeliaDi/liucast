@@ -384,6 +384,73 @@ pub fn cpu_load_percent() -> Option<f32> {
     None
 }
 
+/// Resident set size of the current process in kilobytes. Linux parses
+/// `VmRSS` from `/proc/self/status`; other targets report `None` until a
+/// native equivalent is wired.
+// TODO(opt-hw): reading `/proc/self/status` allocates a string per sample;
+// callers should poll at ~1 Hz and a future HAL could use a cached fd.
+pub fn rss_kb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                return rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok());
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Used and total VRAM of the largest DRM card in bytes, read from sysfs.
+/// Returns `None` when no driver exposes `mem_info_vram_used/total` (for
+/// example integrated GPUs sharing system memory).
+// TODO(opt-hw): scan `/sys/class/drm/card*/device` once and cache the chosen
+// card; a dual-GPU host should report the VRAM of the encoder GPU selected in
+// the hardware profile instead of the largest total.
+pub fn vram_used_total_bytes() -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut best: Option<(u64, u64)> = None;
+        let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.starts_with("card") || name.contains('-') {
+                continue;
+            }
+            let device = entry.path().join("device");
+            let Some(total) = read_u64(&device.join("mem_info_vram_total")) else {
+                continue;
+            };
+            if total == 0 {
+                continue;
+            }
+            let used = read_u64(&device.join("mem_info_vram_used")).unwrap_or(0);
+            if best.is_none_or(|(_, best_total)| total > best_total) {
+                best = Some((used, total));
+            }
+        }
+        best
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_u64(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,6 +462,17 @@ mod tests {
         clock.sleep(Duration::from_millis(1));
         assert!(clock.now_ns() >= before);
         assert!(!SystemPaths.temp_dir().as_os_str().is_empty());
+    }
+
+    #[test]
+    fn rss_and_vram_samples_are_sane_when_available() {
+        // The current process always has a resident footprint on Linux.
+        #[cfg(target_os = "linux")]
+        assert!(rss_kb().is_some_and(|kb| kb > 0), "rss missing on Linux");
+        if let Some((used, total)) = vram_used_total_bytes() {
+            assert!(total > 0, "vram total must be positive");
+            assert!(used <= total, "vram used {used} exceeds total {total}");
+        }
     }
 
     #[test]

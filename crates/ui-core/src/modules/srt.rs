@@ -10,7 +10,7 @@ pub fn status() -> UiModuleStatus {
         Some((availability, reason)) => (state_from_transport(availability), reason),
         None => (
             UiModuleState::Unavailable,
-            "SRT transport is unavailable".into(),
+            "transporte SRT no disponible".into(),
         ),
     };
     UiModuleStatus {

@@ -1210,6 +1210,19 @@ impl LeftTab {
 pub enum AudioChannel {
     Mic,
     System,
+    /// Master bus: its level is derived from the audible channels and its
+    /// mute silences every channel.
+    Master,
+}
+
+impl AudioChannel {
+    pub const fn label_es(self) -> &'static str {
+        match self {
+            Self::Mic => "MIC",
+            Self::System => "SISTEMA",
+            Self::Master => "MASTER",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1397,6 +1410,15 @@ pub enum UiCoreEvent {
     LayerToggleVisible(u64),
     LayerToggleLock(u64),
     ToggleMute(AudioChannel),
+    ToggleSolo(AudioChannel),
+    ChannelGainDelta {
+        channel: AudioChannel,
+        delta: i8,
+    },
+    SetAudioLevel {
+        channel: AudioChannel,
+        level: f32,
+    },
     Emit,
     StopEmit,
     StartRecording,
@@ -1548,10 +1570,37 @@ pub struct RecentEvent {
 
 pub const MAX_RECENT_EVENTS: usize = 8;
 
+/// Live metrics published by the local recording pipeline so the UI shows
+/// real `FPS`, `BITRATE`, `DROPS`, `BYTES` and `ENC` while recording without
+/// external outputs. Every field is an honest measured value: zero means the
+/// pipeline has not reported that counter yet, never a fabricated sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RecordingMetrics {
+    /// Frames encoded per second, measured over the last sampling window.
+    pub fps: f32,
+    /// Bytes written to the local container so far.
+    pub bytes_written: u64,
+    /// Video/audio packets dropped before reaching the container.
+    pub packets_dropped: u64,
+    /// Instantaneous bitrate (bits per second) of the local recording.
+    pub bitrate_bps: u64,
+    /// Video encoder backend label (for example `VAAPI`), already in Spanish
+    /// friendly uppercase, or empty when unknown.
+    pub encoder: &'static str,
+}
+
+impl RecordingMetrics {
+    /// Returns `true` when any counter carries a measured value.
+    pub fn is_active(&self) -> bool {
+        self.fps > 0.0 || self.bytes_written > 0 || self.packets_dropped > 0 || self.bitrate_bps > 0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct UiCoreSnapshot {
     pub active_canvas: CanvasId,
     pub recording: bool,
+    pub recording_metrics: RecordingMetrics,
     pub status: String,
     pub chrome: ChromeState,
     pub mock_enabled: bool,
@@ -1567,6 +1616,21 @@ pub struct UiCoreSnapshot {
     pub hardware_status: String,
     pub mic_muted: bool,
     pub system_muted: bool,
+    pub master_muted: bool,
+    pub mic_solo: bool,
+    pub system_solo: bool,
+    pub master_solo: bool,
+    pub mic_gain_db: i8,
+    pub system_gain_db: i8,
+    pub master_gain_db: i8,
+    /// Effective meter levels (0..=1) after mute/solo filtering. `system_level`
+    /// stays `0.0` while no dedicated system-audio capture exists.
+    pub mic_level: f32,
+    pub system_level: f32,
+    pub master_level: f32,
+    pub rss_kb: Option<u64>,
+    pub vram_used_bytes: Option<u64>,
+    pub vram_total_bytes: Option<u64>,
     pub bytes_written: u64,
     pub view_mode: ViewMode,
     pub graph: Graph,
@@ -1655,7 +1719,20 @@ pub struct UiCore {
     hardware_status: String,
     mic_muted: bool,
     system_muted: bool,
+    master_muted: bool,
+    mic_solo: bool,
+    system_solo: bool,
+    master_solo: bool,
+    mic_gain_db: i8,
+    system_gain_db: i8,
+    master_gain_db: i8,
+    mic_level: f32,
+    system_level: f32,
+    rss_kb: Option<u64>,
+    vram_used_bytes: Option<u64>,
+    vram_total_bytes: Option<u64>,
     bytes_written: u64,
+    recording_metrics: RecordingMetrics,
     view_mode: ViewMode,
     graph: Graph,
     selected_node: Option<u64>,
@@ -1689,7 +1766,7 @@ impl UiCore {
         let active_canvas = canvases
             .first()
             .map(|canvas| canvas.id)
-            .ok_or_else(|| UiCoreError::InvalidState("at least one canvas is required".into()))?;
+            .ok_or_else(|| UiCoreError::InvalidState("se requiere al menos un lienzo".into()))?;
         let canvas = WidgetCanvas::new(WidgetLayout::new(), canvases.clone())?;
         let mut bus = EventBus::new();
         let subscriber = bus.subscribe(
@@ -1727,7 +1804,20 @@ impl UiCore {
             hardware_status: "HW: sin detectar".into(),
             mic_muted: false,
             system_muted: false,
+            master_muted: false,
+            mic_solo: false,
+            system_solo: false,
+            master_solo: false,
+            mic_gain_db: 0,
+            system_gain_db: 0,
+            master_gain_db: 0,
+            mic_level: 0.0,
+            system_level: 0.0,
+            rss_kb: None,
+            vram_used_bytes: None,
+            vram_total_bytes: None,
             bytes_written: 0,
+            recording_metrics: RecordingMetrics::default(),
             view_mode: ViewMode::Rapido,
             graph: Graph::preset_local_mkv_1min(),
             selected_node: None,
@@ -1760,6 +1850,27 @@ impl UiCore {
 
     pub fn snapshot(&self) -> UiCoreSnapshot {
         let telemetry = self.controller.telemetry();
+        // Solo semantics: a soloed channel is the only one that reaches the
+        // master bus; `master_solo` monitors the full mix ignoring channel
+        // solos, and `master_muted` silences everything.
+        let any_solo = self.mic_solo || self.system_solo;
+        let mic_audible = !self.master_muted
+            && !self.mic_muted
+            && (self.master_solo || !any_solo || self.mic_solo);
+        let system_audible = !self.master_muted
+            && !self.system_muted
+            && (self.master_solo || !any_solo || self.system_solo);
+        let mic_level = if mic_audible { self.mic_level } else { 0.0 };
+        let system_level = if system_audible {
+            self.system_level
+        } else {
+            0.0
+        };
+        let master_level = if self.master_muted {
+            0.0
+        } else {
+            mic_level.max(system_level)
+        };
         let bitrate_bps: u64 = telemetry
             .outputs
             .iter()
@@ -1772,9 +1883,18 @@ impl UiCore {
                 .map(|output| output.bytes_sent)
                 .sum::<u64>(),
         );
+        let mut recording_metrics = self.recording_metrics;
+        if !self.recording {
+            // Live samples are only meaningful while recording; once stopped
+            // the telemetry falls back to `--` instead of a stale FPS.
+            recording_metrics = RecordingMetrics::default();
+        } else if self.bytes_written > recording_metrics.bytes_written {
+            recording_metrics.bytes_written = self.bytes_written;
+        }
         UiCoreSnapshot {
             active_canvas: self.active_canvas,
             recording: self.recording,
+            recording_metrics,
             status: self.status.clone(),
             chrome: self.chrome,
             mock_enabled: self.mock_enabled,
@@ -1790,6 +1910,19 @@ impl UiCore {
             hardware_status: self.hardware_status.clone(),
             mic_muted: self.mic_muted,
             system_muted: self.system_muted,
+            master_muted: self.master_muted,
+            mic_solo: self.mic_solo,
+            system_solo: self.system_solo,
+            master_solo: self.master_solo,
+            mic_gain_db: self.mic_gain_db,
+            system_gain_db: self.system_gain_db,
+            master_gain_db: self.master_gain_db,
+            mic_level,
+            system_level,
+            master_level,
+            rss_kb: self.rss_kb,
+            vram_used_bytes: self.vram_used_bytes,
+            vram_total_bytes: self.vram_total_bytes,
             bytes_written,
             view_mode: self.view_mode,
             graph: self.graph.clone(),
@@ -1835,7 +1968,7 @@ impl UiCore {
         pixels: Vec<u32>,
     ) -> Result<(), UiCoreError> {
         if !self.canvases.iter().any(|spec| spec.id == canvas) {
-            return Err(UiCoreError::InvalidState("canvas not found".into()));
+            return Err(UiCoreError::InvalidState("lienzo no encontrado".into()));
         }
         if width == 0 || height == 0 || width > PREVIEW_MAX_WIDTH || height > PREVIEW_MAX_HEIGHT {
             return Err(UiCoreError::InvalidState(
@@ -3281,20 +3414,92 @@ impl UiCore {
         match channel {
             AudioChannel::Mic => self.mic_muted = muted,
             AudioChannel::System => self.system_muted = muted,
+            AudioChannel::Master => self.master_muted = muted,
         }
-        let name = match channel {
-            AudioChannel::Mic => "MIC",
-            AudioChannel::System => "SISTEMA",
-        };
-        self.status = format!("{} {}", name, if muted { "silenciado" } else { "activo" });
+        self.status = format!(
+            "{} {}",
+            channel.label_es(),
+            if muted { "silenciado" } else { "activo" }
+        );
     }
 
     pub fn toggle_mute(&mut self, channel: AudioChannel) {
         let muted = match channel {
             AudioChannel::Mic => self.mic_muted,
             AudioChannel::System => self.system_muted,
+            AudioChannel::Master => self.master_muted,
         };
         self.set_mute(channel, !muted);
+    }
+
+    pub fn set_solo(&mut self, channel: AudioChannel, solo: bool) {
+        match channel {
+            AudioChannel::Mic => self.mic_solo = solo,
+            AudioChannel::System => self.system_solo = solo,
+            AudioChannel::Master => self.master_solo = solo,
+        }
+        self.status = format!(
+            "{} solo {}",
+            channel.label_es(),
+            if solo { "ON" } else { "OFF" }
+        );
+    }
+
+    pub fn toggle_solo(&mut self, channel: AudioChannel) {
+        let solo = match channel {
+            AudioChannel::Mic => self.mic_solo,
+            AudioChannel::System => self.system_solo,
+            AudioChannel::Master => self.master_solo,
+        };
+        self.set_solo(channel, !solo);
+    }
+
+    /// Adjusts the channel fader in dB, clamped to `-60..=12`.
+    pub fn adjust_gain(&mut self, channel: AudioChannel, delta: i8) {
+        let target = match channel {
+            AudioChannel::Mic => &mut self.mic_gain_db,
+            AudioChannel::System => &mut self.system_gain_db,
+            AudioChannel::Master => &mut self.master_gain_db,
+        };
+        *target = (i16::from(*target) + i16::from(delta)).clamp(-60, 12) as i8;
+        let value = *target;
+        self.status = format!("{} ganancia {} dB", channel.label_es(), value);
+    }
+
+    /// Feeds a measured peak level (0..=1) for a channel. `Master` is derived
+    /// from the audible channels, so setting it is a no-op. Returns `true`
+    /// when the stored level changed noticeably.
+    pub fn set_audio_level(&mut self, channel: AudioChannel, level: f32) -> bool {
+        let level = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let slot = match channel {
+            AudioChannel::Mic => &mut self.mic_level,
+            AudioChannel::System => &mut self.system_level,
+            AudioChannel::Master => return false,
+        };
+        let changed = (*slot - level).abs() > 1e-4;
+        *slot = level;
+        changed
+    }
+
+    /// Stores the 1 Hz process/hardware telemetry shown in the bottom bar.
+    /// Returns `true` when any sample changed.
+    pub fn set_system_telemetry(
+        &mut self,
+        rss_kb: Option<u64>,
+        vram_used_bytes: Option<u64>,
+        vram_total_bytes: Option<u64>,
+    ) -> bool {
+        let changed = self.rss_kb != rss_kb
+            || self.vram_used_bytes != vram_used_bytes
+            || self.vram_total_bytes != vram_total_bytes;
+        self.rss_kb = rss_kb;
+        self.vram_used_bytes = vram_used_bytes;
+        self.vram_total_bytes = vram_total_bytes;
+        changed
     }
 
     /// Asks the host to start external outputs; the host reports back whether
@@ -3380,12 +3585,40 @@ impl UiCore {
     /// ended on its own, was cancelled, or could not start.
     pub fn report_recording_end(&mut self, status: impl Into<String>) {
         self.recording = false;
+        self.recording_metrics = RecordingMetrics::default();
         self.status = status.into();
     }
 
     /// Stores the final byte count reported by the recorder.
     pub fn report_bytes_written(&mut self, bytes: u64) {
         self.bytes_written = bytes;
+    }
+
+    /// Stores the 1 Hz live metrics published by the local recording pipeline.
+    /// Returns `true` when any field changed noticeably so the caller can
+    /// trigger a repaint. Counters are monotonic within a session; a new
+    /// `StartRecording` resets them.
+    pub fn set_recording_metrics(&mut self, metrics: RecordingMetrics) -> bool {
+        let fps = if metrics.fps.is_finite() {
+            metrics.fps.max(0.0)
+        } else {
+            0.0
+        };
+        let sanitized = RecordingMetrics { fps, ..metrics };
+        let current = self.recording_metrics;
+        let changed = (current.fps - sanitized.fps).abs() > 0.05
+            || current.bytes_written != sanitized.bytes_written
+            || current.packets_dropped != sanitized.packets_dropped
+            || current.bitrate_bps != sanitized.bitrate_bps
+            || current.encoder != sanitized.encoder;
+        self.recording_metrics = sanitized;
+        changed
+    }
+
+    /// Clears live recording metrics once the pipeline stops so the telemetry
+    /// bar falls back to `--` instead of showing a stale sample.
+    pub fn clear_recording_metrics(&mut self) {
+        self.recording_metrics = RecordingMetrics::default();
     }
 
     /// Reports the result of an `[EMITIR]` request from the host.
@@ -3422,7 +3655,7 @@ impl UiCore {
 
     pub fn select_canvas(&mut self, id: CanvasId) -> Result<(), UiCoreError> {
         if !self.canvases.iter().any(|canvas| canvas.id == id) {
-            return Err(UiCoreError::InvalidState("canvas not found".into()));
+            return Err(UiCoreError::InvalidState("lienzo no encontrado".into()));
         }
         self.active_canvas = id;
         Ok(())
@@ -3433,7 +3666,7 @@ impl UiCore {
         self.next_widget_id = self
             .next_widget_id
             .checked_add(1)
-            .ok_or_else(|| UiCoreError::InvalidState("widget ID space exhausted".into()))?;
+            .ok_or_else(|| UiCoreError::InvalidState("espacio de IDs de widget agotado".into()))?;
         let topic = match kind {
             WidgetKind::Chat => EventTopic::Chat,
             WidgetKind::Alert => EventTopic::Alerts,
@@ -3459,7 +3692,7 @@ impl UiCore {
             .canvases
             .iter()
             .find(|canvas| canvas.id == self.active_canvas)
-            .ok_or_else(|| UiCoreError::InvalidState("active canvas not found".into()))?;
+            .ok_or_else(|| UiCoreError::InvalidState("lienzo activo no encontrado".into()))?;
         source.rect = Rect::new(
             rect.x * f64::from(active.width),
             rect.y * f64::from(active.height),
@@ -3493,7 +3726,9 @@ impl UiCore {
             .layout()
             .widget(id)
             .and_then(|widget| widget.placement(self.active_canvas))
-            .ok_or_else(|| UiCoreError::InvalidState("dragged placement not found".into()))?;
+            .ok_or_else(|| {
+                UiCoreError::InvalidState("ubicacion arrastrada no encontrada".into())
+            })?;
         let rect = self.canvas.rect_px(canvas, placement);
         self.controller.move_source(id, rect.x, rect.y)?;
         Ok(Some(id))
@@ -3646,6 +3881,11 @@ impl UiCore {
                 self.toggle_widget_lock(id)?;
             }
             UiCoreEvent::ToggleMute(channel) => self.toggle_mute(channel),
+            UiCoreEvent::ToggleSolo(channel) => self.toggle_solo(channel),
+            UiCoreEvent::ChannelGainDelta { channel, delta } => self.adjust_gain(channel, delta),
+            UiCoreEvent::SetAudioLevel { channel, level } => {
+                self.set_audio_level(channel, level);
+            }
             UiCoreEvent::Emit => {
                 return Ok(Some(self.request_emit()?));
             }
@@ -3660,6 +3900,7 @@ impl UiCore {
                 }
                 self.recording = true;
                 self.bytes_written = 0;
+                self.recording_metrics = RecordingMetrics::default();
                 self.status = "grabacion local MKV solicitada".into();
                 return Ok(Some(UiCoreCommand::BeginRecording));
             }
@@ -3755,7 +3996,7 @@ impl UiCore {
         self.canvases
             .iter()
             .find(|canvas| canvas.id == self.active_canvas)
-            .ok_or_else(|| UiCoreError::InvalidState("active canvas not found".into()))
+            .ok_or_else(|| UiCoreError::InvalidState("lienzo activo no encontrado".into()))
     }
 }
 
@@ -5376,5 +5617,140 @@ mod tests {
         assert_eq!(node.param("height"), Some("1200"));
         assert_eq!(node.param("rotation"), Some("90"));
         assert_eq!(node.param("crop_left"), Some("5"));
+    }
+
+    #[test]
+    fn master_bus_derives_level_and_solo_and_gain_clamp() {
+        let mut core = UiCore::default();
+        assert_eq!(AudioChannel::Mic.label_es(), "MIC");
+        assert_eq!(AudioChannel::System.label_es(), "SISTEMA");
+        assert_eq!(AudioChannel::Master.label_es(), "MASTER");
+        assert!(!core.set_audio_level(AudioChannel::Master, 0.5));
+        assert!(core.set_audio_level(AudioChannel::Mic, 0.8));
+        assert!(!core.set_audio_level(AudioChannel::Mic, 0.8));
+        // Non-finite and out-of-range levels clamp instead of poisoning state.
+        assert!(core.set_audio_level(AudioChannel::Mic, f32::NAN));
+        assert_eq!(core.snapshot().mic_level, 0.0);
+        core.set_audio_level(AudioChannel::Mic, 0.8);
+        core.set_audio_level(AudioChannel::System, 0.3);
+        let snapshot = core.snapshot();
+        assert!((snapshot.mic_level - 0.8).abs() < 1e-6);
+        assert!((snapshot.system_level - 0.3).abs() < 1e-6);
+        assert!((snapshot.master_level - 0.8).abs() < 1e-6);
+
+        // Muting a channel removes it from the master mix.
+        core.apply(UiCoreEvent::ToggleMute(AudioChannel::Mic))
+            .unwrap();
+        let snapshot = core.snapshot();
+        assert_eq!(snapshot.mic_level, 0.0);
+        assert!((snapshot.master_level - 0.3).abs() < 1e-6);
+        core.apply(UiCoreEvent::ToggleMute(AudioChannel::Mic))
+            .unwrap();
+
+        // Solo isolates the selected channel and master_solo monitors the mix.
+        core.apply(UiCoreEvent::ToggleSolo(AudioChannel::System))
+            .unwrap();
+        let snapshot = core.snapshot();
+        assert!(snapshot.system_solo);
+        assert_eq!(snapshot.mic_level, 0.0);
+        assert!((snapshot.system_level - 0.3).abs() < 1e-6);
+        assert!((snapshot.master_level - 0.3).abs() < 1e-6);
+        core.apply(UiCoreEvent::ToggleSolo(AudioChannel::Master))
+            .unwrap();
+        let snapshot = core.snapshot();
+        assert!(snapshot.master_solo);
+        assert!((snapshot.mic_level - 0.8).abs() < 1e-6);
+        assert!((snapshot.master_level - 0.8).abs() < 1e-6);
+
+        // Master mute silences everything, including a soloed channel.
+        core.apply(UiCoreEvent::ToggleMute(AudioChannel::Master))
+            .unwrap();
+        let snapshot = core.snapshot();
+        assert!(snapshot.master_muted);
+        assert_eq!(snapshot.mic_level, 0.0);
+        assert_eq!(snapshot.system_level, 0.0);
+        assert_eq!(snapshot.master_level, 0.0);
+
+        // Gain faders clamp to -60..=12 dB.
+        for _ in 0..40 {
+            core.apply(UiCoreEvent::ChannelGainDelta {
+                channel: AudioChannel::Master,
+                delta: -3,
+            })
+            .unwrap();
+        }
+        assert_eq!(core.snapshot().master_gain_db, -60);
+        for _ in 0..40 {
+            core.apply(UiCoreEvent::ChannelGainDelta {
+                channel: AudioChannel::Master,
+                delta: 3,
+            })
+            .unwrap();
+        }
+        assert_eq!(core.snapshot().master_gain_db, 12);
+        core.apply(UiCoreEvent::ChannelGainDelta {
+            channel: AudioChannel::System,
+            delta: 2,
+        })
+        .unwrap();
+        assert_eq!(core.snapshot().system_gain_db, 2);
+        assert_eq!(core.snapshot().mic_gain_db, 0);
+    }
+
+    #[test]
+    fn system_telemetry_stores_rss_and_vram_samples() {
+        let mut core = UiCore::default();
+        assert_eq!(core.snapshot().rss_kb, None);
+        assert_eq!(core.snapshot().vram_used_bytes, None);
+        assert!(core.set_system_telemetry(Some(12_000), None, None));
+        assert!(!core.set_system_telemetry(Some(12_000), None, None));
+        assert!(core.set_system_telemetry(Some(13_000), Some(1), Some(2)));
+        let snapshot = core.snapshot();
+        assert_eq!(snapshot.rss_kb, Some(13_000));
+        assert_eq!(snapshot.vram_used_bytes, Some(1));
+        assert_eq!(snapshot.vram_total_bytes, Some(2));
+    }
+
+    #[test]
+    fn recording_metrics_publish_live_samples_and_clear_on_stop() {
+        let mut core = UiCore::default();
+        assert!(!core.snapshot().recording_metrics.is_active());
+        core.apply(UiCoreEvent::StartRecording).unwrap();
+        let metrics = RecordingMetrics {
+            fps: 29.8,
+            bytes_written: 1_500_000,
+            packets_dropped: 2,
+            bitrate_bps: 6_000_000,
+            encoder: "VAAPI",
+        };
+        assert!(core.set_recording_metrics(metrics));
+        let snapshot = core.snapshot();
+        assert!((snapshot.recording_metrics.fps - 29.8).abs() < 1e-3);
+        assert_eq!(snapshot.recording_metrics.bytes_written, 1_500_000);
+        assert_eq!(snapshot.recording_metrics.packets_dropped, 2);
+        assert_eq!(snapshot.recording_metrics.bitrate_bps, 6_000_000);
+        assert_eq!(snapshot.recording_metrics.encoder, "VAAPI");
+        // Repeating the same sample does not force a repaint.
+        assert!(!core.set_recording_metrics(metrics));
+        // Non-finite fps is sanitized instead of poisoning the telemetry.
+        let bogus = RecordingMetrics {
+            fps: f32::NAN,
+            bytes_written: 2_000_000,
+            packets_dropped: 2,
+            bitrate_bps: 6_000_000,
+            encoder: "VAAPI",
+        };
+        assert!(core.set_recording_metrics(bogus));
+        assert_eq!(core.snapshot().recording_metrics.fps, 0.0);
+        // `report_bytes_written` never lowers the live counter.
+        core.report_bytes_written(1_000_000);
+        assert_eq!(core.snapshot().recording_metrics.bytes_written, 2_000_000);
+        // Stopping clears live metrics and the next start resets counters.
+        core.apply(UiCoreEvent::StopRecording).unwrap();
+        assert!(!core.snapshot().recording_metrics.is_active());
+        core.apply(UiCoreEvent::StartRecording).unwrap();
+        assert_eq!(core.snapshot().recording_metrics.bytes_written, 0);
+        core.report_recording_end("fin");
+        assert!(!core.snapshot().recording_metrics.is_active());
     }
 }

@@ -93,6 +93,7 @@ struct AudioQueueState {
     buffers: VecDeque<QueuedAudio>,
     error: Option<String>,
     closed: bool,
+    dropped: u64,
 }
 
 struct AudioShared {
@@ -247,6 +248,7 @@ pub(crate) fn open_alsa_audio(
             buffers: VecDeque::new(),
             error: None,
             closed: false,
+            dropped: 0,
         }),
         ready: Condvar::new(),
     });
@@ -356,10 +358,16 @@ pub(crate) fn open_alsa_audio(
                     }
                     if state.buffers.len() >= AUDIO_QUEUE_CAPACITY {
                         state.buffers.pop_front();
-                        liucast_log::warn!(
-                            "capture::alsa",
-                            "audio queue full (capacity={AUDIO_QUEUE_CAPACITY}): dropped oldest buffer"
-                        );
+                        state.dropped += 1;
+                        // First loss and every 120 afterwards so a slow
+                        // consumer cannot flood the trace.
+                        if state.dropped == 1 || state.dropped % 120 == 0 {
+                            liucast_log::warn!(
+                                "capture::alsa",
+                                "audio queue full (capacity={AUDIO_QUEUE_CAPACITY}): dropped oldest buffer (dropped_total={})",
+                                state.dropped
+                            );
+                        }
                     }
                     state.buffers.push_back(QueuedAudio {
                         buffer,

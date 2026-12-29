@@ -620,11 +620,13 @@ pub(crate) fn open_wasapi_audio(
                         if state.buffers.len() >= AUDIO_QUEUE_CAPACITY {
                             state.buffers.pop_front();
                             state.dropped += 1;
-                            liucast_log::warn!(
-                                "capture::wasapi",
-                                "audio queue full: dropped oldest buffer (dropped_total={})",
-                                state.dropped
-                            );
+                            if state.dropped == 1 || state.dropped % 120 == 0 {
+                                liucast_log::warn!(
+                                    "capture::wasapi",
+                                    "audio queue full: dropped oldest buffer (dropped_total={})",
+                                    state.dropped
+                                );
+                            }
                         }
                         state.buffers.push_back(QueuedAudio {
                             buffer,

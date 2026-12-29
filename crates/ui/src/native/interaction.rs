@@ -252,6 +252,14 @@ impl Interaction {
             UiHit::LayerLock(id) => out.push_back(UiEvent::LayerToggleLock(id)),
             UiHit::MuteMic => out.push_back(UiEvent::ToggleMute(AudioChannel::Mic)),
             UiHit::MuteSystem => out.push_back(UiEvent::ToggleMute(AudioChannel::System)),
+            UiHit::MuteMaster => out.push_back(UiEvent::ToggleMute(AudioChannel::Master)),
+            UiHit::Solo(channel) => out.push_back(UiEvent::ToggleSolo(channel)),
+            UiHit::GainDown(channel) => {
+                out.push_back(UiEvent::ChannelGainDelta { channel, delta: -1 })
+            }
+            UiHit::GainUp(channel) => {
+                out.push_back(UiEvent::ChannelGainDelta { channel, delta: 1 })
+            }
             UiHit::ConfigClose => out.push_back(UiEvent::CloseConfig),
             UiHit::ConfigFocusText => out.push_back(UiEvent::Config(ConfigAction::FocusText)),
             UiHit::ConfigWidgetSize(delta) => {
@@ -896,15 +904,58 @@ mod tests {
         let hitmap = hitmap_for(&core);
         let mut interaction = Interaction::new();
         let mut events = VecDeque::new();
-        interaction.pointer_down(&hitmap, 189, 463, &mut events);
+        let center = |hit: UiHit| -> (i32, i32) {
+            let region = hitmap
+                .regions
+                .iter()
+                .find(|region| region.hit == hit)
+                .unwrap_or_else(|| panic!("missing region for {hit:?}"));
+            (
+                (region.rect.x + region.rect.width / 2.0) as i32,
+                (region.rect.y + region.rect.height / 2.0) as i32,
+            )
+        };
+        let (x, y) = center(UiHit::MuteMic);
+        interaction.pointer_down(&hitmap, x, y, &mut events);
         assert_eq!(
             events.pop_front(),
             Some(UiEvent::ToggleMute(AudioChannel::Mic))
         );
-        interaction.pointer_down(&hitmap, 189, 483, &mut events);
+        let (x, y) = center(UiHit::MuteSystem);
+        interaction.pointer_down(&hitmap, x, y, &mut events);
         assert_eq!(
             events.pop_front(),
             Some(UiEvent::ToggleMute(AudioChannel::System))
+        );
+        let (x, y) = center(UiHit::MuteMaster);
+        interaction.pointer_down(&hitmap, x, y, &mut events);
+        assert_eq!(
+            events.pop_front(),
+            Some(UiEvent::ToggleMute(AudioChannel::Master))
+        );
+        let (x, y) = center(UiHit::Solo(AudioChannel::Mic));
+        interaction.pointer_down(&hitmap, x, y, &mut events);
+        assert_eq!(
+            events.pop_front(),
+            Some(UiEvent::ToggleSolo(AudioChannel::Mic))
+        );
+        let (x, y) = center(UiHit::GainDown(AudioChannel::Master));
+        interaction.pointer_down(&hitmap, x, y, &mut events);
+        assert_eq!(
+            events.pop_front(),
+            Some(UiEvent::ChannelGainDelta {
+                channel: AudioChannel::Master,
+                delta: -1,
+            })
+        );
+        let (x, y) = center(UiHit::GainUp(AudioChannel::System));
+        interaction.pointer_down(&hitmap, x, y, &mut events);
+        assert_eq!(
+            events.pop_front(),
+            Some(UiEvent::ChannelGainDelta {
+                channel: AudioChannel::System,
+                delta: 1,
+            })
         );
     }
 

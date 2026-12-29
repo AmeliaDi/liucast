@@ -85,9 +85,47 @@ Todos los cambios relevantes de LiuCast. El workspace sigue una sola versión
   `dump_ui_bmps_for_visual_review` (`#[ignore]`), `interaction` 1 nuevo
   (`scene_renaming_owns_characters_and_enter_commits`); 546 passed / 0 failed /
   12 ignored en CI simulada.
+- **Mezclador MASTER/SOLO/ganancia y telemetría de memoria:** `liucast-ui-core`
+  añade `AudioChannel::Master` (nivel derivado de los canales audibles; su mute
+  silencia todos), `UiCoreEvent::{ToggleSolo, ChannelGainDelta}` y
+  `UiCore::{set_solo, toggle_solo, adjust_gain, set_audio_level}`; el snapshot
+  expone `master_muted`/`master_solo`/`master_gain_db`/`master_level` y
+  `rss_kb`/`vram_used_bytes`/`vram_total_bytes`. `liucast-ui` pinta un
+  mezclador de 3 filas (`MIC`, `SISTEMA`, `MASTER`) con 8 segmentos de vúmetro
+  real, `[MUTE]`, `[SOLO]` y `-/+` de ganancia, y una línea `RSS xMB | VRAM
+  u/tMB`. `crates/sys` añade `rss_kb()` y `vram_used_total_bytes()` (Linux;
+  `None` en otros objetivos), muestreados a 1 Hz por la app.
+- **Métricas de grabación en vivo en la UI:** `RecordingMetrics{fps,
+  bytes_written, packets_dropped, bitrate_bps, encoder}` y
+  `UiCore::{set_recording_metrics, clear_recording_metrics}`; `record_live`
+  publica a 1 Hz fps medido, bytes escritos, bitrate delta, descartes y
+  etiqueta de encoder (`VAAPI`) vía `PreviewSink::publish_live_metrics`; la
+  barra de telemetría muestra esos valores reales mientras hay grabación
+  activa.
+- **Tarjetas de `SALIDAS` sin texto cortado:** `wrap_words()` parte por
+  palabras en hasta 3 líneas (`MODULE_H = 60`) y `node_type_label_es()`
+  etiqueta tipos de nodo en español; `transport::protocol_statuses()` y los
+  módulos de plataforma pasan sus descripciones a español.
+- **Tests nuevos (9):** `recording_metrics_publish_live_samples_and_clear_on_stop`,
+  `master_bus_derives_level_and_solo_and_gain_clamp`,
+  `system_telemetry_stores_rss_and_vram_samples` (`ui-core`),
+  `rss_and_vram_samples_are_sane_when_available` (`sys`),
+  `mixer_meters_reflect_real_levels_and_telemetry_reports_memory`,
+  `telemetry_line_uses_live_local_metrics_while_recording`,
+  `module_detail_wraps_at_word_boundaries_without_cutting_words` (`ui`),
+  `preview_sink_exposes_mic_peak_even_when_thumbnail_is_throttled`,
+  `preview_sink_publishes_live_recording_metrics_with_encoder_label` (`app`).
 
 ### Corregido
 
+- **Cancelación de grabación conserva el MKV:** si el pipeline se detiene con
+  un MKV usable (`parse_mkv` ≥ 2 bloques), `RecordLiveHandle::start` devuelve
+  `Ok("grabacion guardada: <ruta> (<MB> MB) | aviso: <error>")` y registra
+  `warn` en lugar de fallar; solo devuelve `Err` si no queda un MKV usable.
+- **Throttle de avisos de cola llena:** `capture::linux::{alsa,pipewire}` y
+  `capture::windows::{dxgi,wasapi}` registran el aviso solo en el primer
+  descarte y cada 120 (`dropped_total=`), evitando inundar `LIOCAST_LOG`
+  cuando el consumidor va lento.
 - **CI sin portal/ALSA/DRM:** los tests de `liucast-graph` y
   `liucast-control` ya no dependen de la disponibilidad real del host. Se
   añade el oráculo determinista `liucast_graph::nominal_availability` (contrato

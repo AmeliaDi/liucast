@@ -102,7 +102,7 @@ pub(super) fn social_platform_status(
     if platforms.connector(platform).is_none() {
         return (
             UiModuleState::Unavailable,
-            "platform connector is unavailable".into(),
+            "conector de plataforma no disponible".into(),
         );
     }
     match transport_status(TransportProtocol::Rtmp) {
@@ -116,7 +116,7 @@ pub(super) fn social_platform_status(
         }
         None => (
             UiModuleState::Unavailable,
-            "RTMP transport is unavailable".into(),
+            "transporte RTMP no disponible".into(),
         ),
     }
 }
