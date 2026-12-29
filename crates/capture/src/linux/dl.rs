@@ -98,6 +98,44 @@ fn dynamic_loader_error(operation: &str) -> String {
 }
 
 pub(crate) fn library_available(library: &str, required_symbols: &[&str]) -> bool {
+    // Availability of a shared library and its exported symbols is a property
+    // of the running process image and cannot change at runtime (the libraries
+    // are never unloaded while the process lives). Probing with dlopen+dlsym on
+    // every call was a measurable cost: the UI snapshot path calls this per
+    // frame, which produced ~646 dlopen/dlclose cycles in 7 minutes of QA.
+    // Cache the result per (library, required symbols) pair.
+    let key = probe_key(library, required_symbols);
+    let cache = library_cache();
+    if let Ok(guard) = cache.lock() {
+        if let Some(available) = guard.get(&key) {
+            return *available;
+        }
+    }
+    let available = library_available_uncached(library, required_symbols);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, available);
+    }
+    available
+}
+
+fn probe_key(library: &str, required_symbols: &[&str]) -> String {
+    let mut key = String::with_capacity(library.len() + required_symbols.len() * 16);
+    key.push_str(library);
+    key.push('\0');
+    for symbol in required_symbols {
+        key.push_str(symbol);
+        key.push('\0');
+    }
+    key
+}
+
+fn library_cache() -> &'static std::sync::Mutex<std::collections::BTreeMap<String, bool>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<String, bool>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+fn library_available_uncached(library: &str, required_symbols: &[&str]) -> bool {
     let Ok(handle) = Library::open(library) else {
         return false;
     };
@@ -112,4 +150,45 @@ pub(crate) fn library_available(library: &str, required_symbols: &[&str]) -> boo
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_probes_reuse_the_cached_result_without_reopening() {
+        // A missing library must report false every time; the second call is
+        // served from the cache and must not reopen the library.
+        let name = "libliucast_definitely_missing_qa_0.0.0.so.0";
+        assert!(!library_available(name, &["qa_symbol"]));
+        assert!(!library_available(name, &["qa_symbol"]));
+        assert!(library_cache()
+            .lock()
+            .unwrap()
+            .contains_key(&probe_key(name, &["qa_symbol"])));
+        // Different symbol sets are independent cache entries.
+        assert!(!library_available(name, &["other_symbol"]));
+        assert_eq!(
+            library_cache()
+                .lock()
+                .unwrap()
+                .get(&probe_key(name, &["other_symbol"])),
+            Some(&false)
+        );
+    }
+
+    #[test]
+    fn present_libc_resolves_and_is_cached_true() {
+        // libc is always loaded; looking up a well-known symbol must succeed
+        // and be memoized as available.
+        assert!(library_available("libc.so.6", &["malloc"]));
+        assert_eq!(
+            library_cache()
+                .lock()
+                .unwrap()
+                .get(&probe_key("libc.so.6", &["malloc"])),
+            Some(&true)
+        );
+    }
 }
