@@ -44,6 +44,49 @@ mod preflight;
 #[cfg(target_os = "linux")]
 mod record_live;
 
+/// Writes one line to stdout without panicking when stdout is closed, a pipe
+/// is broken or the redirected file ran out of space. Status output is best
+/// effort; diagnostics go through `liucast_log` (stderr + log file).
+pub(crate) fn write_stdout_line(line: &str) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(line.as_bytes());
+    let _ = stdout.write_all(b"\n");
+    let _ = stdout.flush();
+}
+
+/// Equivalent to `write_stdout_line` for stderr (used by the fatal-exit path).
+pub(crate) fn write_stderr_line(line: &str) {
+    use std::io::Write;
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(line.as_bytes());
+    let _ = stderr.write_all(b"\n");
+    let _ = stderr.flush();
+}
+
+/// Panic-free replacement for `println!` (see `write_stdout_line`).
+macro_rules! outln {
+    () => {
+        $crate::write_stdout_line("")
+    };
+    ($($arg:tt)*) => {
+        $crate::write_stdout_line(&format!($($arg)*))
+    };
+}
+
+/// Panic-free replacement for `eprintln!` (see `write_stderr_line`).
+macro_rules! errln {
+    () => {
+        $crate::write_stderr_line("")
+    };
+    ($($arg:tt)*) => {
+        $crate::write_stderr_line(&format!($($arg)*))
+    };
+}
+
+#[allow(unused_imports)]
+pub(crate) use {errln, outln};
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> ExitCode {
@@ -61,7 +104,7 @@ fn main() -> ExitCode {
         }
         Err(error) => {
             liucast_log::error!("app", "exit error: {error}");
-            eprintln!("liucast: {error}");
+            errln!("liucast: {error}");
             ExitCode::FAILURE
         }
     };
@@ -79,7 +122,7 @@ fn run(arguments: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         [command] if command == "--version" || command == "-V" || command == "version" => {
-            println!("liucast {VERSION}");
+            outln!("liucast {VERSION}");
             Ok(())
         }
         [command] if command == "probe" => probe(),
@@ -117,7 +160,7 @@ fn run(arguments: Vec<String>) -> Result<(), String> {
 }
 
 fn print_help() {
-    println!(
+    outln!(
         "LiuCast {VERSION} — portable Blood/Rust media architecture\n\
 \n\
 Usage:\n\
@@ -134,11 +177,12 @@ Usage:\n\
   liucast platform validate --platform P --stream-key KEY [--ingest URL]\n\
                                  [--vertical] [--credential-id ID]\n\
                                  [--allow-synthetic] (test-only RAW override)\n\
+  liucast platform save-key --platform P (--stream-key KEY | --stream-key-stdin)\n\
+                                 [--keyring-service NAME]\n\
+                                 Store the stream key in the system keyring\n\
+                                 (--stream-key-stdin reads one line from stdin;\n\
+                                 the value is never echoed)\n\
   liucast platform plan ...     Build an output config without connecting
-  liucast platform save-key --platform P --stream-key KEY
-                                 [--keyring-service NAME]
-                                 Store the stream key in the system keyring
-                                 (the value is never echoed)
   liucast preflight --platform P [--ingest rtmps://...]\n\
                                  Validate VA-API Verified encoder, PipeWire/ALSA,\n\
                                  resolution/bitrate/IDR, TLS 1.3 handshake and\n\
@@ -272,7 +316,7 @@ are the live reference paths.\n"
 
 fn probe() -> Result<(), String> {
     let target = liucast_sys::target_info();
-    println!(
+    outln!(
         "target: {} ({}/{})",
         target.triple(),
         target.os.as_str(),
@@ -280,10 +324,10 @@ fn probe() -> Result<(), String> {
     );
 
     match liucast_sys::detect_gpus() {
-        Ok(gpus) if gpus.is_empty() => println!("gpu: none detected"),
+        Ok(gpus) if gpus.is_empty() => outln!("gpu: none detected"),
         Ok(gpus) => {
             for gpu in gpus {
-                println!(
+                outln!(
                     "gpu: {} {:04x}:{:04x} driver={}",
                     gpu.vendor,
                     gpu.vendor_id,
@@ -292,19 +336,19 @@ fn probe() -> Result<(), String> {
                 );
             }
         }
-        Err(error) => println!("gpu: unavailable ({error})"),
+        Err(error) => outln!("gpu: unavailable ({error})"),
     }
 
     match liucast_blood::roundtrip(b"liucast") {
-        Ok(response) => println!(
+        Ok(response) => outln!(
             "blood: round-trip ok ({})",
             String::from_utf8_lossy(&response)
         ),
-        Err(error) => println!("blood: unavailable ({error})"),
+        Err(error) => outln!("blood: unavailable ({error})"),
     }
-    println!("capture: synthetic is live; native backends are probed by `liucast capture`");
-    println!("encoder: raw/PCM is live; compressed backends are probed by `liucast encoders`");
-    println!("transport: RTMP is live; RTMPS/SRT/WHIP states are shown by `liucast transports`");
+    outln!("capture: synthetic is live; native backends are probed by `liucast capture`");
+    outln!("encoder: raw/PCM is live; compressed backends are probed by `liucast encoders`");
+    outln!("transport: RTMP is live; RTMPS/SRT/WHIP states are shown by `liucast transports`");
     Ok(())
 }
 
@@ -318,7 +362,7 @@ fn list_codecs() -> Result<(), String> {
     ] {
         let parameters = VideoParameters::new(codec, 1920, 1080, FrameRate::fps(60));
         match CodecConfig::video(parameters) {
-            Ok(config) => println!(
+            Ok(config) => outln!(
                 "video/{}: profile={} private={} header={} codec={}",
                 codec_name(Codec::Video(codec)),
                 config.video.as_ref().unwrap().profile.name(),
@@ -326,7 +370,7 @@ fn list_codecs() -> Result<(), String> {
                 config.bitstream_header.len(),
                 config.codec_string()
             ),
-            Err(error) => println!("video/{}: error ({error})", codec_name(Codec::Video(codec))),
+            Err(error) => outln!("video/{}: error ({error})", codec_name(Codec::Video(codec))),
         }
     }
     for codec in [
@@ -337,14 +381,14 @@ fn list_codecs() -> Result<(), String> {
     ] {
         let parameters = AudioParameters::new(codec, 48_000, 2);
         match CodecConfig::audio(parameters) {
-            Ok(config) => println!(
+            Ok(config) => outln!(
                 "audio/{}: private={} header={} codec={}",
                 codec_name(Codec::Audio(codec)),
                 config.codec_private.len(),
                 config.bitstream_header.len(),
                 config.codec_string()
             ),
-            Err(error) => println!("audio/{}: error ({error})", codec_name(Codec::Audio(codec))),
+            Err(error) => outln!("audio/{}: error ({error})", codec_name(Codec::Audio(codec))),
         }
     }
     Ok(())
@@ -352,7 +396,7 @@ fn list_codecs() -> Result<(), String> {
 
 fn list_encoders() -> Result<(), String> {
     for info in EncoderRegistry::platform().backends() {
-        println!(
+        outln!(
             "encoder/{}: {:?} hardware={} codecs={} — {}",
             info.kind.name(),
             info.availability,
@@ -370,7 +414,7 @@ fn list_encoders() -> Result<(), String> {
 
 fn list_capture() -> Result<(), String> {
     for info in CaptureRegistry::platform().backends() {
-        println!(
+        outln!(
             "capture/{}: {:?} video={} audio={} — {}",
             info.kind.name(),
             info.availability,
@@ -384,9 +428,11 @@ fn list_capture() -> Result<(), String> {
 
 fn list_transports() -> Result<(), String> {
     for status in liucast_transport::protocol_statuses() {
-        println!(
+        outln!(
             "transport/{:?}: {:?} — {}",
-            status.protocol, status.availability, status.reason
+            status.protocol,
+            status.availability,
+            status.reason
         );
     }
     Ok(())
@@ -435,7 +481,7 @@ fn hw_probe(arguments: &[String]) -> Result<(), String> {
     }
     let profile = probe_hardware(&options).map_err(|error| error.to_string())?;
     if json {
-        println!(
+        outln!(
             "{}",
             profile
                 .to_json_string()
@@ -449,9 +495,9 @@ fn hw_probe(arguments: &[String]) -> Result<(), String> {
         let count = controller
             .apply_hardware_recommendation(&profile.recommendation, true)
             .map_err(|error| error.to_string())?;
-        println!("applied profiles: {count}");
+        outln!("applied profiles: {count}");
         for output in &controller.profile().outputs {
-            println!(
+            outln!(
                 "  output {}: {}x{}@{} {} + {} {} kbps",
                 output.id,
                 output.canvas.width,
@@ -467,14 +513,14 @@ fn hw_probe(arguments: &[String]) -> Result<(), String> {
 }
 
 fn print_hardware_profile(profile: &HardwareProfile) {
-    println!(
+    outln!(
         "hw-profile: {} (cache: {} — {})",
         profile.probe_id,
         profile.cache.state.as_str(),
         profile.cache.reason
     );
     for gpu in &profile.gpus {
-        println!(
+        outln!(
             "gpu {}: {} integrated={:?} vram={:?} backends={}",
             gpu.id,
             gpu.name,
@@ -487,7 +533,7 @@ fn print_hardware_profile(profile: &HardwareProfile) {
                 .join(",")
         );
         if let Some(link) = &gpu.pci_link {
-            println!(
+            outln!(
                 "  pcie: current={:?}x{:?} max={:?}x{:?} estimate={:?} Gbps ({:?})",
                 link.current_speed_gt_s,
                 link.current_width,
@@ -498,7 +544,7 @@ fn print_hardware_profile(profile: &HardwareProfile) {
             );
         }
     }
-    println!(
+    outln!(
         "recommendation: composition={:?} encoder={:?} backend={:?}",
         profile
             .recommendation
@@ -513,7 +559,7 @@ fn print_hardware_profile(profile: &HardwareProfile) {
         profile.recommendation.encoder_backend
     );
     for output in &profile.recommendation.profiles {
-        println!(
+        outln!(
             "  profile {}: {}x{}@{} {} + {} video={} kbps audio={} kbps [{:?}]",
             output.id,
             output.width,
@@ -527,7 +573,7 @@ fn print_hardware_profile(profile: &HardwareProfile) {
         );
     }
     for verification in &profile.recommendation.smoke_verifications {
-        println!(
+        outln!(
             "  verified {} {} device={} frames={}",
             verification.codec.name(),
             verification.profile.name(),
@@ -536,13 +582,13 @@ fn print_hardware_profile(profile: &HardwareProfile) {
         );
     }
     for warning in &profile.recommendation.warnings {
-        println!("warning: {warning}");
+        outln!("warning: {warning}");
     }
 }
 
 fn list_platforms() -> Result<(), String> {
     for descriptor in PlatformRegistry::new().descriptors() {
-        println!(
+        outln!(
             "platform/{}: {} api={:?} oauth={:?} rtmps={} — {}",
             descriptor.kind.name(),
             descriptor.display_name,
@@ -553,6 +599,43 @@ fn list_platforms() -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Resolves the stream key from either `--stream-key VALUE` (kept for
+/// compatibility) or `--stream-key-stdin` (recommended: the key never appears
+/// in the process argument list, shell history or `ps` output).
+fn resolve_stream_key<R>(
+    flag_value: Option<String>,
+    read_stdin: bool,
+    reader: R,
+) -> Result<String, String>
+where
+    R: FnOnce() -> Result<String, String>,
+{
+    match (flag_value, read_stdin) {
+        (Some(value), false) => Ok(value),
+        (None, true) => reader(),
+        (Some(_), true) => Err("use --stream-key or --stream-key-stdin, not both".into()),
+        (None, false) => Err("--stream-key or --stream-key-stdin is required".into()),
+    }
+}
+
+fn read_stream_key_from_stdin() -> Result<String, String> {
+    use std::io::BufRead as _;
+    let mut line = String::new();
+    let stdin = std::io::stdin();
+    let read = stdin
+        .lock()
+        .read_line(&mut line)
+        .map_err(|error| format!("no se pudo leer la clave de stdin: {error}"))?;
+    if read == 0 {
+        return Err("stdin estaba vacio; no se guardo ninguna clave".into());
+    }
+    let key = line.trim_end_matches(['\r', '\n']).to_string();
+    if key.trim().is_empty() {
+        return Err("la clave de stdin esta vacia; no se guardo ninguna clave".into());
+    }
+    Ok(key)
 }
 
 fn platform_command(arguments: &[String]) -> Result<(), String> {
@@ -566,6 +649,7 @@ fn platform_command(arguments: &[String]) -> Result<(), String> {
     let mut platform = None;
     let mut ingest = None;
     let mut stream_key = None;
+    let mut key_stdin = false;
     let mut credential_id = None;
     let mut keyring_service = preflight::DEFAULT_KEYRING_SERVICE.to_string();
     let mut vertical = false;
@@ -599,6 +683,7 @@ fn platform_command(arguments: &[String]) -> Result<(), String> {
                         .clone(),
                 );
             }
+            "--stream-key-stdin" => key_stdin = true,
             "--credential-id" => {
                 index += 1;
                 credential_id = Some(
@@ -630,12 +715,12 @@ fn platform_command(arguments: &[String]) -> Result<(), String> {
         _ => return Err("--platform must be twitch, youtube, tiktok, rtmp or rtmps".into()),
     };
     if action == "save-key" {
-        let stream_key = stream_key.ok_or_else(|| "--stream-key is required".to_string())?;
+        let stream_key = resolve_stream_key(stream_key, key_stdin, read_stream_key_from_stdin)?;
         let store = SystemSecretStore::new(keyring_service.clone());
         PlatformCredentialStore::new(store)
             .save(platform, &stream_key)
             .map_err(|error| format!("no se pudo guardar la clave en el llavero: {error}"))?;
-        println!(
+        outln!(
             "clave guardada en el llavero (servicio {}, plataforma {}, valor oculto)",
             keyring_service,
             platform.name()
@@ -644,7 +729,7 @@ fn platform_command(arguments: &[String]) -> Result<(), String> {
     }
     let descriptor = platform.descriptor();
     let ingest_url = ingest.unwrap_or_else(|| descriptor.default_ingest_url.to_string());
-    let stream_key = stream_key.ok_or_else(|| "--stream-key is required".to_string())?;
+    let stream_key = resolve_stream_key(stream_key, key_stdin, read_stream_key_from_stdin)?;
     let request = ConnectionRequest {
         platform,
         ingest_url,
@@ -663,13 +748,13 @@ fn platform_command(arguments: &[String]) -> Result<(), String> {
         .ok_or_else(|| "platform connector is not registered".to_string())?;
     let report = connector.validate(&request);
     for warning in &report.warnings {
-        println!("warning: {warning}");
+        outln!("warning: {warning}");
     }
     for action in &report.required_actions {
-        println!("action: {action}");
+        outln!("action: {action}");
     }
     for error in &report.errors {
-        println!("error: {error}");
+        outln!("error: {error}");
     }
     if !report.ok {
         return Err("platform validation failed".into());
@@ -678,7 +763,7 @@ fn platform_command(arguments: &[String]) -> Result<(), String> {
         let plan = connector
             .build_plan(&request)
             .map_err(|error| error.to_string())?;
-        println!(
+        outln!(
             "plan: {} {:?} {}x{}@{} video={} audio={} destination={} allow_synthetic={}",
             plan.descriptor.display_name,
             plan.transport,
@@ -691,10 +776,10 @@ fn platform_command(arguments: &[String]) -> Result<(), String> {
             plan.output.allow_synthetic
         );
     } else {
-        println!("validation: ok");
+        outln!("validation: ok");
     }
     if descriptor.api_access == ApiAccess::RequiresApproval {
-        println!("note: platform access requires approval; no live API is assumed");
+        outln!("note: platform access requires approval; no live API is assumed");
     }
     Ok(())
 }
@@ -758,11 +843,11 @@ fn auth_url(arguments: &[String]) -> Result<(), String> {
         .authorization_url(&state, &pkce.challenge)
         .map_err(|error| error.to_string())?;
     if provider.requires_approved_live_scope() {
-        println!(
+        outln!(
             "note: TikTok live API/scopes require approved access; availability is not assumed."
         );
     }
-    println!("{url}");
+    outln!("{url}");
     Ok(())
 }
 
@@ -834,9 +919,9 @@ fn auth_token(arguments: &[String]) -> Result<(), String> {
     );
     store.save(&tokens).map_err(|error| error.to_string())?;
     if provider.requires_approved_live_scope() {
-        println!("note: TikTok live access requires approved scopes.");
+        outln!("note: TikTok live access requires approved scopes.");
     }
-    println!(
+    outln!(
         "auth-token: ok provider={} token_type={} expires_in={:?} refresh={} stored=keyring",
         provider.name(),
         tokens.token_type,
@@ -898,7 +983,7 @@ fn chat_command(arguments: &[String]) -> Result<(), String> {
             let channel =
                 channel.ok_or_else(|| "--channel CANAL is required for Twitch chat".to_string())?;
             if dry_run {
-                println!(
+                outln!(
                     "chat: dry-run twitch user={} channel={} transport={} duration_ms={} connector_id={} token={} (sin sesion de red)",
                     user,
                     channel,
@@ -911,7 +996,7 @@ fn chat_command(arguments: &[String]) -> Result<(), String> {
                     connector_id,
                     liucast_log::secret_presence(token.as_deref())
                 );
-                println!(
+                outln!(
                     "chat: note: Twitch chat has not been validated against a live server in tests"
                 );
                 return Ok(());
@@ -933,7 +1018,7 @@ fn chat_command(arguments: &[String]) -> Result<(), String> {
                     print_chat_event(event);
                 }
                 if poll.reconnect_requested {
-                    println!("chat: servidor Twitch pidio reconectar; reconectando");
+                    outln!("chat: servidor Twitch pidio reconectar; reconectando");
                     client.reconnect().map_err(|error| error.to_string())?;
                     continue;
                 }
@@ -956,14 +1041,14 @@ fn chat_command(arguments: &[String]) -> Result<(), String> {
             let live_chat_id = live_chat_id
                 .ok_or_else(|| "--live-chat-id ID is required for YouTube chat".to_string())?;
             if dry_run {
-                println!(
+                outln!(
                     "chat: dry-run youtube live_chat_id={} polling=liveChatMessages.list duration_ms={} connector_id={} token={} (sin sesion de red)",
                     live_chat_id,
                     duration_ms,
                     connector_id,
                     liucast_log::secret_presence(token.as_deref())
                 );
-                println!(
+                outln!(
                     "chat: note: YouTube liveChatMessages has not been validated against the live API in tests"
                 );
                 return Ok(());
@@ -982,11 +1067,11 @@ fn chat_command(arguments: &[String]) -> Result<(), String> {
                     print_chat_event(event);
                 }
                 if poll.offline {
-                    println!("chat: YouTube chat offline");
+                    outln!("chat: YouTube chat offline");
                     break;
                 }
                 if poll.quota_limited {
-                    eprintln!(
+                    errln!(
                         "chat: YouTube quota/rate limit; esperando {} ms",
                         poll.polling_interval_ms
                     );
@@ -1038,18 +1123,23 @@ fn print_chat_event(event: &liucast_widget::WidgetEvent) {
     use liucast_widget::WidgetPayload;
     match &event.payload {
         WidgetPayload::Chat(chat) => {
-            println!("[CHAT] {}: {}", chat.author, chat.text);
+            outln!("[CHAT] {}: {}", chat.author, chat.text);
         }
         WidgetPayload::Alert(alert) => {
-            println!(
+            outln!(
                 "[ALERTA] {} {}: {}",
-                alert.kind, alert.username, alert.message
+                alert.kind,
+                alert.username,
+                alert.message
             );
         }
         WidgetPayload::Donation(donation) => {
-            println!(
+            outln!(
                 "[DONACION] {} {} {}: {}",
-                donation.username, donation.amount_cents, donation.currency, donation.message
+                donation.username,
+                donation.amount_cents,
+                donation.currency,
+                donation.message
             );
         }
         _ => {}
@@ -1148,7 +1238,7 @@ fn widget_command(arguments: &[String]) -> Result<(), String> {
                 canvas.save_json().map_err(|error| error.to_string())?,
             )
             .map_err(|error| format!("write {output}: {error}"))?;
-            println!("widget layout: {output}");
+            outln!("widget layout: {output}");
             Ok(())
         }
         "mock" => {
@@ -1184,15 +1274,18 @@ fn widget_command(arguments: &[String]) -> Result<(), String> {
             let mut connector = MockConnector::demo();
             let published = connector.publish_all(&mut bus);
             let events = bus.drain(subscriber);
-            println!(
+            outln!(
                 "widget mock: {} events, {} widgets, no network",
                 published,
                 canvas.layout().widgets.len()
             );
             for event in events {
-                println!(
+                outln!(
                     "  #{} {:?} {:?}: {:?}",
-                    event.sequence, event.origin, event.kind, event.payload
+                    event.sequence,
+                    event.origin,
+                    event.kind,
+                    event.payload
                 );
             }
             Ok(())
@@ -1262,7 +1355,7 @@ fn widget_command(arguments: &[String]) -> Result<(), String> {
                 .drag_to(x + 1.0, y + 1.0)
                 .map_err(|error| error.to_string())?;
             canvas.end_drag();
-            println!(
+            outln!(
                 "snap: widget {} canvas {} -> x={:.1} y={:.1} w={:.1} h={:.1}",
                 widget_id,
                 canvas_id,
@@ -1288,7 +1381,7 @@ fn graph_command(arguments: &[String]) -> Result<(), String> {
                     .iter()
                     .filter(|node| node.kind.is_output())
                     .count();
-                println!(
+                outln!(
                     "{name}: {} nodos, {} cables, {outputs} salidas",
                     graph.nodes.len(),
                     graph.edges.len()
@@ -1300,7 +1393,7 @@ fn graph_command(arguments: &[String]) -> Result<(), String> {
             let graph = Graph::preset(name).map_err(|error| error.to_string())?;
             let text = graph.to_lcg().map_err(|error| error.to_string())?;
             write_graph_file(Path::new(path), &text)?;
-            println!("preset {name} -> {path}");
+            outln!("preset {name} -> {path}");
             Ok(())
         }
         [action, path] if action == "validate" => {
@@ -1308,7 +1401,7 @@ fn graph_command(arguments: &[String]) -> Result<(), String> {
                 std::fs::read_to_string(path).map_err(|error| format!("read {path}: {error}"))?;
             let graph = Graph::from_lcg(&text).map_err(|error| error.to_string())?;
             let plan = graph.validate().map_err(|error| error.to_string())?;
-            println!(
+            outln!(
                 "grafo OK: {} nodos, {} cables, {} pasos",
                 graph.nodes.len(),
                 graph.edges.len(),
@@ -1330,7 +1423,7 @@ fn graph_command(arguments: &[String]) -> Result<(), String> {
             let graph = Graph::from_lcg(&text).map_err(|error| error.to_string())?;
             let migrated = graph.to_lcg().map_err(|error| error.to_string())?;
             write_graph_file(Path::new(path), &migrated)?;
-            println!("migrado -> {path}");
+            outln!("migrado -> {path}");
             Ok(())
         }
         _ => Err(usage.into()),
@@ -1423,7 +1516,7 @@ fn replay_command(arguments: &[String]) -> Result<(), String> {
     if parsed.blocks.is_empty() {
         return Err("replay clip contains no blocks".into());
     }
-    println!(
+    outln!(
         "replay: ok ({} packets, {} blocks, {} bytes, {}..{} ms)",
         summary.packets,
         parsed.blocks.len(),
@@ -1648,7 +1741,7 @@ fn record(arguments: &[String]) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     }
     let summary = recorder.finish().map_err(|error| error.to_string())?;
-    println!(
+    outln!(
         "record: ok (video={} audio={} encoder={} container={:?} bytes={} duration={:?})",
         options.video_codec_name(),
         options.audio_codec_name(),
@@ -1792,7 +1885,7 @@ fn video_smoke(arguments: &[String]) -> Result<(), String> {
         return Err("video-smoke detected non-deterministic composition".into());
     }
     let backend = liucast_video::pixel_backend();
-    println!(
+    outln!(
         "video-smoke: backend={} landscape={}x{} nv12={} checksum={:016x} portrait={}x{} nv12={} checksum={:016x}",
         backend.name(),
         first.landscape.width,
@@ -1804,7 +1897,7 @@ fn video_smoke(arguments: &[String]) -> Result<(), String> {
         first.portrait_layout.total,
         fnv1a64(&first.portrait_nv12),
     );
-    println!("video-smoke: deterministic=yes color=bt709-limited dither=off noise=off");
+    outln!("video-smoke: deterministic=yes color=bt709-limited dither=off noise=off");
     Ok(())
 }
 
@@ -2014,14 +2107,14 @@ fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
         options.frames,
     )
     .map_err(|error| format!("cannot record hw-probe verification: {error}"))?;
-    println!(
+    outln!(
         "hw-probe: marked {} {} Verified (device={}, frames={})",
         codec_label,
         video_profile.name(),
         selected_device,
         options.frames
     );
-    println!(
+    outln!(
         "vaapi-smoke: ok (codec={} profile={} encoder={} device={} {}x{}@{} CBR {} kbps, frames={}, keyframes={}, packets={}, encoded={} bytes, mkv={} bytes, duration={:?}, mkv_duration_ms={})",
         codec_label,
         video_profile.name(),
@@ -2039,7 +2132,7 @@ fn vaapi_smoke(arguments: &[String]) -> Result<(), String> {
         summary.duration,
         parsed.duration_ms
     );
-    println!("mkv: {}", output.display());
+    outln!("mkv: {}", output.display());
     Ok(())
 }
 
@@ -2311,7 +2404,7 @@ fn self_test(output: Option<PathBuf>) -> Result<(), String> {
         return Err("synthetic MKV verification failed".into());
     }
 
-    println!(
+    outln!(
         "self-test: ok ({} tracks, {} blocks, {} bytes, {:?})",
         parsed.tracks.len(),
         parsed.blocks.len(),
@@ -2319,7 +2412,7 @@ fn self_test(output: Option<PathBuf>) -> Result<(), String> {
         summary.duration
     );
     if keep {
-        println!("mkv: {}", path.display());
+        outln!("mkv: {}", path.display());
     } else {
         std::fs::remove_file(&path)
             .map_err(|error| format!("remove {}: {error}", path.display()))?;
@@ -2890,7 +2983,7 @@ fn prepare_ui_outputs(
             Ok(Some(key)) if !key.trim().is_empty() => key,
             Ok(Some(_)) | Ok(None) => {
                 return Err(format!(
-                    "falta clave de stream de {} en el llavero; guardala con `liucast platform save-key --platform {} --stream-key CLAVE`",
+                    "falta clave de stream de {} en el llavero; guardala con `liucast platform save-key --platform {} --stream-key-stdin <<< CLAVE`",
                     platform.name(),
                     platform.name()
                 ))
@@ -3317,7 +3410,7 @@ fn run_headless_stability(core: &mut UiCore, duration_ms: u64, mock: bool) -> Re
         _ => (0, 0, 0),
     };
     let recent_events = core.recent_events().len();
-    println!(
+    outln!(
         "ui-stability: elapsed_ms={} events={} snapshots={} rss_start_kb={} rss_peak_kb={} rss_end_kb={} recent_events={}",
         started.elapsed().as_millis(),
         events_published,
@@ -3385,9 +3478,7 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
                 "app::ui",
                 "native window unavailable: {reason}; using headless"
             );
-            eprintln!(
-                "ui: native window unavailable ({reason}); falling back to headless snapshot"
-            );
+            errln!("ui: native window unavailable ({reason}); falling back to headless snapshot");
         }
         backend
     };
@@ -3397,7 +3488,7 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
         backend.kind(),
         backend.fallback_reason()
     );
-    println!(
+    outln!(
         "ui: backend={:?}; modules={:?}",
         backend.kind(),
         core.snapshot()
@@ -3408,15 +3499,13 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
     );
     if backend.kind() == NativeBackendKind::Headless {
         if duration_ms > 0 {
-            println!(
-                "ui: headless stability loop duration_ms={duration_ms} mock={mock} tick_ms=50"
-            );
+            outln!("ui: headless stability loop duration_ms={duration_ms} mock={mock} tick_ms=50");
             return run_headless_stability(&mut core, duration_ms, mock);
         }
         backend
             .present(&UiSnapshot::from_core(&core))
             .map_err(|error| error.to_string())?;
-        println!("ui: headless snapshot presented; no window or network session opened");
+        outln!("ui: headless snapshot presented; no window or network session opened");
         return Ok(());
     }
 
@@ -3450,16 +3539,27 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
         }
         Err(error) => core.set_hardware_status(format!("HW: deteccion fallida ({error})")),
     }
-    println!(
+    outln!(
         "ui: layout={} (pestanas ESCENAS/CAPAS/AGREGAR; arrastra y redimensiona widgets; CFG abre el modal; F1 guardar, F2 trama, F3 ruido, F4 mock, F5 grabar, Tab/F6 vista RAPIDO/NODOS, 1/2 lienzo, Esc salir)",
         layout_path.display()
     );
     let mut recording = new_ui_recording();
+    #[cfg(target_os = "linux")]
+    record_live::install_signal_handlers_for_ui();
     let mut quit = false;
     let mut redraw = true;
     let mut last_telemetry = Instant::now() - Duration::from_secs(2);
     liucast_log::debug!("app::ui", "entering UI event loop");
     while !quit {
+        #[cfg(target_os = "linux")]
+        if record_live::take_signal_stop() {
+            liucast_log::info!(
+                "app::ui",
+                "signal received: closing UI and finalizing recording"
+            );
+            quit = true;
+            continue;
+        }
         if redraw || backend.wants_redraw() {
             backend
                 .present(&UiSnapshot::from_core(&core))
@@ -4272,6 +4372,26 @@ mod tests {
         assert!(core.snapshot().selected_nodes.is_empty());
         apply(&mut core, UiEvent::ClearNodeSelection);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stream_key_resolution_prefers_stdin_and_never_echoes_the_key() {
+        // Explicit flag still works for backwards compatibility.
+        let key = resolve_stream_key(Some("abc".into()), false, || {
+            panic!("stdin reader must not run when --stream-key is given")
+        })
+        .unwrap();
+        assert_eq!(key, "abc");
+        // --stream-key-stdin uses the reader callback.
+        let key = resolve_stream_key(None, true, || Ok("from-stdin".into())).unwrap();
+        assert_eq!(key, "from-stdin");
+        // Both flags together, neither flag, and a failing reader are rejected
+        // with messages that never contain the secret value.
+        assert!(resolve_stream_key(Some("secret".into()), true, || Ok("x".into())).is_err());
+        assert!(resolve_stream_key(None, false, || Ok("x".into())).is_err());
+        let error =
+            resolve_stream_key(None, true, || Err("stdin estaba vacio".into())).unwrap_err();
+        assert!(!error.contains("secret"));
     }
 
     #[test]
