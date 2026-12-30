@@ -1069,3 +1069,60 @@ no cierra el navegador, no retira permisos remotos y no autoriza EMITIR.
 Siguiente: restauracion/renovacion con contratos de fallo, claves en almacen
 seguro y RTMPS audiovisual contra servidor local. EMITIR sigue bloqueado;
 la UI antigua se conserva hasta paridad funcional.
+
+## 19. Restauracion OAuth local explicita, sin renovar ni reescribir
+
+- LOGIN incorpora RESTAURAR TWITCH/YOUTUBE (230/231), con Client ID publico
+  configurado y sin otro trabajo. No afirma que haya tokens ni lee el almacen
+  al abrir el panel o al iniciar el proceso. Mantiene la UI anterior.
+- El unico worker OAuth carga la credencial conjunta o legada del proveedor
+  y verifica identidad antes de publicar VALIDADA. Reutiliza la validacion
+  de revision; no abre navegador, no renueva ni guarda/elimina credenciales.
+  La validacion HTTP existente ya rechaza CR/LF/NUL en cabeceras, sin duplicarla.
+- Se descarta toda duracion relativa cargada. Twitch proporciona TTL actual,
+  con descuento conservador del tiempo de consulta. YouTube solo comprueba
+  canal propio: no aporta TTL ni prueba origen del Client ID. Su plazo de
+  comprobacion de 50 minutos no garantiza vida restante del token.
+- Error, ausencia de credencial, token vacio, cancelacion o resultado tardio
+  dejan la sesion sin verificar y conservan el almacen; no hay reintentos
+  automaticos. Se preservan otro proveedor, stream keys, PREVIEW y PROGRAM.
+  Errores publicos sanitizados; no se publican tokens ni identidad privada.
+- Tres regresiones del app y una de UI: almacenamiento conjunto/legado,
+  ambos proveedores, ausencia/rechazo/lectura fallida, worker unico,
+  cancelacion antes de validar, entrega tardia y ninguna escritura.
+  README, guia OAuth y frontera Blood/Rust actualizados; sin dependencias
+  nuevas ni pruebas borradas o relajadas.
+
+| Estado | Evidencia |
+|---|---|
+| Hecho y probado | `verify` PASS: **676 Rust pasan, 0 fallan, 14 ignoradas**; fmt/Clippy/self-test PASS; Blood **11 compartidas** (incluye cache), check/test/lint PASS |
+| Hecho y probado | `matrix` **4/4** check/Clippy, no enlace/runtime cruzado |
+| Hecho y probado | **19 contratos OAuth del app**; restauracion solo con memoria, identidad de fixture y fallos/bloqueos inyectados, sin cuentas reales |
+| Hecho y probado | UI focalizada: **11 pasan, 2 ignoradas**; restauracion con clics de Interaction, textos, habilitacion por proveedor, barrera y posiciones/tamanos en **1280x720, 1920x1080 y 2560x1440**, altura maxima de monitores |
+| Hecho y probado | Exportador ejecutado por separado: **1 pasa**; nueva captura guardada sin abrir ni analizar imagenes |
+| Hecho sin probar | Lectura/restauracion con kernel keyring o Credential Manager reales, navegador/proveedor/cuenta, ventana y DPI nativos |
+| Pendiente | Renovacion, revocacion remota, stream keys y RTMPS audiovisual local; paridad completa de nodos/transiciones, cuota Blood y mediciones release/soak |
+
+| Plataforma / arquitectura | Compilado/check | Probado | Sin probar |
+|---|---|---|---|
+| Linux x64 | Debug/Blood real, check/Clippy | Contratos de memoria, clics/teclado, self-test y exportador | Almacen/proveedor/ventana reales y release |
+| Linux ARM64 | Check/Clippy; runtime Blood omitido | No | Enlace/runtime/restauracion nativa |
+| Windows x64 | Check/Clippy; DLL Blood omitida | No | Enlace/DLL/runtime/restauracion nativa |
+| Windows ARM64 | Check/Clippy; DLL Blood omitida | No | Enlace/DLL/runtime/restauracion nativa |
+
+[Captura de restauracion](docs/capturas/blood-restauracion-local-1280x720.bmp):
+**2.764.854 bytes**, marcada **CONTRATO LOCAL / SIN CUENTAS / TOKENS NO LEIDOS**.
+Es un fixture navegable, no evidencia de restauracion real. Solo se comprobo
+la exportacion y metadatos; se preservan las capturas historicas restaurando
+exclusivamente las reescrituras del exportador.
+
+`cargo run -p xtask -- loc`: Rust **70.532**, Blood **483**, Assembly **0**;
+Blood **0,680138 %**, excluyendo pruebas/generados/terceros segun el contador
+lexico. **50 % sigue incumplido**, sin relleno de lineas.
+
+No se midieron rendimiento ni memoria: no se afirma dual 1080p30 ni ausencia
+de fugas. El almacen y DNS/TLS no tienen interrupcion dura; se descarta su
+resultado si fue cancelado. No se garantiza zeroization. No se abrio `.ok`,
+ninguna imagen, cuenta ni almacen real; no hubo push ni emision externa.
+Siguiente: renovacion con validacion/publicacion segura y contratos de fallo;
+stream keys y RTMPS audiovisual contra servidor local antes de habilitar EMITIR.

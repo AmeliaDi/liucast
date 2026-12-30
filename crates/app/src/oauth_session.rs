@@ -19,6 +19,7 @@ use std::{
 enum AttemptKind {
     Login,
     Revalidate,
+    Restore,
 }
 
 struct Completed {
@@ -143,6 +144,24 @@ impl NativeOAuth {
         state: &mut [u32; 8],
         action: u32,
     ) -> Result<bool, String> {
+        if matches!(action, 230 | 231) {
+            return self.restore_with(
+                core,
+                state,
+                action,
+                |provider| {
+                    liucast_auth::OAuthTokenStore::new(
+                        liucast_secrets::SystemSecretStore::new(format!(
+                            "org.liucast.oauth.{}",
+                            provider.name()
+                        )),
+                        provider,
+                    )
+                    .load()
+                },
+                checked_tokens,
+            );
+        }
         self.action_with(core, state, action, |provider| {
             liucast_auth::OAuthTokenStore::new(
                 liucast_secrets::SystemSecretStore::new(format!(
@@ -153,6 +172,48 @@ impl NativeOAuth {
             )
             .clear()
         })
+    }
+
+    fn restore_with(
+        &mut self,
+        core: &mut UiCore,
+        state: &mut [u32; 8],
+        action: u32,
+        load: impl FnOnce(OAuthProvider) -> Result<Option<OAuthTokens>, AuthError> + Send + 'static,
+        check: impl FnOnce(ProviderConfig, OAuthTokens, Arc<AtomicBool>) -> Result<OAuthTokens, AuthError>
+            + Send
+            + 'static,
+    ) -> Result<bool, String> {
+        if !matches!(action, 230 | 231) || self.modal_open() || self.busy() {
+            return Err("OAuth: cierra el modal y espera el trabajo antes de restaurar".into());
+        }
+        let index = (action - 230) as usize;
+        let client = self.clients[index]
+            .clone()
+            .ok_or("OAuth: configura el Client ID publico antes de restaurar")?;
+        let provider = if index == 0 {
+            OAuthProvider::Twitch
+        } else {
+            OAuthProvider::YouTube
+        };
+        let config = provider.config(client, "http://127.0.0.1/callback", vec![]);
+        self.spawn(provider, AttemptKind::Restore, move |cancelled| {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(AuthError::Cancelled);
+            }
+            let mut tokens = load(provider)?.ok_or(AuthError::MissingField("local_credentials"))?;
+            if cancelled.load(Ordering::Acquire) {
+                return Err(AuthError::Cancelled);
+            }
+            tokens.expires_in = None;
+            check(config, tokens, cancelled)
+        })?;
+        self.sessions[index] = None;
+        state[4] = 1;
+        core.set_status(
+            "OAuth: lectura y validacion local en curso; sin navegador ni renovacion. Esc cancela.",
+        );
+        Ok(true)
     }
 
     fn action_with(
@@ -321,21 +382,7 @@ impl NativeOAuth {
     }
 
     pub(super) fn poll(&mut self, core: &mut UiCore) -> bool {
-        let scheduled =
-            self.schedule_with(core, Instant::now(), |config, mut tokens, cancelled| {
-                if cancelled.load(Ordering::Acquire) {
-                    return Err(AuthError::Cancelled);
-                }
-                let started = Instant::now();
-                let lifetime = validate_token_identity(&config, &tokens)?;
-                tokens.expires_in = lifetime.map(|seconds| {
-                    seconds.saturating_sub(started.elapsed().as_secs().saturating_add(1))
-                });
-                if cancelled.load(Ordering::Acquire) {
-                    return Err(AuthError::Cancelled);
-                }
-                Ok(tokens)
-            });
+        let scheduled = self.schedule_with(core, Instant::now(), checked_tokens);
         let completed = self.poll_with(core, |provider, tokens| {
             liucast_auth::OAuthTokenStore::new(
                 liucast_secrets::SystemSecretStore::new(format!(
@@ -469,11 +516,13 @@ impl NativeOAuth {
             .join()
             .unwrap_or_else(|_| Err(AuthError::Io("OAuth worker failed".into())));
         if attempt.cancelled.load(Ordering::Acquire) {
-            if attempt.kind == AttemptKind::Revalidate {
+            if attempt.kind != AttemptKind::Login {
                 self.sessions[index] = None;
-                core.set_status(
-                    "OAuth: revision cancelada; sesion sin verificar, credencial conservada.",
-                );
+                core.set_status(if attempt.kind == AttemptKind::Restore {
+                    "OAuth: restauracion cancelada; sesion sin verificar, credencial conservada."
+                } else {
+                    "OAuth: revision cancelada; sesion sin verificar, credencial conservada."
+                });
             } else {
                 core.set_status("OAuth: intento cancelado; no se guardaron credenciales.");
             }
@@ -481,14 +530,16 @@ impl NativeOAuth {
         }
         let now = Instant::now();
         let result = result.and_then(|completed| {
-            if attempt.kind == AttemptKind::Login {
+            if attempt.kind != AttemptKind::Revalidate {
                 let session = Session::new(completed.tokens, completed.at)?;
                 if !session.fresh(now) {
                     return Err(AuthError::InvalidConfig(
                         "OAuth result expired before publication".into(),
                     ));
                 }
-                save(attempt.provider, &session.tokens)?;
+                if attempt.kind == AttemptKind::Login {
+                    save(attempt.provider, &session.tokens)?;
+                }
                 self.sessions[index] = Some(session);
             } else {
                 let session = self.sessions[index].as_mut().ok_or(AuthError::Cancelled)?;
@@ -502,6 +553,9 @@ impl NativeOAuth {
             Ok(())
         });
         match result {
+            Ok(()) if attempt.kind == AttemptKind::Restore => core.set_status(format!(
+                "OAuth {}: sesion local restaurada y validada; credencial sin reescribir. EMITIR bloqueado.", attempt.provider.name()
+            )),
             Ok(()) if attempt.kind == AttemptKind::Revalidate => core.set_status(format!(
                 "OAuth {}: sesion revalidada; EMITIR bloqueado.",
                 attempt.provider.name()
@@ -511,7 +565,7 @@ impl NativeOAuth {
                 attempt.provider.name()
             )),
             Err(error) => {
-                if attempt.kind == AttemptKind::Revalidate {
+                if attempt.kind != AttemptKind::Login {
                     self.sessions[index] = None;
                     core.set_status(format!(
                         "Sesion sin verificar; reautoriza. Credencial conservada. {}",
@@ -555,6 +609,7 @@ fn validate_clients(clients: &[Option<String>; 2]) -> Result<(), String> {
 
 fn public_error(error: &AuthError) -> &'static str {
     match error {
+        AuthError::MissingField("local_credentials") => "OAuth: no hay credenciales locales; selecciona OAUTH para autorizar.",
         AuthError::Cancelled => "OAuth: intento cancelado.",
         AuthError::Tls(_) | AuthError::TlsUnavailable => "OAuth: fallo TLS; no se guardaron credenciales.",
         AuthError::Http(_) => "OAuth: autorizacion o validacion rechazada; no se guardaron credenciales.",
@@ -602,6 +657,36 @@ fn run(
             Ok(tokens)
         },
     )
+}
+
+fn checked_tokens(
+    config: ProviderConfig,
+    tokens: OAuthTokens,
+    cancelled: Arc<AtomicBool>,
+) -> Result<OAuthTokens, AuthError> {
+    checked_tokens_with(config, tokens, cancelled, validate_token_identity)
+}
+
+fn checked_tokens_with(
+    config: ProviderConfig,
+    mut tokens: OAuthTokens,
+    cancelled: Arc<AtomicBool>,
+    validate: impl FnOnce(&ProviderConfig, &OAuthTokens) -> Result<Option<u64>, AuthError>,
+) -> Result<OAuthTokens, AuthError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(AuthError::Cancelled);
+    }
+    if tokens.access_token.is_empty() {
+        return Err(AuthError::MissingField("access_token"));
+    }
+    let started = Instant::now();
+    let lifetime = validate(&config, &tokens)?;
+    tokens.expires_in = lifetime
+        .map(|seconds| seconds.saturating_sub(started.elapsed().as_secs().saturating_add(1)));
+    if cancelled.load(Ordering::Acquire) {
+        return Err(AuthError::Cancelled);
+    }
+    Ok(tokens)
 }
 
 fn validate_token_identity(
@@ -1208,6 +1293,245 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(oauth.poll(core));
+    }
+
+    #[test]
+    fn restoration_validates_joint_and_legacy_credentials_without_writes() {
+        use liucast_secrets::{MemorySecretStore, SecretKey, SecretStore};
+        for (action, provider, access, refresh) in [
+            (
+                230,
+                OAuthProvider::Twitch,
+                SecretKey::TwitchOAuthAccessToken,
+                SecretKey::TwitchOAuthRefreshToken,
+            ),
+            (
+                231,
+                OAuthProvider::YouTube,
+                SecretKey::YouTubeOAuthAccessToken,
+                SecretKey::YouTubeOAuthRefreshToken,
+            ),
+        ] {
+            for legacy in [false, true] {
+                let memory = Arc::new(MemorySecretStore::default());
+                let store = liucast_auth::OAuthTokenStore::new(memory.as_ref(), provider);
+                if legacy {
+                    memory.set(access, "fixture-private").unwrap();
+                    memory.set(refresh, "fixture-refresh").unwrap();
+                } else {
+                    store.save(&tokens()).unwrap();
+                }
+                memory
+                    .set(SecretKey::GenericStreamKey, "fixture-stream")
+                    .unwrap();
+                let mut oauth =
+                    NativeOAuth::new(Some("client".into()), Some("client".into())).unwrap();
+                let index = (action - 230) as usize;
+                oauth.sessions[1 - index] = Some(Session::new(tokens(), Instant::now()).unwrap());
+                let mut core = UiCore::default();
+                let program = core.snapshot().workspace.program_graph;
+                let preview = core.snapshot().graph;
+                let worker_memory = Arc::clone(&memory);
+                let mut state = [0; 8];
+                oauth.restore_with(&mut core, &mut state, action, move |requested| {
+                    assert_eq!(requested, provider);
+                    liucast_auth::OAuthTokenStore::new(worker_memory.as_ref(), requested).load()
+                }, |config, tokens, flag| {
+                    assert!(tokens.expires_in.is_none());
+                    checked_tokens_with(config, tokens, flag, |config, _| validate_identity(config, 200,
+                        if config.provider == OAuthProvider::Twitch {
+                            br#"{"client_id":"client","user_id":"fixture-user","expires_in":60}"#
+                        } else { br#"{"items":[{"id":"fixture-channel"}]}"# }))
+                }).unwrap();
+                assert_eq!(state[4], 1);
+                assert!(oauth.view().busy);
+                finish(&mut oauth, &mut core, |_, _| {
+                    panic!("restoration must not write")
+                });
+                assert!(oauth.view().twitch_validated && oauth.view().youtube_validated);
+                assert!(core.snapshot().status.contains("restaurada y validada"));
+                assert!(!core.snapshot().status.contains("fixture"));
+                assert!(!format!("{:?}", oauth.view()).contains("fixture-private"));
+                assert_eq!(
+                    store.load().unwrap().unwrap().refresh_token.as_deref(),
+                    Some("fixture-refresh")
+                );
+                assert_eq!(
+                    memory.get(SecretKey::GenericStreamKey).unwrap().as_deref(),
+                    Some("fixture-stream")
+                );
+                assert_eq!(core.snapshot().workspace.program_graph, program);
+                assert_eq!(core.snapshot().graph, preview);
+                if provider == OAuthProvider::YouTube {
+                    assert!(oauth.sessions[index]
+                        .as_ref()
+                        .unwrap()
+                        .tokens
+                        .expires_in
+                        .is_none());
+                } else {
+                    assert!(oauth.sessions[index]
+                        .as_ref()
+                        .unwrap()
+                        .tokens
+                        .expires_in
+                        .is_some_and(|ttl| ttl > 0 && ttl < 60));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn restoration_reports_missing_rejected_and_empty_tokens_without_retry() {
+        let mut core = UiCore::default();
+        let mut state = [0; 8];
+        let mut oauth = NativeOAuth::new(None, None).unwrap();
+        assert!(oauth
+            .restore_with(
+                &mut core,
+                &mut state,
+                230,
+                |_| panic!("unconfigured must not read"),
+                |_, _, _| panic!("unconfigured must not validate")
+            )
+            .is_err());
+        oauth = NativeOAuth::new(Some("client".into()), None).unwrap();
+        for failure in [false, true] {
+            oauth
+                .restore_with(
+                    &mut core,
+                    &mut state,
+                    230,
+                    move |_| {
+                        if failure {
+                            Err(AuthError::Io("fixture-private".into()))
+                        } else {
+                            Ok(None)
+                        }
+                    },
+                    |_, _, _| panic!("missing/read failure must not validate"),
+                )
+                .unwrap();
+            finish(&mut oauth, &mut core, |_, _| {
+                panic!("restoration must not write")
+            });
+            assert!(!oauth.view().twitch_validated);
+            assert!(!core.snapshot().status.contains("fixture-private"));
+            if !failure {
+                assert!(core
+                    .snapshot()
+                    .status
+                    .contains("no hay credenciales locales"));
+            }
+            assert!(
+                !oauth.schedule_with(&mut core, Instant::now(), |_, _, _| panic!("no retry loop"))
+            );
+        }
+        for empty in [false, true] {
+            oauth.sessions[0] = Some(Session::new(tokens(), Instant::now()).unwrap());
+            oauth
+                .restore_with(
+                    &mut core,
+                    &mut state,
+                    230,
+                    move |_| {
+                        let mut token = tokens();
+                        if empty {
+                            token.access_token.clear();
+                        }
+                        Ok(Some(token))
+                    },
+                    move |config, tokens, flag| {
+                        checked_tokens_with(config, tokens, flag, |config, _| {
+                            assert!(!empty, "empty access token must not reach HTTP");
+                            validate_identity(config, 401, b"fixture-private")
+                        })
+                    },
+                )
+                .unwrap();
+            finish(&mut oauth, &mut core, |_, _| {
+                panic!("rejected tokens must not write")
+            });
+            assert!(!oauth.view().twitch_validated);
+            assert!(!core.snapshot().status.contains("restaurada y validada"));
+            assert!(!core.snapshot().status.contains("fixture-private"));
+        }
+    }
+
+    #[test]
+    fn restoration_is_single_worker_cancellable_and_rejects_late_publication() {
+        let mut oauth = NativeOAuth::new(Some("client".into()), Some("client".into())).unwrap();
+        let mut core = UiCore::default();
+        let mut state = [0; 8];
+        oauth.action(&mut core, &mut state, 62).unwrap();
+        assert!(oauth
+            .restore_with(
+                &mut core,
+                &mut state,
+                230,
+                |_| panic!("modal must not read"),
+                |_, _, _| panic!("modal must not validate")
+            )
+            .is_err());
+        oauth.action(&mut core, &mut state, 24).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        oauth
+            .restore_with(
+                &mut core,
+                &mut state,
+                230,
+                move |_| {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    Ok(Some(tokens()))
+                },
+                |_, _, _| panic!("cancelled read must not reach HTTP"),
+            )
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(oauth
+            .restore_with(
+                &mut core,
+                &mut state,
+                231,
+                |_| panic!("one worker only"),
+                |_, _, _| panic!("one worker only")
+            )
+            .is_err());
+        assert!(oauth
+            .start_removal(OAuthProvider::Twitch, |_| panic!("one worker only"))
+            .is_err());
+        assert!(oauth
+            .spawn(OAuthProvider::YouTube, AttemptKind::Login, |_| panic!(
+                "one worker only"
+            ))
+            .is_err());
+        oauth.cancel();
+        release_tx.send(()).unwrap();
+        finish(&mut oauth, &mut core, |_, _| {
+            panic!("cancel must not write")
+        });
+        assert!(core.snapshot().status.contains("restauracion cancelada"));
+        assert!(!oauth.view().twitch_validated);
+        oauth.attempt = Some(Attempt {
+            provider: OAuthProvider::YouTube,
+            kind: AttemptKind::Restore,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            handle: std::thread::spawn(|| {
+                let mut tokens = tokens();
+                tokens.expires_in = None;
+                Ok(Completed {
+                    tokens,
+                    at: Instant::now() - Duration::from_secs(3001),
+                })
+            }),
+        });
+        finish(&mut oauth, &mut core, |_, _| {
+            panic!("late restoration must not write")
+        });
+        assert!(!oauth.view().youtube_validated);
+        assert!(!core.snapshot().status.contains("restaurada y validada"));
     }
 
     fn due_oauth() -> NativeOAuth {

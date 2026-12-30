@@ -131,7 +131,17 @@ publicarlo tarde no extiende su vigencia. El mismo worker revalida cada
 acorta la conocida. Caducidad, error o cancelacion retiran el estado verificado
 y exigen reautorizar; cambiar un Client ID invalida solo su sesion privada.
 El formulario puede seguir editandose durante una revision, pero aplicar se
-bloquea. No hay restauracion, renovacion ni desconexion de sesiones todavia.
+bloquea. No hay restauracion automatica, renovacion ni revocacion remota.
+
+Acciones 230/231 de LOGIN restauran explicitamente Twitch/YouTube, solo con
+Client ID y sin modal/trabajo pendiente. No agregan etiquetas ni bits al ABI:
+se reutilizan configuracion, busy y frescura existentes. El worker lee tokens
+fuera del hilo UI y valida antes de instalar una sesion; no abre navegador ni
+guarda, elimina o renueva credenciales. Cancelacion/error/resultado tardio no
+publican VALIDADA. La duracion relativa cargada se descarta: solo el TTL actual
+de Twitch puede acotar la nueva sesion; YouTube conserva vigencia desconocida
+y plazo de comprobacion de 50 minutos, no prueba origen del Client ID.
+No hay lectura al arrancar y PREVIEW/PROGRAM permanecen fuera del flujo OAuth.
 
 ## Sonda actual
 

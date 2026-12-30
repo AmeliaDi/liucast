@@ -194,10 +194,39 @@ y abierta en el navegador. Revocar permisos remotos desde LiuCast sigue
 pendiente. Las pruebas usan exclusivamente almacen en memoria y un backend
 de fallo inyectado; no se eliminaron credenciales reales del sistema.
 
+## Restaurar una credencial local explicitamente
+
+F2 > RESTAURAR TWITCH o RESTAURAR YOUTUBE, despues de configurar el Client ID
+publico. Sin ID o mientras hay otro trabajo, el boton queda deshabilitado y
+el modal explica el requisito. No se consulta el almacen al abrir LOGIN ni
+automaticamente al iniciar; el boton no afirma que existan credenciales.
+
+El worker carga solo la credencial conjunta o las claves legadas del proveedor
+elegido y verifica identidad con las mismas consultas de la revision. No abre
+navegador, no usa refresh grant, no escribe ni elimina credenciales, no afecta
+PREVIEW/PROGRAM ni obtiene permisos de emision. Solo una tarea OAuth pendiente.
+Al empezar retira el estado privado anterior de ese proveedor; VALIDADA vuelve
+solo tras validacion y publicacion vigente. Esc descarta el resultado; si una
+lectura del OS o DNS/TLS esta bloqueada, no la interrumpe de forma dura.
+
+No hay credencial: mensaje explicito para autorizar mediante OAUTH. Error de
+lectura/JSON, token vacio, rechazo de identidad o cancelacion conservan el
+almacen y dejan la sesion sin verificar; no hay reintentos automaticos.
+Una entrega tardia tampoco publica estado validado ni reescribe el almacen.
+Las pruebas usan memoria, identidad de fixture y bloqueos acotados inyectados,
+no cuentas ni llaveros reales.
+
+La duracion relativa guardada nunca se rebasa desde el momento de restaurar:
+se descarta antes de validar. Twitch verifica Client ID, usuario y TTL restante;
+se descuentan conservadoramente los tiempos de consulta. YouTube verifica canal
+propio, pero su respuesta no aporta TTL ni prueba que el token provenga del
+Client ID configurado. Se exige otra comprobacion como maximo en 50 minutos,
+sin prometer que no caduque o sea revocado antes. No se simula una renovacion.
+
 ## Pendiente para login validado en produccion y EMITIR
 
 Probar el flujo completo con un registro y cuenta autorizados, navegador real,
-TLS externo y almacen del OS. La UI aun no renueva tokens, restaura sesiones
+TLS externo y almacen del OS. La UI aun no renueva tokens ni restaura automaticamente
 ni ofrece revocacion remota. Probar permisos denegados y puerto
 ocupado desde ventana nativa; en memoria ya se comprueban cancelacion, rechazo
 de validacion y fallo de guardado sin publicar exito. No introducir tokens, stream

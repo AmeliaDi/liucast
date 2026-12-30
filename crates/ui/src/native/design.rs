@@ -682,6 +682,12 @@ mod tests {
                 state[4] = 8;
                 state
             }),
+            (
+                "blood-restauracion-local-1280x720",
+                1280,
+                720,
+                transition(base, 20, 0, 0).unwrap(),
+            ),
             ("blood-lut-editor-1280x720", 1280, 720, {
                 let mut state = base;
                 state[4] = 3;
@@ -690,6 +696,12 @@ mod tests {
         ] {
             let ui = if name == "blood-lut-editor-1280x720" {
                 render_live(&lut_editor_snapshot(), state, w, h).unwrap()
+            } else if name == "blood-restauracion-local-1280x720" {
+                let mut snapshot = UiSnapshot::from_core(&UiCore::default());
+                snapshot.design_oauth.twitch_ready = true;
+                snapshot.design_oauth.youtube_ready = true;
+                snapshot.status = "CONTRATO LOCAL / SIN CUENTAS / TOKENS NO LEIDOS".into();
+                render_live(&snapshot, state, w, h).unwrap()
             } else if name == "blood-borrado-local-1280x720" {
                 let mut snapshot = UiSnapshot::from_core(&UiCore::default());
                 snapshot.design_oauth.forget_youtube = true;
@@ -965,6 +977,16 @@ mod tests {
             .hitmap
             .regions
             .iter()
+            .any(|region| region.hit == UiHit::Design(230)));
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
+            .all(|region| region.hit != UiHit::Design(231)));
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
             .any(|region| region.hit == UiHit::Design(60)));
         assert!(ui
             .hitmap
@@ -977,6 +999,11 @@ mod tests {
             .hitmap
             .regions
             .iter()
+            .any(|region| region.hit == UiHit::Design(231)));
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
             .any(|region| region.hit == UiHit::Design(61)));
         snapshot.design_oauth.busy = true;
         let ui = render_live(&snapshot, state, 1280, 720).unwrap();
@@ -985,6 +1012,77 @@ mod tests {
             .regions
             .iter()
             .all(|region| region.hit == UiHit::Design(24)));
+    }
+
+    #[test]
+    fn restoration_controls_have_real_clicks_and_remain_below_maximum_monitors() {
+        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440)] {
+            let mut state = initial_state();
+            state[4] = 1;
+            state[2] = h as u32 / 3;
+            let mut snapshot = UiSnapshot::from_core(&UiCore::default());
+            snapshot.design_oauth.twitch_ready = true;
+            snapshot.design_oauth.youtube_ready = true;
+            let ui = render_live(&snapshot, state, w, h).unwrap();
+            assert_eq!(ui.hitmap.regions.len(), 8);
+            let mut interaction = Interaction::new();
+            interaction.set_design_mode(true, [w as u32, h as u32]);
+            let mut events = VecDeque::new();
+            for action in [230, 231] {
+                let region = ui
+                    .hitmap
+                    .regions
+                    .iter()
+                    .find(|region| region.hit == UiHit::Design(action))
+                    .unwrap();
+                assert!(region.rect.y >= 48.0 + state[2] as f64);
+                assert!(region.rect.y + region.rect.height <= (h - 112) as f64);
+                assert!(region.rect.x >= 0.0 && region.rect.x + region.rect.width <= w as f64);
+                let x = region.rect.x as i32 + 10;
+                let y = region.rect.y as i32 + 10;
+                interaction.pointer_down(&ui.hitmap, x, y, &mut events);
+                assert_eq!(
+                    events.pop_front(),
+                    Some(UiEvent::DesignAction {
+                        action,
+                        x: x as u32,
+                        y: y as u32,
+                        size: [w as u32, h as u32]
+                    })
+                );
+            }
+            assert_eq!(ui.hitmap.hit(20, 400), None);
+            let mut payload = vec![0; 35];
+            payload[0] = (1 << 13) | (1 << 14);
+            let reply =
+                liucast_blood::studio_design_editor(w as u32, h as u32, state, &payload).unwrap();
+            let mut cursor = 10;
+            let mut texts = Vec::new();
+            let mut monitors = 0;
+            while cursor < reply.len() {
+                let length = reply[cursor + 7] as usize;
+                if reply[cursor] == 2 {
+                    texts.push(
+                        reply[cursor + 8..cursor + 8 + length]
+                            .iter()
+                            .map(|word| char::from(*word as u8))
+                            .collect::<String>(),
+                    );
+                }
+                if reply[cursor] == 5 {
+                    monitors += 1;
+                }
+                cursor += 8 + length;
+            }
+            assert_eq!(monitors, 2);
+            for expected in [
+                "RESTAURAR TWITCH",
+                "RESTAURAR YOUTUBE",
+                "CLIENT ID PARA LOGIN/RESTAURAR; EMITIR BLOQUEADO.",
+            ] {
+                assert!(texts.iter().any(|text| text == expected));
+            }
+        }
     }
 
     #[test]
