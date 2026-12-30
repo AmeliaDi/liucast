@@ -940,3 +940,67 @@ un secreto con la misma forma. No pegar secretos; no es un editor seguro de
 stream keys. Cancelar/configurar no revoca sesiones existentes. EMITIR sigue
 bloqueado. Siguiente: mantenimiento de sesion y claves en almacen seguro,
 antes de RTMPS audiovisual local.
+
+## 17. Vigilancia de sesiones OAuth recien autorizadas
+
+Continuacion aprobada de `c93f677`, en la misma rama local; estado inicial
+limpio y reglas/progreso/historial revisados. `CLAUDE.md` sigue ausente.
+Sin push, sin abrir `.ok` ni imagenes, sin login, navegador, keyring ni
+emisiones externos durante las pruebas.
+
+- Nuevo modulo privado `oauth_vigilance.rs`: plazos monotonicos de caducidad
+  y comprobacion cada **50 minutos**. Solo un login validado y guardado crea
+  sesion en este proceso; no se cargan credenciales al arrancar.
+- El resultado conserva la hora del worker, no la de publicacion UI. Se
+  descuentan conservadoramente tiempos de canje/validacion; una entrega
+  tardia o token vacio/caducado no se publica al almacen.
+- La revalidacion usa el unico worker OAuth y consultas de identidad
+  existentes, sin browser, refresh grant ni escritura/borrado de credenciales.
+  No toca PROGRAM. Caducidad evita iniciar red; fallo o cancelacion retira
+  el estado verificado, conserva la credencial y exige reautorizar, sin bucle
+  automatico de reintentos.
+- Twitch aporta TTL entero positivo representable, que solo acorta el plazo
+  anterior; se rechazan fracciones y valores fuera de rango. YouTube conserva
+  el plazo del canje; si es desconocido, se exige comprobar de nuevo a los
+  50 minutos. Revalidar nunca revive ni extiende un token caducado.
+- Flags 17/18 de estado publico muestran **VALIDADA**, no EN VIVO ni permisos
+  de emision. Tokens/state/verifier no pasan al snapshot/Blood. Cambiar Client
+  ID invalida solo la sesion privada de ese proveedor, no su credencial.
+- Si el formulario estaba abierto al comenzar una revision, se puede editar
+  pero APLICAR se bloquea hasta acabar/cancelar. Los otros atajos/modal y el
+  estado de preview/programa conservan las pruebas previas.
+- README, guia OAuth y frontera Blood/Rust actualizados. Sin nuevas
+  dependencias ni pruebas borradas/relajadas. Clippy detecto un range loop;
+  se corrigio mediante iteracion y se repitieron ambos gates hasta PASS.
+
+| Estado | Evidencia |
+|---|---|
+| Hecho y probado | `verify` PASS: **668 Rust pasan, 0 fallan, 14 ignoradas**; fmt/Clippy/self-test PASS; Blood **11 compartidas**, check/test/lint PASS |
+| Hecho y probado | `matrix` **4/4** check/Clippy, no runtime de plataformas cruzadas |
+| Hecho y probado | **13 contratos OAuth del app**: plazos exactos, TTL desconocido/cero/fuera de rango, servidor que acorta vigencia, resultado tardio, worker unico, error/cancelacion sin guardar y credencial en memoria conservada; PROGRAM inalterado |
+| Hecho y probado | UI: textos VALIDADA condicionados a flags, EMITIR deshabilitado, aplicar bloqueado durante revision; regresiones de teclado/clic/geometria anteriores pasan |
+| Hecho sin probar | Ciclo real de 50 minutos, cuentas/proveedores/TLS externos, navegador, keyring, ventana/DPI nativos y estabilidad/performance release |
+| Pendiente | Restauracion y renovacion de tokens, desconexion/revocacion, portapapeles/persistencia de IDs, stream keys y RTMPS audiovisual local |
+
+| Plataforma / arquitectura | Compilado/check | Probado | Sin probar |
+|---|---|---|---|
+| Linux x64 | Debug/Blood real, check/Clippy | Contratos con reloj adelantado, self-test y render/exportador | Proveedor/ventana reales, soak y release |
+| Linux ARM64 | Check/Clippy; runtime Blood omitido | No | Enlace/runtime/login |
+| Windows x64 | Check/Clippy; DLL Blood omitida | No | Enlace/DLL/runtime/login |
+| Windows ARM64 | Check/Clippy; DLL Blood omitida | No | Enlace/DLL/runtime/login |
+
+`docs/capturas/blood-sesiones-contrato-1280x720.bmp`: **2.764.854 bytes**,
+fixtures identificados **CONTRATO LOCAL / NO ES CUENTA REAL**. Exportada y
+comprobada solo por metadatos, sin abrir. Capturas historicas conservadas.
+
+`cargo run -p xtask -- loc`: Rust **70.315**, Blood **464**, Assembly **0**;
+Blood **0,655562 %**. **El 50 % sigue incumplido**; este incremento de estado
+privado en Rust reduce ligeramente la cuota, sin relleno de lineas.
+
+No se midio rendimiento ni memoria; no se afirma dual 1080p30 o ausencia de
+fugas. DNS/TLS no tienen cancelacion dura y no hay zeroization de strings.
+La escritura de credenciales del login sigue en el hilo UI, sin medir latencia;
+la revalidacion no usa ese almacen. VALIDADA significa comprobacion reciente,
+no garantia contra una revocacion posterior ni cumplimiento operativo de
+Twitch probado. Siguiente: restauracion/renovacion y desconexion segura,
+stream keys y RTMPS audiovisual local. EMITIR sigue bloqueado.

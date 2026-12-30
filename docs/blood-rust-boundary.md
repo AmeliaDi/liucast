@@ -100,6 +100,8 @@ las colas visibles de los **IDs publicos** en etiquetas v4 10/11; la 12 es
 ayuda. El borrador queda fuera del motor y no se persiste. State, verifier,
 codigo y tokens no cruzan esa frontera. La URI fija de retorno Twitch se
 muestra como instruccion estatica, no como un valor privado del intento.
+Los bits 17/18 son frescura de la validacion privada Twitch/YouTube. Blood
+muestra VALIDADA solo con esos bits y nunca los convierte en EN VIVO.
 Blood habilita acciones 60/61 solo si el proveedor esta configurado y no hay
 worker pendiente; 62 abre configuracion sin worker, 206/207 seleccionan campo,
 208 valida/publica ambos IDs, 209 vacia y 210 alterna el foco. 24 cancela el
@@ -110,6 +112,15 @@ sanitizado, no una respuesta de proveedor ni el cuerpo de un error.
 Validacion de identidad reutiliza `liucast-auth`; la publicacion guarda una
 unica credencial de sistema solo si el resultado no fue cancelado. Headless
 no inicia el intento aunque se proporcionen IDs en la CLI.
+
+`crates/app/src/oauth_vigilance.rs` conserva tokens y plazos monotonicos fuera
+del snapshot. Un resultado de login lleva hora de finalizacion del worker;
+publicarlo tarde no extiende su vigencia. El mismo worker revalida cada
+50 minutos, sin guardar ni eliminar credenciales. La vigencia recibida solo
+acorta la conocida. Caducidad, error o cancelacion retiran el estado verificado
+y exigen reautorizar; cambiar un Client ID invalida solo su sesion privada.
+El formulario puede seguir editandose durante una revision, pero aplicar se
+bloquea. No hay restauracion, renovacion ni desconexion de sesiones todavia.
 
 ## Sonda actual
 

@@ -256,7 +256,13 @@ PKCE, retorno local, canje y validacion de identidad antes de guardar una unica
 credencial del sistema. Esc descarta resultados pendientes; solo un intento
 a la vez. Sin Client ID queda deshabilitado. La integracion se probo con
 contratos locales, **no con cuentas, navegador ni llavero reales**. Renovacion
-periodica/desconexion y stream keys siguen pendientes; EMITIR bloqueado.
+de tokens/desconexion y stream keys siguen pendientes; EMITIR bloqueado.
+Las sesiones recien autorizadas de este proceso se revalidan cada 50 minutos
+en el unico worker OAuth. `VALIDADA` indica una comprobacion reciente, no
+permiso para emitir ni una cuenta simulada; desaparece al vencer la vigencia,
+fallar o cancelar la revision. Caducidad monotonicamente acotada, sin extender
+la vida del token al revalidar. No se restauran credenciales al iniciar.
+Revisar no reescribe ni elimina el almacen; fallo exige reautorizar.
 Registros, permisos y dependencia opcional C de escritorio (GLib `gio` >=2.50
 en Linux; utilidad de sistema en Windows) en [OAuth de escritorio](docs/oauth-setup.md).
 
@@ -272,6 +278,8 @@ de configuracion de prueba, no una cuenta conectada ni un login simulado.
 `blood-oauth-formulario-1280x720.bmp` muestra el formulario con IDs publicos
 de fixture; guardado sin abrir ni analizar. Portapapeles y persistencia de IDs
 todavia no estan implementados; las flags CLI siguen disponibles.
+`blood-sesiones-contrato-1280x720.bmp` muestra los indicadores con fixtures
+etiquetados CONTRATO LOCAL / NO ES CUENTA REAL, no un login de proveedor.
 
 `cargo run -p xtask -- loc` mide líneas propias de producción Rust/Blood/Assembly
 en `crates/` y `blood/`, excluyendo pruebas, manifiestos, generados, terceros y

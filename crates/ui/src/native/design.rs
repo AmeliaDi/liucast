@@ -75,6 +75,8 @@ pub(super) fn render_live(
         | (u32::from(snapshot.design_oauth.twitch_ready) << 13)
         | (u32::from(snapshot.design_oauth.youtube_ready) << 14)
         | (u32::from(snapshot.design_oauth.busy) << 15)
+        | (u32::from(snapshot.design_oauth.twitch_validated) << 17)
+        | (u32::from(snapshot.design_oauth.youtube_validated) << 18)
         | (u32::from(
             snapshot
                 .design_oauth
@@ -668,6 +670,12 @@ mod tests {
                 state[4] = 7;
                 state
             }),
+            (
+                "blood-sesiones-contrato-1280x720",
+                1280,
+                720,
+                transition(base, 20, 0, 0).unwrap(),
+            ),
             ("blood-lut-editor-1280x720", 1280, 720, {
                 let mut state = base;
                 state[4] = 3;
@@ -676,6 +684,14 @@ mod tests {
         ] {
             let ui = if name == "blood-lut-editor-1280x720" {
                 render_live(&lut_editor_snapshot(), state, w, h).unwrap()
+            } else if name == "blood-sesiones-contrato-1280x720" {
+                let mut snapshot = UiSnapshot::from_core(&UiCore::default());
+                snapshot.design_oauth.twitch_ready = true;
+                snapshot.design_oauth.youtube_ready = true;
+                snapshot.design_oauth.twitch_validated = true;
+                snapshot.design_oauth.youtube_validated = true;
+                snapshot.status = "CONTRATO LOCAL / NO ES CUENTA REAL / EMITIR BLOQUEADO".into();
+                render_live(&snapshot, state, w, h).unwrap()
             } else if name == "blood-oauth-formulario-1280x720" {
                 render_live(&oauth_config_snapshot(), state, w, h).unwrap()
             } else if name == "blood-oauth-configurado-1280x720" {
@@ -778,6 +794,21 @@ mod tests {
                 .all(|region| matches!(region.hit, UiHit::Design(24 | 206..=209))));
             assert_eq!(ui.hitmap.hit(20, 400), None);
         }
+        let mut busy = snapshot.clone();
+        busy.design_oauth.busy = true;
+        let ui = render_live(&busy, state, 1280, 720).unwrap();
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
+            .all(|region| region.hit != UiHit::Design(208)));
+        for action in [24, 206, 207, 209] {
+            assert!(ui
+                .hitmap
+                .regions
+                .iter()
+                .any(|region| region.hit == UiHit::Design(action)));
+        }
         let mut payload = vec![0; 21];
         for index in 0..13 {
             let value = match index {
@@ -867,6 +898,39 @@ mod tests {
         assert!(!ui.hitmap.regions.is_empty());
         assert!(ui.hitmap.regions.iter().all(|r| r.hit == UiHit::Design(24)));
     }
+    #[test]
+    fn session_labels_require_freshness_flags_without_implying_emission() {
+        let state = transition(initial_state(), 20, 0, 0).unwrap();
+        let mut payload = vec![0; 32];
+        for fresh in [true, false] {
+            payload[0] = (1 << 13) | (1 << 14) | if fresh { (1 << 17) | (1 << 18) } else { 0 };
+            let reply = liucast_blood::studio_design_live(1280, 720, state, &payload).unwrap();
+            let mut cursor = 10;
+            let mut texts = Vec::new();
+            while cursor < reply.len() {
+                let length = reply[cursor + 7] as usize;
+                if reply[cursor] == 2 {
+                    texts.push(
+                        reply[cursor + 8..cursor + 8 + length]
+                            .iter()
+                            .map(|word| char::from(*word as u8))
+                            .collect::<String>(),
+                    );
+                }
+                cursor += 8 + length;
+            }
+            for label in if fresh {
+                ["TWITCH / VALIDADA", "YOUTUBE / VALIDADA"]
+            } else {
+                ["TWITCH / OAUTH", "YOUTUBE / OAUTH"]
+            } {
+                assert!(texts.iter().any(|text| text == label));
+            }
+            assert!(texts.iter().any(|text| text == "EMITIR [--]"));
+            assert!(!texts.iter().any(|text| text == "EN VIVO"));
+        }
+    }
+
     #[test]
     fn live_oauth_modal_disables_unconnected_providers_and_retains_close() {
         let state = transition(initial_state(), 20, 0, 0).unwrap();

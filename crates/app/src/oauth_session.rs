@@ -1,4 +1,5 @@
 //! One native OAuth attempt; credentials never enter snapshots or Blood messages.
+use crate::oauth_vigilance::Session;
 use liucast_auth::{
     validate_native_identity as validate_identity, AuthError, LoopbackReceiver, OAuthProvider,
     OAuthTokens, ProviderConfig, SystemOAuthClient,
@@ -14,16 +15,29 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, PartialEq)]
+enum AttemptKind {
+    Login,
+    Revalidate,
+}
+
+struct Completed {
+    tokens: OAuthTokens,
+    at: Instant,
+}
+
 struct Attempt {
     provider: OAuthProvider,
+    kind: AttemptKind,
     cancelled: Arc<AtomicBool>,
-    handle: JoinHandle<Result<OAuthTokens, AuthError>>,
+    handle: JoinHandle<Result<Completed, AuthError>>,
 }
 
 pub(super) struct NativeOAuth {
     clients: [Option<String>; 2],
     attempt: Option<Attempt>,
     configuration: Option<OAuthConfigView>,
+    sessions: [Option<Session>; 2],
 }
 
 impl NativeOAuth {
@@ -34,14 +48,27 @@ impl NativeOAuth {
             clients,
             attempt: None,
             configuration: None,
+            sessions: [None, None],
         })
     }
 
     pub(super) fn view(&self) -> OAuthView {
+        let now = Instant::now();
+        let validated = |index: usize| {
+            self.sessions[index]
+                .as_ref()
+                .is_some_and(|session| session.fresh(now))
+                && !self.attempt.as_ref().is_some_and(|attempt| {
+                    provider_index(attempt.provider) == index
+                        && attempt.cancelled.load(Ordering::Acquire)
+                })
+        };
         OAuthView {
             twitch_ready: self.clients[0].is_some(),
             youtube_ready: self.clients[1].is_some(),
             busy: self.attempt.is_some(),
+            twitch_validated: validated(0),
+            youtube_validated: validated(1),
             configuration: self.configuration.clone(),
         }
     }
@@ -98,11 +125,19 @@ impl NativeOAuth {
                 }
                 206 | 207 => draft.selected = (action - 206) as usize,
                 208 => {
+                    if self.attempt.is_some() {
+                        return Err("OAuth: espera o cancela la revision antes de aplicar".into());
+                    }
                     let clients = [
                         (!draft.client_ids[0].is_empty()).then(|| draft.client_ids[0].clone()),
                         (!draft.client_ids[1].is_empty()).then(|| draft.client_ids[1].clone()),
                     ];
                     validate_clients(&clients)?;
+                    for (index, client) in clients.iter().enumerate() {
+                        if client != &self.clients[index] {
+                            self.sessions[index] = None;
+                        }
+                    }
                     self.clients = clients;
                     self.configuration = None;
                     state[4] = 1;
@@ -152,7 +187,7 @@ impl NativeOAuth {
         } else {
             OAuthProvider::YouTube
         };
-        self.spawn(provider, move |cancelled| {
+        self.spawn(provider, AttemptKind::Login, move |cancelled| {
             run(provider, client_id, &cancelled)
         })?;
         state[4] = 1;
@@ -163,8 +198,12 @@ impl NativeOAuth {
     fn spawn(
         &mut self,
         provider: OAuthProvider,
+        kind: AttemptKind,
         work: impl FnOnce(Arc<AtomicBool>) -> Result<OAuthTokens, AuthError> + Send + 'static,
     ) -> Result<(), String> {
+        if provider == OAuthProvider::TikTok {
+            return Err("OAuth: proveedor nativo no soportado".into());
+        }
         if self.attempt.is_some() {
             return Err("OAuth: solo un worker permitido".into());
         }
@@ -172,10 +211,16 @@ impl NativeOAuth {
         let flag = cancelled.clone();
         let handle = std::thread::Builder::new()
             .name("liucast-oauth".into())
-            .spawn(move || work(flag))
+            .spawn(move || {
+                work(flag).map(|tokens| Completed {
+                    tokens,
+                    at: Instant::now(),
+                })
+            })
             .map_err(|_| "OAuth: no se pudo iniciar el worker")?;
         self.attempt = Some(Attempt {
             provider,
+            kind,
             cancelled,
             handle,
         });
@@ -183,7 +228,22 @@ impl NativeOAuth {
     }
 
     pub(super) fn poll(&mut self, core: &mut UiCore) -> bool {
-        self.poll_with(core, |provider, tokens| {
+        let scheduled =
+            self.schedule_with(core, Instant::now(), |config, mut tokens, cancelled| {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(AuthError::Cancelled);
+                }
+                let started = Instant::now();
+                let lifetime = validate_token_identity(&config, &tokens)?;
+                tokens.expires_in = lifetime.map(|seconds| {
+                    seconds.saturating_sub(started.elapsed().as_secs().saturating_add(1))
+                });
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(AuthError::Cancelled);
+                }
+                Ok(tokens)
+            });
+        let completed = self.poll_with(core, |provider, tokens| {
             liucast_auth::OAuthTokenStore::new(
                 liucast_secrets::SystemSecretStore::new(format!(
                     "org.liucast.oauth.{}",
@@ -192,7 +252,65 @@ impl NativeOAuth {
                 provider,
             )
             .save(tokens)
-        })
+        });
+        scheduled || completed
+    }
+
+    fn schedule_with(
+        &mut self,
+        core: &mut UiCore,
+        now: Instant,
+        validate: impl FnOnce(ProviderConfig, OAuthTokens, Arc<AtomicBool>) -> Result<OAuthTokens, AuthError>
+            + Send
+            + 'static,
+    ) -> bool {
+        if self.attempt.is_some() {
+            return false;
+        }
+        let mut changed = false;
+        for session in &mut self.sessions {
+            if session.as_ref().is_some_and(|session| session.expired(now)) {
+                *session = None;
+                core.set_status("OAuth: sesion caducada; reautoriza. Credencial del sistema conservada; EMITIR bloqueado.");
+                changed = true;
+            }
+        }
+        let Some(index) = self
+            .sessions
+            .iter()
+            .position(|session| session.as_ref().is_some_and(|session| session.due(now)))
+        else {
+            return changed;
+        };
+        let provider = if index == 0 {
+            OAuthProvider::Twitch
+        } else {
+            OAuthProvider::YouTube
+        };
+        let Some(client_id) = self.clients[index].clone() else {
+            self.sessions[index] = None;
+            core.set_status("OAuth: falta Client ID para revisar la sesion; reautoriza.");
+            return true;
+        };
+        let config = provider.config(client_id, "http://127.0.0.1/callback", vec![]);
+        let tokens = self.sessions[index]
+            .as_ref()
+            .expect("due session")
+            .tokens
+            .clone();
+        match self.spawn(provider, AttemptKind::Revalidate, move |cancelled| {
+            validate(config, tokens, cancelled)
+        }) {
+            Ok(()) => core.set_status(format!(
+                "OAuth {}: revalidacion en curso; EMITIR bloqueado.",
+                provider.name()
+            )),
+            Err(error) => {
+                self.sessions[index] = None;
+                core.set_status(error);
+            }
+        }
+        true
     }
 
     fn poll_with(
@@ -208,20 +326,64 @@ impl NativeOAuth {
             return false;
         }
         let attempt = self.attempt.take().expect("finished OAuth attempt");
+        let index = provider_index(attempt.provider);
         let result = attempt
             .handle
             .join()
             .unwrap_or_else(|_| Err(AuthError::Io("OAuth worker failed".into())));
         if attempt.cancelled.load(Ordering::Acquire) {
-            core.set_status("OAuth: intento cancelado; no se guardaron credenciales.");
+            if attempt.kind == AttemptKind::Revalidate {
+                self.sessions[index] = None;
+                core.set_status(
+                    "OAuth: revision cancelada; sesion sin verificar, credencial conservada.",
+                );
+            } else {
+                core.set_status("OAuth: intento cancelado; no se guardaron credenciales.");
+            }
             return true;
         }
-        match result.and_then(|tokens| save(attempt.provider, &tokens)) {
+        let now = Instant::now();
+        let result = result.and_then(|completed| {
+            if attempt.kind == AttemptKind::Login {
+                let session = Session::new(completed.tokens, completed.at)?;
+                if !session.fresh(now) {
+                    return Err(AuthError::InvalidConfig(
+                        "OAuth result expired before publication".into(),
+                    ));
+                }
+                save(attempt.provider, &session.tokens)?;
+                self.sessions[index] = Some(session);
+            } else {
+                let session = self.sessions[index].as_mut().ok_or(AuthError::Cancelled)?;
+                session.checked(completed.at, completed.tokens.expires_in)?;
+                if !session.fresh(now) {
+                    return Err(AuthError::InvalidConfig(
+                        "OAuth validation expired before publication".into(),
+                    ));
+                }
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) if attempt.kind == AttemptKind::Revalidate => core.set_status(format!(
+                "OAuth {}: sesion revalidada; EMITIR bloqueado.",
+                attempt.provider.name()
+            )),
             Ok(()) => core.set_status(format!(
                 "OAuth {}: tokens validados y guardados; EMITIR bloqueado.",
                 attempt.provider.name()
             )),
-            Err(error) => core.set_status(public_error(&error)),
+            Err(error) => {
+                if attempt.kind == AttemptKind::Revalidate {
+                    self.sessions[index] = None;
+                    core.set_status(format!(
+                        "Sesion sin verificar; reautoriza. Credencial conservada. {}",
+                        public_error(&error)
+                    ));
+                } else {
+                    core.set_status(public_error(&error));
+                }
+            }
         }
         true
     }
@@ -235,6 +397,14 @@ impl Drop for NativeOAuth {
 
 fn valid_client_character(ch: u8) -> bool {
     ch.is_ascii_alphanumeric() || b"-_.".contains(&ch)
+}
+
+fn provider_index(provider: OAuthProvider) -> usize {
+    match provider {
+        OAuthProvider::Twitch => 0,
+        OAuthProvider::YouTube => 1,
+        OAuthProvider::TikTok => unreachable!("native OAuth supports only Twitch/YouTube"),
+    }
 }
 
 fn validate_clients(clients: &[Option<String>; 2]) -> Result<(), String> {
@@ -280,27 +450,44 @@ fn run(
         open_browser,
         |config, code, verifier| {
             let client = SystemOAuthClient::new(config.clone(), Duration::from_secs(30))?;
-            let tokens = client.exchange_code(code, verifier)?;
-            let (url, authorization) = match config.provider {
-                OAuthProvider::Twitch => (
-                    "https://id.twitch.tv/oauth2/validate",
-                    format!("OAuth {}", tokens.access_token),
-                ),
-                OAuthProvider::YouTube => (
-                    "https://www.googleapis.com/youtube/v3/channels?part=id&mine=true",
-                    format!("Bearer {}", tokens.access_token),
-                ),
-                OAuthProvider::TikTok => return Err(AuthError::Unsupported("TikTok native login")),
-            };
-            let response = liucast_auth::http::get_system(
-                url,
-                &[("Authorization", &authorization)],
-                Duration::from_secs(30),
-            )?;
-            validate_identity(config, response.status, &response.body)?;
+            let started = Instant::now();
+            let mut tokens = client.exchange_code(code, verifier)?;
+            if let Some(lifetime) = validate_token_identity(config, &tokens)? {
+                tokens.expires_in = Some(
+                    tokens
+                        .expires_in
+                        .map_or(lifetime, |previous| previous.min(lifetime)),
+                );
+            }
+            if let Some(seconds) = &mut tokens.expires_in {
+                *seconds = seconds.saturating_sub(started.elapsed().as_secs().saturating_add(1));
+            }
             Ok(tokens)
         },
     )
+}
+
+fn validate_token_identity(
+    config: &ProviderConfig,
+    tokens: &OAuthTokens,
+) -> Result<Option<u64>, AuthError> {
+    let (url, authorization) = match config.provider {
+        OAuthProvider::Twitch => (
+            "https://id.twitch.tv/oauth2/validate",
+            format!("OAuth {}", tokens.access_token),
+        ),
+        OAuthProvider::YouTube => (
+            "https://www.googleapis.com/youtube/v3/channels?part=id&mine=true",
+            format!("Bearer {}", tokens.access_token),
+        ),
+        OAuthProvider::TikTok => return Err(AuthError::Unsupported("TikTok native login")),
+    };
+    let response = liucast_auth::http::get_system(
+        url,
+        &[("Authorization", &authorization)],
+        Duration::from_secs(30),
+    )?;
+    validate_identity(config, response.status, &response.body)
 }
 
 fn authorize(
@@ -426,15 +613,20 @@ mod tests {
     #[test]
     fn validation_rejects_wrong_client_expired_tokens_and_missing_channel() {
         let twitch = OAuthProvider::Twitch.config("client", "http://127.0.0.1/callback", vec![]);
-        assert!(validate_identity(
-            &twitch,
-            200,
-            br#"{"client_id":"client","user_id":"user","expires_in":60}"#
-        )
-        .is_ok());
+        assert_eq!(
+            validate_identity(
+                &twitch,
+                200,
+                br#"{"client_id":"client","user_id":"user","expires_in":60}"#
+            )
+            .unwrap(),
+            Some(60)
+        );
         for body in [
             br#"{"client_id":"other","user_id":"user","expires_in":60}"#.as_slice(),
             br#"{"client_id":"client","user_id":"user","expires_in":0}"#,
+            br#"{"client_id":"client","user_id":"user","expires_in":1.5}"#,
+            br#"{"client_id":"client","user_id":"user","expires_in":1e300}"#,
         ] {
             assert!(validate_identity(&twitch, 200, body).is_err());
         }
@@ -464,7 +656,7 @@ mod tests {
         let mut core = UiCore::default();
         let program = core.snapshot().workspace.program_graph;
         oauth
-            .spawn(OAuthProvider::Twitch, |flag| {
+            .spawn(OAuthProvider::Twitch, AttemptKind::Login, |flag| {
                 while !flag.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -473,7 +665,7 @@ mod tests {
             .unwrap();
         assert!(oauth.view().busy);
         assert!(oauth
-            .spawn(OAuthProvider::YouTube, |_| Ok(tokens()))
+            .spawn(OAuthProvider::YouTube, AttemptKind::Login, |_| Ok(tokens()))
             .is_err());
         assert!(oauth.action(&mut core, &mut [0; 8], 62).is_err());
         assert!(!oauth.editing());
@@ -491,7 +683,7 @@ mod tests {
         let mut core = UiCore::default();
         let memory = liucast_secrets::MemorySecretStore::default();
         oauth
-            .spawn(OAuthProvider::YouTube, |_| Ok(tokens()))
+            .spawn(OAuthProvider::YouTube, AttemptKind::Login, |_| Ok(tokens()))
             .unwrap();
         finish(&mut oauth, &mut core, |provider, tokens| {
             liucast_auth::OAuthTokenStore::new(&memory, provider).save(tokens)
@@ -501,7 +693,7 @@ mod tests {
             !format!("{:?}", liucast_ui::UiSnapshot::from_core(&core)).contains("fixture-private")
         );
         oauth
-            .spawn(OAuthProvider::YouTube, |_| {
+            .spawn(OAuthProvider::YouTube, AttemptKind::Login, |_| {
                 Err(AuthError::Http("fixture-private".into()))
             })
             .unwrap();
@@ -511,12 +703,131 @@ mod tests {
         assert!(core.snapshot().status.contains("rechazada"));
         assert!(!core.snapshot().status.contains("fixture-private"));
         oauth
-            .spawn(OAuthProvider::YouTube, |_| Ok(tokens()))
+            .spawn(OAuthProvider::YouTube, AttemptKind::Login, |_| Ok(tokens()))
             .unwrap();
         finish(&mut oauth, &mut core, |_, _| {
             Err(AuthError::Io("fixture-private".into()))
         });
         assert!(!core.snapshot().status.contains("validados y guardados"));
+    }
+
+    #[test]
+    fn periodic_validation_is_single_worker_never_saves_and_preserves_program() {
+        let mut oauth = due_oauth();
+        let mut core = UiCore::default();
+        let program = core.snapshot().workspace.program_graph;
+        let mut state = [0; 8];
+        oauth.action(&mut core, &mut state, 62).unwrap();
+        assert!(
+            oauth.schedule_with(&mut core, Instant::now(), |config, tokens, _| {
+                assert_eq!(config.client_id, "client");
+                assert_eq!(tokens.access_token, "fixture-private");
+                validate_identity(&config, 200, br#"{"items":[{"id":"channel"}]}"#)?;
+                Ok(tokens)
+            })
+        );
+        assert!(
+            !oauth.schedule_with(&mut core, Instant::now(), |_, _, _| panic!(
+                "one worker only"
+            ))
+        );
+        assert!(oauth.action(&mut core, &mut state, 208).is_err());
+        finish(&mut oauth, &mut core, |_, _| {
+            panic!("revalidation must not save credentials")
+        });
+        assert!(oauth.view().youtube_validated);
+        assert!(core.snapshot().status.contains("revalidada"));
+        assert_eq!(core.snapshot().workspace.program_graph, program);
+        assert!(!format!("{:?}", oauth.view()).contains("fixture-private"));
+        assert!(oauth.editing());
+    }
+
+    #[test]
+    fn failed_cancelled_and_expired_sessions_stop_without_deleting_credentials() {
+        let mut oauth = due_oauth();
+        let mut core = UiCore::default();
+        let memory = liucast_secrets::MemorySecretStore::default();
+        let store = liucast_auth::OAuthTokenStore::new(&memory, OAuthProvider::YouTube);
+        store.save(&tokens()).unwrap();
+        assert!(
+            oauth.schedule_with(&mut core, Instant::now(), |_, _, _| Err(AuthError::Http(
+                "fixture-private".into()
+            )))
+        );
+        finish(&mut oauth, &mut core, |_, _| {
+            panic!("failed validation must not save")
+        });
+        assert!(!oauth.view().youtube_validated);
+        assert!(core.snapshot().status.contains("sin verificar"));
+        assert!(!core.snapshot().status.contains("fixture-private"));
+        assert!(!oauth.schedule_with(&mut core, Instant::now(), |_, _, _| panic!("no retry loop")));
+        oauth = due_oauth();
+        assert!(
+            oauth.schedule_with(&mut core, Instant::now(), |_, tokens, flag| {
+                while !flag.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(tokens)
+            })
+        );
+        oauth.cancel();
+        assert!(!oauth.view().youtube_validated);
+        finish(&mut oauth, &mut core, |_, _| {
+            panic!("cancelled validation must not save")
+        });
+        assert!(oauth.sessions[1].is_none());
+        oauth.sessions[1] =
+            Some(Session::new(tokens(), Instant::now() - Duration::from_secs(61)).unwrap());
+        assert!(
+            oauth.schedule_with(&mut core, Instant::now(), |_, _, _| panic!(
+                "expired token must not use network"
+            ))
+        );
+        assert!(oauth.attempt.is_none() && oauth.sessions[1].is_none());
+        assert!(core.snapshot().status.contains("caducada"));
+        assert_eq!(
+            store.load().unwrap().unwrap().access_token,
+            "fixture-private"
+        );
+    }
+
+    #[test]
+    fn changed_client_and_late_login_result_cannot_revive_an_old_session() {
+        let mut oauth = NativeOAuth::new(Some("client".into()), Some("client".into())).unwrap();
+        oauth.sessions[0] = Some(Session::new(tokens(), Instant::now()).unwrap());
+        oauth.sessions[1] = Some(Session::new(tokens(), Instant::now()).unwrap());
+        let mut core = UiCore::default();
+        let mut state = [0; 8];
+        oauth.action(&mut core, &mut state, 62).unwrap();
+        oauth.action(&mut core, &mut state, 209).unwrap();
+        oauth.character('x').unwrap();
+        oauth.action(&mut core, &mut state, 208).unwrap();
+        assert!(!oauth.view().twitch_validated && oauth.view().youtube_validated);
+        oauth.attempt = Some(Attempt {
+            provider: OAuthProvider::Twitch,
+            kind: AttemptKind::Login,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            handle: std::thread::spawn(|| {
+                Ok(Completed {
+                    tokens: tokens(),
+                    at: Instant::now() - Duration::from_secs(61),
+                })
+            }),
+        });
+        finish(&mut oauth, &mut core, |_, _| {
+            panic!("expired result must not reach store")
+        });
+        assert!(!oauth.view().twitch_validated);
+        assert!(!core.snapshot().status.contains("validados y guardados"));
+    }
+
+    fn due_oauth() -> NativeOAuth {
+        let mut oauth = NativeOAuth::new(None, Some("client".into())).unwrap();
+        let mut tokens = tokens();
+        tokens.expires_in = Some(3600);
+        oauth.sessions[1] =
+            Some(Session::new(tokens, Instant::now() - Duration::from_secs(3001)).unwrap());
+        oauth
     }
 
     #[test]

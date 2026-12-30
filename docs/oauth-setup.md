@@ -25,8 +25,11 @@ de ejemplo utilizables, ni login simulado.
    debera elegir los permisos de sus endpoints concretos; no pedir correo,
    moderacion ni edicion del canal por defecto.
 5. El intento comprueba `/validate` antes de guardar: Client ID igual al
-   configurado, user_id presente y expires_in positivo. Sigue pendiente mantener
-   la comprobacion periodica exigida, renovar/revocar y desconectar desde la UI.
+   configurado, user_id presente y expires_in entero positivo representable.
+   Las sesiones nuevas se revalidan a los 50 minutos; renovar/revocar y
+   desconectar desde la UI, y validar ese mantenimiento con cuentas reales,
+   siguen pendientes. No se afirma cumplimiento operativo de Twitch solo por
+   tener pruebas locales del planificador.
    Obtener una clave no autoriza a iniciar una emision.
 
 Referencias: [registro](https://dev.twitch.tv/docs/authentication/register-app/),
@@ -133,11 +136,38 @@ se descarta el resultado cuando acaba. La escritura de una sola credencial se
 hace al publicar el resultado en el hilo UI; su latencia nativa no se midio.
 Headless, incluso con Client IDs, no inicia browser/captura/red/almacen.
 
+## Vigilancia de sesiones nuevas
+
+Solo un login validado y guardado correctamente crea una sesion privada en
+memoria. `VALIDADA` en el boton del proveedor significa comprobacion reciente,
+no EN VIVO ni un permiso para emitir. No hay carga automatica del almacen al
+arrancar. El reloj es monotonicamente acotado a la caducidad conocida y a
+50 minutos desde la ultima validacion, no al momento tardio de publicacion UI.
+
+La revision usa el mismo worker que login, con un GET validado (Twitch
+`/validate`, YouTube `channels.list`) y sin browser, refresh grant ni escrituras
+al almacen. Mientras esta pendiente no se inicia otro login/configuracion;
+si el formulario ya estaba abierto, aplicar queda deshabilitado hasta acabar.
+Caducar, fallar o cancelar la revision quita el estado verificado y conserva
+la credencial del sistema; no hay reintentos automaticos en bucle.
+
+Twitch aporta vigencia restante, que solo puede acortar el plazo anterior.
+YouTube no aporta TTL en esa consulta: se conserva el plazo del canje; si no
+vino, se exige una nueva comprobacion a los 50 minutos. Una comprobacion no
+garantiza que el proveedor no revoque despues el token. Cambiar el Client ID
+invalida el estado privado de ese proveedor, sin borrar credenciales. La
+revalidacion no extiende un token caducado ni renueva su vida. Los tiempos de
+canje/validacion se descuentan conservadoramente de la vigencia del login.
+
+Contratos probados con reloj adelantado y respuestas de fixture; no se hizo
+un ciclo real de 50 minutos con proveedor, navegador, llavero o ventana nativa.
+No se promete cancelacion de DNS/TLS ni zeroization de strings en RAM.
+
 ## Pendiente para login validado en produccion y EMITIR
 
 Probar el flujo completo con un registro y cuenta autorizados, navegador real,
-TLS externo y almacen del OS. La UI aun no mantiene renovacion/validacion
-periodica ni ofrece desconexion/revocacion. Probar permisos denegados y puerto
+TLS externo y almacen del OS. La UI aun no renueva tokens, restaura sesiones
+ni ofrece desconexion/revocacion. Probar permisos denegados y puerto
 ocupado desde ventana nativa; en memoria ya se comprueban cancelacion, rechazo
 de validacion y fallo de guardado sin publicar exito. No introducir tokens, stream
 keys ni secrets en archivos de layout, capturas, comandos con argumentos,

@@ -84,7 +84,7 @@ priv fn oauth_popup(mut out: Vec<u32>, input: [u32], labels: [u32], width: u32, 
     live_control(mut out, input, labels[11], x + 20, y + 118, 520, 207, if youtube { cyan } else { ink })
     live_text(mut out, input, labels[8], x + 20, y + 158, 520, 0xffc66a)
     live_text(mut out, input, labels[12], x + 20, y + 182, 520, ink)
-    control(mut out, x + 20, y + 210, 168, "APLICAR / ENTER", 208, cyan)
+    control(mut out, x + 20, y + 210, 168, if input[16] & 32768 != 0 { "REVISION EN CURSO" } else { "APLICAR / ENTER" }, if input[16] & 32768 != 0 { 0 } else { 208 }, cyan)
     control(mut out, x + 196, y + 210, 168, "VACIAR CAMPO", 209, 0xff77be)
     control(mut out, x + 372, y + 210, 168, "CANCELAR / ESC", 24, ink)
 }
@@ -332,8 +332,8 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
         if state[4] == 1 {
             let twitch = !live || input[16] & 40960 == 8192
             let youtube = !live || input[16] & 49152 == 16384
-            control(mut out, px + 20, py + 108, 180, if twitch { "TWITCH / OAUTH" } else { "TWITCH / OAUTH [--]" }, if twitch { 60 } else { 0 }, ink)
-            control(mut out, px + 216, py + 108, 220, if youtube { "YOUTUBE / OAUTH" } else { "YOUTUBE / OAUTH [--]" }, if youtube { 61 } else { 0 }, ink)
+            control(mut out, px + 20, py + 108, 180, if twitch { if live && input[16] & 131072 != 0 { "TWITCH / VALIDADA" } else { "TWITCH / OAUTH" } } else { "TWITCH / OAUTH [--]" }, if twitch { 60 } else { 0 }, ink)
+            control(mut out, px + 216, py + 108, 220, if youtube { if live && input[16] & 262144 != 0 { "YOUTUBE / VALIDADA" } else { "YOUTUBE / OAUTH" } } else { "YOUTUBE / OAUTH [--]" }, if youtube { 61 } else { 0 }, ink)
             control(mut out, px + 20, py + 136, 420, if live && input[16] & 32768 != 0 { "CONFIGURAR CLIENT IDS [--]" } else { "CONFIGURAR CLIENT IDS PUBLICOS" }, if live && input[16] & 32768 == 0 { 62 } else { 0 }, cyan)
         }
         if state[4] == 6 {

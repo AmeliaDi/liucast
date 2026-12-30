@@ -2,6 +2,7 @@ use std::env;
 mod blood_studio;
 mod lut_editor;
 mod oauth_session;
+mod oauth_vigilance;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 #[cfg(target_os = "linux")]
