@@ -1253,3 +1253,69 @@ Sin nuevas mediciones release o memoria: no se afirma dual 1080p30 estable ni
 ausencia de fugas. No se abrio `.ok`, imagenes, cuentas ni almacen real; no hubo
 push ni emision externa. Siguiente: RTMPS audiovisual contra servidor local
 antes de habilitar EMITIR; despues paridad de UI y mediciones release.
+
+## 22. Ingesta RTMP TCP local y frontera RTMPS fail-closed
+
+- Se reproduce primero el fallo contra un receptor Rust estricto en
+  `127.0.0.1`, puerto efimero: C2 no repetia S1 porque el cliente habia incluido
+  S0 en sus 1536 bytes. El receptor comprueba ahora C0/C1, S0/S1/S2 y C2.
+  Se corrige el handshake simple v3 completo, con version, eco S2 y flush antes
+  de leer. No se implementa el handshake complejo Adobe.
+- El motor compartido RTMP/RTMPS espera `_result` de connect, solicita
+  createStream, valida el ID numerico asignado y espera NetStream.Publish.Start
+  en ese stream. No fija ID 1 ni publica exito por haber escrito un comando.
+  Sin connect aceptado no envia la clave; sin publish confirmado no envia
+  audio/video. Reiniciar handshake/connect invalida el estado anterior.
+- Se filtran transacciones/streams ajenos y se rechazan `_error`, IDs invalidos
+  y estados de error sin copiar descripciones sensibles del servidor. Cada
+  espera admite como maximo 64 mensajes, ademas de los timeouts del transporte;
+  no se promete deadline global frente a un peer que gotee bytes. PingRequest
+  recibido mediante read_message se responde con PingResponse.
+- El sink FLV usa DTS como timestamp AVC y conserva PTS-DTS como composition
+  time. El contrato TCP local negocia ID 7 y chunk size 4096; recibe exactamente
+  cabeceras avcC/ASC, un paquete H.264 Annex-B convertido a AVCC y uno AAC raw,
+  con DTS 20 ms, CTS 20 ms y audio 21 ms. Comprueba tambien bytes_sent.
+  **Son fixtures de paquetes: no prueba captura, encoder ni decodificacion.**
+- Otro receptor local recibe un ClientHello real de SystemTls y responde HTTP.
+  RTMPS falla antes de RTMP/clave, sin datos posteriores en esa conexion;
+  EOF o reset del OS son cierres validos. Solo se usan raices publicas del
+  sistema y claves de fixture; no cuentas, llaveros ni plataformas reales.
+- **Bloqueo RTMPS audiovisual completo:** no existe servidor TLS propio de
+  pruebas en el repositorio y SystemTls no expone inyeccion de raices locales.
+  No se sustituye TLS por TCP simulado ni se modifica la confianza del sistema.
+  EMITIR sigue deshabilitado. No hay prueba positiva de certificado/ingesta TLS.
+- Ocho regresiones nuevas: seis del cliente y dos integraciones TCP. Cubren
+  fragmentacion, version/eco/truncamiento, rechazo saneado, transacciones ajenas,
+  IDs cero/negativo/fraccionario/NaN/infinito/fuera de rango, confirmacion antes
+  de media, presupuesto de mensajes, ping, cabeceras A/V y rechazo TLS local.
+  La prueba existente del handshake conserva sus assertions y usa respuestas
+  validas, en vez de ceros sin S0. No se borra ni relaja ninguna prueba.
+  Las integraciones viven en tests/, excluidas del contador de produccion.
+  README y HANDOFF se actualizan; no hay dependencias nuevas ni cambios de UI.
+
+| Estado | Evidencia |
+|---|---|
+| Hecho y probado | `verify` PASS: **695 Rust pasan, 0 fallan, 14 ignoradas**; fmt/Clippy/self-test PASS; Blood **11 compartidas** (incluye cache), check/test/lint PASS |
+| Hecho y probado | `matrix` **4/4**, check y Clippy estricto; no enlace/runtime cruzado |
+| Hecho y probado | Selector RTMP/transport: **35 pasan** (23 cliente/AMF/chunks, 10 transport, 2 integraciones); sockets TCP loopback reales, sin servicios persistentes |
+| Hecho sin probar | RTMPS positivo con certificado confiable, ingestas de proveedores, encoder/captura/decodificacion de este flujo y ventanas nativas |
+| Pendiente | Servidor TLS local y confianza aislada de pruebas; ACK/control durante emision sostenida, reconexion A/V y EMITIR; paridad UI, cuota Blood y release/soak |
+
+| Plataforma / arquitectura | Compilado/check | Probado | Sin probar |
+|---|---|---|---|
+| Linux x64 | Debug/Blood real, check/Clippy | TCP local A/V de fixture, rechazo TLS real y pruebas de cliente | TLS positivo, ingesta/captura real y release |
+| Linux ARM64 | Check/Clippy; runtime Blood omitido | No | Enlace/runtime nativo |
+| Windows x64 | Check/Clippy; DLL Blood omitida | No | Enlace/DLL/runtime/socket/TLS nativos |
+| Windows ARM64 | Check/Clippy; DLL Blood omitida | No | Enlace/DLL/runtime/socket/TLS nativos |
+
+`cargo run -p xtask -- loc`: Rust **71.079**, Blood **509**, Assembly **0**;
+Blood **0,711013 %**, excluyendo pruebas/generados/terceros segun el contador
+lexico. **50 % sigue incumplido**. El protocolo reutiliza el motor Rust existente;
+no se presenta esta correccion como migracion a Blood ni se inflan lineas.
+
+No hay nuevas mediciones de rendimiento/memoria ni afirmacion de dual 1080p30
+estable o ausencia de fugas. No se generan capturas porque la UI no cambia;
+no se abre ninguna imagen ni `.ok`. Sin push, emision externa, secretos reales,
+instalaciones ni modificaciones de confianza del sistema.
+Siguiente: servidor RTMPS de pruebas con confianza aislada y flujo A/V positivo
+antes de habilitar EMITIR; despues paridad de nodos/transiciones y release.

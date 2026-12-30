@@ -100,8 +100,12 @@ Cambios por versión en [`CHANGELOG.md`](CHANGELOG.md).
   frames, captura PipeWire/Wayland portal + ALSA `Live`, resolución/bitrate/IDR,
   handshake TLS 1.3 fail-closed contra el endpoint `rtmps://` y credencial en el
   llavero (`org.liucast.LiuCast`). Cualquier check fallido bloquea la emisión.
-- **RTMP:** handshake, connect/publish, chunks AMF0, FLV packetization y sink
-  integrable con el motor multistream. No se ha validado contra un ingest real.
+- **RTMP:** handshake simple v3 completo, connect/createStream/publish confirmados,
+  ID asignado por el servidor, chunks AMF0 y FLV con timestamp AVC basado en DTS.
+  Prueba TCP loopback recibe cabeceras H.264/AAC y paquetes de fixture, sin claves
+  reales. No prueba decodificacion, captura/encoder ni ingesta de proveedor.
+  RTMPS rechaza un servidor HTTP local sin enviar RTMP ni la clave; sigue pendiente
+  la ingesta audiovisual TLS con certificado confiable. EMITIR sigue bloqueado.
 - **OAuth:** Authorization Code + PKCE S256, SHA-256 interno, `state`, receptor
   loopback y exchange/refresh por HTTP. Los tokens se guardan mediante
   `SecretStore` en el llavero del sistema.

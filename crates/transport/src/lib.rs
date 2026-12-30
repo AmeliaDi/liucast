@@ -37,7 +37,7 @@ pub fn protocol_statuses() -> Vec<TransportStatus> {
         TransportStatus {
             protocol: TransportProtocol::Rtmp,
             availability: TransportAvailability::Live,
-            reason: "empaquetado RTMP/FLV y publicacion TCP implementados; sin validar contra una ingesta real"
+            reason: "RTMP/FLV con publicacion confirmada y pruebas TCP loopback; ingesta de proveedor no validada"
                 .into(),
         },
         TransportStatus {
@@ -214,7 +214,7 @@ fn send_rtmp_packet<T: Transport>(
     client: &mut RtmpClient<T>,
     packet: &EncodedPacket,
 ) -> Result<(), TransportError> {
-    let timestamp = packet.pts_ms() as u32;
+    let timestamp = packet.dts_ms() as u32;
     match packet.codec {
         Codec::Video(VideoCodec::H264) => {
             let data = packetize_for_container(packet, packet.codec)?;
