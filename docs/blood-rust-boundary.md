@@ -153,6 +153,22 @@ cancelacion o entrega tardia no publican VALIDADA; descartar localmente no
 deshace una rotacion remota. Sin refresco pide OAUTH, sin retry/browser fallback.
 LOGIN mide 460x308 y queda debajo de los monitores, sin efectos sobre el video.
 
+`stream_keys.rs` posee el buffer privado y el worker de escritura. La accion
+21 abre estado modal 9; 260 guarda, 261/262/263 seleccionan Twitch/YouTube/RTMP,
+264 vacia, 265 cicla destino con borrado y 266 enfoca. `StreamKeyView` contiene
+solo destino, longitud y busy: etiquetas 10/11/12 reutilizadas con destino,
+mascara y longitud; bits 20/21 indican busy/buffer no vacio. Sin ampliar ABI v4.
+La UI Blood 560x308 queda debajo del video; no recibe valores ni los guarda.
+
+Un solo worker escribe en el servicio de preflight; no se leen claves ni hay
+red, emision o cancelacion despues de confirmar. Las fallas son sanitizadas.
+El main captura texto residual hasta terminar el lote; pausa OAuth mientras
+el modal esta abierto, sin extender deadlines. X11/Win32 no registran raw
+teclas/caracteres ni eventos de texto. Win32 evita duplicar WM_CHAR/KeyDown;
+X11 resuelve Shift/Lock con XLookupString, usando la misma biblioteca Xlib.
+Captura inmediata de teclado al abrir; Ctrl+S no persiste el valor. PEGAR y
+OBTENER OAUTH siguen deshabilitados, sin success-shaped fallbacks.
+
 ## Sonda actual
 
 La sonda de Fase 0 ejercita las dos direcciones de llamada:

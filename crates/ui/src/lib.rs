@@ -281,11 +281,26 @@ pub struct OAuthView {
     pub configuration: Option<OAuthConfigView>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StreamKeyTarget {
+    Twitch,
+    YouTube,
+    Generic,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StreamKeyView {
+    pub target: StreamKeyTarget,
+    pub characters: usize,
+    pub busy: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiSnapshot {
     pub design_state: Option<[u32; 8]>,
     pub design_lut_editor: Option<LutEditorView>,
     pub design_oauth: OAuthView,
+    pub design_stream_keys: Option<StreamKeyView>,
     pub workspace: liucast_ui_core::StudioWorkspace,
     pub target_os: String,
     pub target_arch: String,
@@ -407,6 +422,7 @@ impl UiSnapshot {
             design_state: None,
             design_lut_editor: None,
             design_oauth: OAuthView::default(),
+            design_stream_keys: None,
             workspace: snapshot.workspace,
             target_os: std::env::consts::OS.into(),
             target_arch: std::env::consts::ARCH.into(),
@@ -683,6 +699,7 @@ impl UiModel {
             design_state: None,
             design_lut_editor: None,
             design_oauth: OAuthView::default(),
+            design_stream_keys: None,
             workspace: liucast_ui_core::StudioWorkspace::default(),
             target_os: target_os.into(),
             target_arch: target_arch.into(),

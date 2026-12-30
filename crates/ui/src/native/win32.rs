@@ -362,14 +362,12 @@ impl Win32Backend {
                         Key::from_win32_vk(vk)
                     };
                     if let Some(key) = key {
-                        liucast_log::debug!("ui::win32", "event KeyDown vk=0x{vk:x}");
-                        self.interaction.key_with(key, mods, &mut self.events);
+                        self.interaction.win32_key_down(key, mods, &mut self.events);
                     }
                 }
                 RawInput::Char(code) => {
                     if let Some(ch) = char::from_u32(code) {
                         if !ch.is_control() {
-                            liucast_log::debug!("ui::win32", "event Char {ch:?}");
                             self.interaction.key(Key::Char(ch), &mut self.events);
                         }
                     }
@@ -408,7 +406,12 @@ impl Win32Backend {
             }
         }
         let event = self.events.pop_front();
-        if let Some(event) = &event {
+        if let Some(event) = event.as_ref().filter(|event| {
+            !matches!(
+                event,
+                UiEvent::InspectorChar(_) | UiEvent::InspectorBackspace
+            )
+        }) {
             liucast_log::debug!("ui::win32", "emitting UiEvent: {event:?}");
         }
         Ok(event)
@@ -419,6 +422,8 @@ impl Win32Backend {
             .set_design_lut_editing(snapshot.design_lut_editor.is_some());
         self.interaction
             .set_design_oauth_editing(snapshot.design_oauth.configuration.is_some());
+        self.interaction
+            .set_design_stream_keys_editing(snapshot.design_stream_keys.is_some());
         static PRESENT_LOGGED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         self.interaction.set_design_mode(

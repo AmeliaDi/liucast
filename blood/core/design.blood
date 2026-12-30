@@ -89,6 +89,29 @@ priv fn oauth_popup(mut out: Vec<u32>, input: [u32], labels: [u32], width: u32, 
     control(mut out, x + 372, y + 210, 168, "CANCELAR / ESC", 24, ink)
 }
 
+priv fn keys_popup(mut out: Vec<u32>, input: [u32], labels: [u32], width: u32, top: u32) {
+    let x = width / 2 - 280
+    let y = top + 4
+    let busy = input[16] & 1048576 != 0
+    let entered = input[16] & 2097152 != 0
+    panel(mut out, x, y, 560, 308, 0x20374e, 0)
+    text(mut out, x + 20, y + 14, 520, 0x63efff, "STREAM KEYS // ENTRADA MANUAL ENMASCARADA")
+    text(mut out, x + 20, y + 38, 520, 0xffc66a, "GUARDAR REEMPLAZA CLAVE LOCAL; NO VALIDA NI EMITE.")
+    control(mut out, x + 20, y + 62, 168, "TWITCH", if busy { 0 } else { 261 }, 0x63efff)
+    control(mut out, x + 196, y + 62, 168, "YOUTUBE", if busy { 0 } else { 262 }, 0x63efff)
+    control(mut out, x + 372, y + 62, 168, "RTMP PROPIO", if busy { 0 } else { 263 }, 0x63efff)
+    live_text(mut out, input, labels[10], x + 20, y + 96, 520, 0xffc66a)
+    live_control(mut out, input, labels[11], x + 20, y + 116, 520, if busy { 0 } else { 266 }, 0xe2edf5)
+    live_text(mut out, input, labels[12], x + 20, y + 150, 520, 0xe2edf5)
+    live_text(mut out, input, labels[8], x + 20, y + 174, 520, 0xffc66a)
+    control(mut out, x + 20, y + 210, 168, if busy { "GUARDANDO..." } else { "GUARDAR / ENTER" }, if !busy && entered { 260 } else { 0 }, 0x63efff)
+    control(mut out, x + 196, y + 210, 168, "VACIAR CAMPO", if !busy && entered { 264 } else { 0 }, 0xff77be)
+    control(mut out, x + 372, y + 210, 168, if busy { "ESPERA GUARDADO [--]" } else { "CANCELAR / ESC" }, if busy { 0 } else { 24 }, 0xe2edf5)
+    control(mut out, x + 20, y + 244, 252, "OBTENER OAUTH [--]", 0, 0xffc66a)
+    control(mut out, x + 288, y + 244, 252, "PEGAR [--]", 0, 0xffc66a)
+    text(mut out, x + 20, y + 278, 520, 0xe2edf5, "SIN SCOPE/ENDPOINT OAUTH NI PUENTE DE PORTAPAPELES.")
+}
+
 priv fn forget_popup(mut out: Vec<u32>, input: [u32], width: u32, top: u32) {
     let x = width / 2 - 280
     let y = top + 4
@@ -331,7 +354,9 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     if state[4] != 0 {
         box(mut out, 0, 0, width, height, 0, 0)
         out[out.len() - 8] = 4
-        if editor && state[4] == 3 {
+        if editor && state[4] == 9 {
+            keys_popup(mut out, input, labels, width, top)
+        } else if editor && state[4] == 3 {
             lut_popup(mut out, input, labels, width, top)
         } else if editor && state[4] == 7 {
             oauth_popup(mut out, input, labels, width, top)

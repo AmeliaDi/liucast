@@ -127,6 +127,7 @@ pub(crate) struct Interaction {
     design_mode: bool,
     design_lut_editing: bool,
     design_oauth_editing: bool,
+    design_stream_keys_editing: bool,
     design_size: [u32; 2],
     pointer: Option<PointerAction>,
     recording: bool,
@@ -146,6 +147,7 @@ impl Interaction {
             design_mode: false,
             design_lut_editing: false,
             design_oauth_editing: false,
+            design_stream_keys_editing: false,
             design_size: [1280, 720],
             pointer: None,
             recording: false,
@@ -177,6 +179,24 @@ impl Interaction {
 
     pub(crate) fn set_design_oauth_editing(&mut self, editing: bool) {
         self.design_oauth_editing = editing;
+    }
+    pub(crate) fn set_design_stream_keys_editing(&mut self, editing: bool) {
+        self.design_stream_keys_editing = editing;
+    }
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn win32_key_down(
+        &mut self,
+        key: Key,
+        mods: Modifiers,
+        out: &mut VecDeque<UiEvent>,
+    ) {
+        // WM_CHAR owns printable text; KeyDown would duplicate digits.
+        if self.design_stream_keys_editing
+            && matches!(key, Key::Char(_) | Key::Digit1 | Key::Digit2)
+        {
+            return;
+        }
+        self.key_with(key, mods, out);
     }
 
     pub(crate) fn sync(
@@ -254,6 +274,9 @@ impl Interaction {
         }
         match hit {
             UiHit::Design(action) => {
+                if action == 21 {
+                    self.design_stream_keys_editing = true;
+                }
                 if (50..=52).contains(&action) {
                     self.pointer = Some(PointerAction::DesignResize(action));
                 } else {
@@ -697,7 +720,10 @@ impl Interaction {
 
     pub(crate) fn key_with(&mut self, key: Key, mods: Modifiers, out: &mut VecDeque<UiEvent>) {
         if self.design_mode {
-            if self.design_lut_editing || self.design_oauth_editing {
+            if self.design_lut_editing
+                || self.design_oauth_editing
+                || self.design_stream_keys_editing
+            {
                 match key {
                     Key::Char(ch) if !mods.ctrl && !mods.alt => {
                         out.push_back(UiEvent::InspectorChar(ch))
@@ -711,7 +737,9 @@ impl Interaction {
                     Key::Backspace => out.push_back(UiEvent::InspectorBackspace),
                     Key::Enter | Key::Escape => out.push_back(UiEvent::DesignAction {
                         action: if key == Key::Enter {
-                            if self.design_oauth_editing {
+                            if self.design_stream_keys_editing {
+                                260
+                            } else if self.design_oauth_editing {
                                 208
                             } else {
                                 96
@@ -723,12 +751,17 @@ impl Interaction {
                         y: 0,
                         size: self.design_size,
                     }),
-                    Key::Tab if self.design_oauth_editing => out.push_back(UiEvent::DesignAction {
-                        action: 210,
-                        x: 0,
-                        y: 0,
-                        size: self.design_size,
-                    }),
+                    Key::Tab if self.design_oauth_editing || self.design_stream_keys_editing => out
+                        .push_back(UiEvent::DesignAction {
+                            action: if self.design_stream_keys_editing {
+                                265
+                            } else {
+                                210
+                            },
+                            x: 0,
+                            y: 0,
+                            size: self.design_size,
+                        }),
                     _ => {}
                 }
                 return;
@@ -768,6 +801,9 @@ impl Interaction {
                 _ => None,
             };
             if let Some(action) = action {
+                if action == 21 {
+                    self.design_stream_keys_editing = true;
+                }
                 out.push_back(UiEvent::DesignAction {
                     action,
                     x: 0,
@@ -949,6 +985,47 @@ fn widget_canvas_origin(hitmap: &HitMap, id: u64) -> Option<(f64, f64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stream_keys_capture_immediately_and_windows_printable_keys_are_not_duplicated() {
+        use super::{Interaction, Key, Modifiers};
+        use crate::UiEvent;
+        let mut input = Interaction::new();
+        input.set_design_mode(true, [1280, 720]);
+        let mut events = std::collections::VecDeque::new();
+        input.win32_key_down(Key::F3, Modifiers::default(), &mut events);
+        assert!(matches!(
+            events.pop_front(),
+            Some(UiEvent::DesignAction { action: 21, .. })
+        ));
+        input.win32_key_down(Key::Digit1, Modifiers::default(), &mut events);
+        input.key(Key::Char('1'), &mut events);
+        assert_eq!(events.pop_front(), Some(UiEvent::InspectorChar('1')));
+        assert!(events.is_empty());
+        input.key_with(
+            Key::Char('s'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            &mut events,
+        );
+        assert!(events.is_empty());
+        for (key, action) in [(Key::Tab, 265), (Key::Enter, 260), (Key::Escape, 24)] {
+            input.key(key, &mut events);
+            assert!(
+                matches!(events.pop_front(), Some(UiEvent::DesignAction { action: actual, .. }) if actual == action)
+            );
+        }
+        input.key(Key::Char('b'), &mut events);
+        assert_eq!(events.pop_front(), Some(UiEvent::InspectorChar('b')));
+        input.set_design_stream_keys_editing(false);
+        input.key(Key::Char('b'), &mut events);
+        assert!(matches!(
+            events.pop_front(),
+            Some(UiEvent::DesignAction { action: 68, .. })
+        ));
+    }
+
     #[test]
     fn oauth_form_keyboard_selects_fields_without_studio_shortcuts() {
         let mut interaction = super::Interaction::new();

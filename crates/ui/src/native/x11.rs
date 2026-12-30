@@ -110,7 +110,8 @@ struct Api {
     intern_atom: unsafe extern "C" fn(*mut Display, *const c_char, c_int) -> Atom,
     set_wm_protocols: unsafe extern "C" fn(*mut Display, Window, *mut Atom, c_int) -> c_int,
     set_wm_normal_hints: unsafe extern "C" fn(*mut Display, Window, *mut SizeHints) -> c_int,
-    lookup_keysym: unsafe extern "C" fn(*const XEvent, c_int) -> KeySym,
+    lookup_string:
+        unsafe extern "C" fn(*mut XEvent, *mut c_char, c_int, *mut KeySym, *mut c_void) -> c_int,
     pending: unsafe extern "C" fn(*mut Display) -> c_int,
     next_event: unsafe extern "C" fn(*mut Display, *mut c_void) -> c_int,
     flush: unsafe extern "C" fn(*mut Display) -> c_int,
@@ -161,7 +162,7 @@ impl Api {
             intern_atom: library.symbol(c"XInternAtom")?,
             set_wm_protocols: library.symbol(c"XSetWMProtocols")?,
             set_wm_normal_hints: library.symbol(c"XSetWMNormalHints")?,
-            lookup_keysym: library.symbol(c"XLookupKeysym")?,
+            lookup_string: library.symbol(c"XLookupString")?,
             pending: library.symbol(c"XPending")?,
             next_event: library.symbol(c"XNextEvent")?,
             flush: library.symbol(c"XFlush")?,
@@ -435,9 +436,17 @@ impl X11Backend {
                 match event.kind {
                     KEY_PRESS => {
                         // SAFETY: event is a KeyPress with the standard XKeyEvent layout.
-                        let keysym = (self.api.lookup_keysym)(&event, 0);
+                        let mut keysym = 0;
+                        let mut text = [0 as c_char; 32];
+                        // XLookupString honors Shift/Lock; index-zero lookup corrupts typed keys.
+                        (self.api.lookup_string)(
+                            &mut event,
+                            text.as_mut_ptr(),
+                            text.len() as c_int,
+                            &mut keysym,
+                            std::ptr::null_mut(),
+                        );
                         if let Some(key) = Key::from_x11_keysym(keysym) {
-                            liucast_log::debug!("ui::x11", "event KeyPress keysym=0x{keysym:x}");
                             let state = event.input.state;
                             self.interaction.key_with(
                                 key,
@@ -516,7 +525,12 @@ impl X11Backend {
             }
         }
         let event = self.events.pop_front();
-        if let Some(event) = &event {
+        if let Some(event) = event.as_ref().filter(|event| {
+            !matches!(
+                event,
+                UiEvent::InspectorChar(_) | UiEvent::InspectorBackspace
+            )
+        }) {
             liucast_log::debug!("ui::x11", "emitting UiEvent: {event:?}");
         }
         Ok(event)
@@ -586,6 +600,8 @@ impl X11Backend {
             .set_design_lut_editing(snapshot.design_lut_editor.is_some());
         self.interaction
             .set_design_oauth_editing(snapshot.design_oauth.configuration.is_some());
+        self.interaction
+            .set_design_stream_keys_editing(snapshot.design_stream_keys.is_some());
         static PRESENT_LOGGED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         self.interaction.set_design_mode(

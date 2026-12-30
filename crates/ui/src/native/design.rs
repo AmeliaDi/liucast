@@ -80,6 +80,18 @@ pub(super) fn render_live(
         | (u32::from(snapshot.design_oauth.forget_youtube) << 19)
         | (u32::from(
             snapshot
+                .design_stream_keys
+                .as_ref()
+                .is_some_and(|view| view.busy),
+        ) << 20)
+        | (u32::from(
+            snapshot
+                .design_stream_keys
+                .as_ref()
+                .is_some_and(|view| view.characters > 0),
+        ) << 21)
+        | (u32::from(
+            snapshot
                 .design_oauth
                 .configuration
                 .as_ref()
@@ -167,7 +179,25 @@ pub(super) fn render_live(
         },
         telemetry_line(snapshot)
     ));
-    if let Some(editor) = &snapshot.design_lut_editor {
+    if let Some(keys) = &snapshot.design_stream_keys {
+        labels.push(
+            match keys.target {
+                crate::StreamKeyTarget::Twitch => "TWITCH",
+                crate::StreamKeyTarget::YouTube => "YOUTUBE",
+                crate::StreamKeyTarget::Generic => "RTMP PERSONALIZADO",
+            }
+            .into(),
+        );
+        labels.push(format!(
+            "{}{}",
+            "*".repeat(keys.characters.min(48)),
+            if keys.busy { "" } else { "_" }
+        ));
+        labels.push(format!(
+            "{} CARACTERES / NO SE LEEN CLAVES EXISTENTES",
+            keys.characters
+        ));
+    } else if let Some(editor) = &snapshot.design_lut_editor {
         let count = editor.path.chars().count();
         let tail: String = editor.path.chars().skip(count.saturating_sub(76)).collect();
         labels.push(format!("{}{}_", if count > 76 { "..." } else { "" }, tail));
@@ -254,13 +284,15 @@ pub(super) fn render_live(
     }
     payload.push((edges.len() / 5) as u32);
     payload.extend(edges);
-    let reply =
-        if snapshot.design_lut_editor.is_some() || snapshot.design_oauth.configuration.is_some() {
-            liucast_blood::studio_design_editor(width as u32, height as u32, state, &payload)
-        } else {
-            liucast_blood::studio_design_live(width as u32, height as u32, state, &payload)
-        }
-        .map_err(|error| UiError::Native(error.to_string()))?;
+    let reply = if snapshot.design_lut_editor.is_some()
+        || snapshot.design_oauth.configuration.is_some()
+        || snapshot.design_stream_keys.is_some()
+    {
+        liucast_blood::studio_design_editor(width as u32, height as u32, state, &payload)
+    } else {
+        liucast_blood::studio_design_live(width as u32, height as u32, state, &payload)
+    }
+    .map_err(|error| UiError::Native(error.to_string()))?;
     render_commands(&reply, width, height, Some(snapshot))
 }
 
@@ -521,6 +553,19 @@ mod tests {
                     size: [1280, 720]
                 })
             );
+            if action == 21 {
+                interaction.key(Key::Escape, &mut events);
+                assert_eq!(
+                    events.pop_front(),
+                    Some(UiEvent::DesignAction {
+                        action: 24,
+                        x: 0,
+                        y: 0,
+                        size: [1280, 720]
+                    })
+                );
+                interaction.set_design_stream_keys_editing(false);
+            }
         }
         assert_eq!(transition(state, 30, 0, 0).unwrap()[7] & 4, 4);
         assert_eq!(transition(state, 10, 0, 0).unwrap()[3], 1);
@@ -694,13 +739,27 @@ mod tests {
                 720,
                 transition(base, 20, 0, 0).unwrap(),
             ),
+            ("blood-claves-manual-1280x720", 1280, 720, {
+                let mut state = base;
+                state[4] = 9;
+                state
+            }),
             ("blood-lut-editor-1280x720", 1280, 720, {
                 let mut state = base;
                 state[4] = 3;
                 state
             }),
         ] {
-            let ui = if name == "blood-lut-editor-1280x720" {
+            let ui = if name == "blood-claves-manual-1280x720" {
+                let mut snapshot = UiSnapshot::from_core(&UiCore::default());
+                snapshot.design_stream_keys = Some(crate::StreamKeyView {
+                    target: crate::StreamKeyTarget::Twitch,
+                    characters: 12,
+                    busy: false,
+                });
+                snapshot.status = "CONTRATO LOCAL / SIN CLAVE REAL / SIN GUARDADO REAL".into();
+                render_live(&snapshot, state, w, h).unwrap()
+            } else if name == "blood-lut-editor-1280x720" {
                 render_live(&lut_editor_snapshot(), state, w, h).unwrap()
             } else if matches!(
                 name,
@@ -1113,6 +1172,106 @@ mod tests {
             ] {
                 assert!(texts.iter().any(|text| text == expected));
             }
+        }
+    }
+
+    #[test]
+    fn stream_key_form_is_masked_clickable_and_below_video_with_busy_barrier() {
+        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440)] {
+            let mut state = initial_state();
+            state[4] = 9;
+            state[2] = h as u32 / 3;
+            let mut snapshot = UiSnapshot::from_core(&UiCore::default());
+            snapshot.design_stream_keys = Some(crate::StreamKeyView {
+                target: crate::StreamKeyTarget::Twitch,
+                characters: 7,
+                busy: false,
+            });
+            let ui = render_live(&snapshot, state, w, h).unwrap();
+            assert_eq!(ui.hitmap.regions.len(), 7);
+            let mut interaction = Interaction::new();
+            interaction.set_design_mode(true, [w as u32, h as u32]);
+            interaction.set_design_stream_keys_editing(true);
+            let mut events = VecDeque::new();
+            for action in [260, 261, 262, 263, 264, 266, 24] {
+                let hit = ui
+                    .hitmap
+                    .regions
+                    .iter()
+                    .find(|hit| hit.hit == UiHit::Design(action))
+                    .unwrap();
+                assert!(hit.rect.y >= 48.0 + state[2] as f64);
+                assert!(hit.rect.y + hit.rect.height <= (h - 112) as f64);
+                assert!(hit.rect.x >= 0.0 && hit.rect.x + hit.rect.width <= w as f64);
+                let x = hit.rect.x as i32 + 8;
+                let y = hit.rect.y as i32 + 8;
+                interaction.pointer_down(&ui.hitmap, x, y, &mut events);
+                assert_eq!(
+                    events.pop_front(),
+                    Some(UiEvent::DesignAction {
+                        action,
+                        x: x as u32,
+                        y: y as u32,
+                        size: [w as u32, h as u32]
+                    })
+                );
+            }
+            assert_eq!(ui.hitmap.hit(20, 400), None);
+            let mut payload = vec![0; 21];
+            payload[0] = 1 << 21;
+            for index in 0..13 {
+                let label = match index {
+                    10 => "TWITCH",
+                    11 => "*******_",
+                    12 => "7 CARACTERES / NO SE LEEN CLAVES EXISTENTES",
+                    _ => "",
+                };
+                payload.push(label.len() as u32);
+                payload.extend(label.bytes().map(u32::from));
+            }
+            payload.push(0);
+            let reply =
+                liucast_blood::studio_design_editor(w as u32, h as u32, state, &payload).unwrap();
+            let mut cursor = 10;
+            let mut texts = Vec::new();
+            let mut monitors = 0;
+            while cursor < reply.len() {
+                let length = reply[cursor + 7] as usize;
+                if reply[cursor] == 2 {
+                    texts.push(
+                        reply[cursor + 8..cursor + 8 + length]
+                            .iter()
+                            .map(|word| char::from(*word as u8))
+                            .collect::<String>(),
+                    );
+                }
+                if reply[cursor] == 5 {
+                    monitors += 1;
+                }
+                cursor += 8 + length;
+            }
+            assert_eq!(monitors, 2);
+            for expected in [
+                "*******_",
+                "GUARDAR REEMPLAZA CLAVE LOCAL; NO VALIDA NI EMITE.",
+                "SIN SCOPE/ENDPOINT OAUTH NI PUENTE DE PORTAPAPELES.",
+            ] {
+                assert!(texts.iter().any(|text| text == expected));
+            }
+            snapshot.design_stream_keys.as_mut().unwrap().characters = 0;
+            let empty = render_live(&snapshot, state, w, h).unwrap();
+            assert_eq!(empty.hitmap.regions.len(), 5);
+            assert!(!empty
+                .hitmap
+                .regions
+                .iter()
+                .any(|hit| matches!(hit.hit, UiHit::Design(260 | 264))));
+            snapshot.design_stream_keys.as_mut().unwrap().busy = true;
+            assert!(render_live(&snapshot, state, w, h)
+                .unwrap()
+                .hitmap
+                .regions
+                .is_empty());
         }
     }
 

@@ -256,7 +256,7 @@ PKCE, retorno local, canje y validacion de identidad antes de guardar una unica
 credencial del sistema. Esc descarta resultados pendientes; solo un intento
 a la vez. Sin Client ID queda deshabilitado. La integracion se probo con
 contratos locales, **no con cuentas, navegador ni llavero reales**. Renovacion
-automatica/revocacion remota y stream keys siguen pendientes; EMITIR bloqueado.
+automatica/revocacion remota y obtencion OAuth de stream keys siguen pendientes; EMITIR bloqueado.
 Las sesiones validadas de este proceso se revalidan cada 50 minutos
 en el unico worker OAuth. `VALIDADA` indica una comprobacion reciente, no
 permiso para emitir ni una cuenta simulada; desaparece al vencer la vigencia,
@@ -285,6 +285,15 @@ Google nativo solicita acceso offline sin ampliar scopes ni forzar consentimient
 Esc descarta el resultado local, pero no deshace una posible rotacion remota:
 cancelacion/fallo puede exigir OAUTH de nuevo. No toca stream keys ni el video.
 La latencia del guardado nativo en el hilo UI, como en login, no se ha medido.
+F3 / STREAM KEYS abre entrada manual enmascarada para Twitch, YouTube o RTMP
+propio. Solo destino, longitud y estado de guardado llegan a Blood: nunca el
+valor. Tab cambia destino y vacia el campo, Backspace edita, Enter guarda y
+Esc descarta antes del guardado. ASCII sin espacios/control, maximo 4096 bytes.
+GUARDAR reemplaza solo esa clave en `org.liucast.LiuCast`, en un worker fuera
+del hilo UI. No lee claves existentes ni valida permisos; EMITIR sigue bloqueado.
+Tras confirmar no se puede cancelar; error exige reintroducir y reintentar.
+OBTENER OAUTH y PEGAR quedan deshabilitados con sus razones. Sin claves reales
+ni llavero real en las pruebas. Detalles en la guia OAuth.
 Registros, permisos y dependencia opcional C de escritorio (GLib `gio` >=2.50
 en Linux; utilidad de sistema en Windows) en [OAuth de escritorio](docs/oauth-setup.md).
 

@@ -1189,3 +1189,67 @@ estable o ausencia de fugas. No se abrio `.ok`, ninguna imagen, cuenta o almacen
 real; no hubo push ni emision externa. No se garantiza zeroization de tokens.
 Siguiente: stream keys en almacen seguro y RTMPS audiovisual contra servidor
 local antes de habilitar EMITIR; despues paridad de UI y medicion release.
+
+## 21. Claves manuales en Blood, enmascaradas y con guardado fuera de la UI
+
+- F3 abre un formulario Blood independiente para Twitch, YouTube o RTMP
+  generico. Solo cruza la frontera el destino, longitud y estado ocupado;
+  ninguna clave aparece en etiquetas, snapshots, estado ni capturas.
+  Entrada ASCII grafica hasta 4096 caracteres, sin espacios ni controles.
+  Tab cambia destino y vacia el borrador; elegir el destino actual lo conserva.
+  VACIAR y Esc antes del guardado nunca modifican el almacen.
+- `stream_keys.rs` separa borrador, captura de entrada y worker. GUARDAR mueve
+  la clave al worker y usa el SecretStore existente con el servicio por defecto
+  `org.liucast.LiuCast`, compatible con preflight/record-live. Solo sustituye
+  la clave elegida; no lee claves al abrir ni altera OAuth, PREVIEW o PROGRAM.
+  Un servicio personalizado de la CLI no se configura desde este formulario.
+- Un unico guardado por vez, sin reintentos: durante la escritura se bloquean
+  cancelar, editar y duplicar el trabajo. Exito significa guardado local, no
+  validacion del proveedor. Error/panic se comunica sin detalles sensibles y
+  exige nueva entrada. Cerrar la ventana puede dejar un resultado sin confirmar;
+  no se promete rollback, timeout duro del OS ni zeroization de cadenas.
+- F3 captura inmediatamente el teclado, incluso antes del siguiente present.
+  Se absorben caracteres residuales del mismo lote tras cerrar o rechazar la
+  apertura, para que no terminen en inspector ni Client IDs. Se eliminan logs
+  de teclas/caracteres privados. Win32 deja el texto a WM_CHAR sin duplicar
+  digitos; X11 reutiliza XLookupString para respetar Shift/Lock, sin dependencias.
+- Formulario 560x308 debajo de ambos monitores: proveedores, campo enmascarado,
+  GUARDAR, VACIAR y VOLVER. Obtener por OAuth y pegar permanecen deshabilitados
+  con motivos explicitos: faltan scopes/endpoint y puente del portapapeles.
+  EMITIR sigue deshabilitado; no se elimina la interfaz antigua.
+- Seis pruebas nuevas: cuatro del controlador, una geometrica y una de teclado.
+  Cubren destinos y preservacion de otras credenciales, limites, cambio y
+  seleccion repetida de destino, fallos sanitizados, trabajo unico, cancelacion,
+  captura residual, posiciones, textos, clics y teclado. Ninguna prueba se borra
+  ni relaja. README y contratos OAuth/Blood se actualizan.
+
+| Estado | Evidencia |
+|---|---|
+| Hecho y probado | `verify` PASS: **687 Rust pasan, 0 fallan, 14 ignoradas**; fmt/Clippy/self-test PASS; Blood **11 compartidas** (incluye cache), check/test/lint PASS |
+| Hecho y probado | `matrix` **4/4**, cargo check y Clippy estricto; no enlace/runtime cruzado |
+| Hecho y probado | Selector de claves: app **5 pasan**, UI **2 pasan**; contratos nativos **73 pasan, 3 ignoradas**; almacenes en memoria y errores inyectados |
+| Hecho y probado | **1280x720, 1920x1080 y 2560x1440**: 7 hits con borrador, 5 vacio, 0 ocupado, barrera modal y dos monitores; exportacion sin abrir imagenes |
+| Hecho sin probar | SecretStore del OS, claves/proveedores reales, ventana nativa, Shift/Lock reales y DPI; latencia o interrupcion de escritura |
+| Pendiente | Obtener claves por OAuth, portapapeles, RTMPS audiovisual local y EMITIR; paridad de nodos/transiciones, cuota Blood y optimizacion release/soak |
+
+| Plataforma / arquitectura | Compilado/check | Probado | Sin probar |
+|---|---|---|---|
+| Linux x64 | Debug/Blood real, check/Clippy | Controlador, memoria, geometria/teclado sinteticos y self-test | Almacen/ventana/proveedores reales y release |
+| Linux ARM64 | Check/Clippy; runtime Blood omitido | No | Enlace/runtime nativo |
+| Windows x64 | Check/Clippy; DLL Blood omitida | No | Enlace/DLL/runtime/WM_CHAR real |
+| Windows ARM64 | Check/Clippy; DLL Blood omitida | No | Enlace/DLL/runtime/WM_CHAR real |
+
+[Captura de claves manuales](docs/capturas/blood-claves-manual-1280x720.bmp):
+**2.764.854 bytes**, marcada **CONTRATO LOCAL / SIN CLAVE REAL / SIN GUARDADO REAL**.
+Es un fixture navegable, no evidencia de escritura real. Solo se verificaron
+exportacion y metadatos; se conservan las capturas historicas restaurando
+exclusivamente las reescrituras realizadas por el exportador.
+
+`cargo run -p xtask -- loc`: Rust **70.948**, Blood **509**, Assembly **0**;
+Blood **0,712316 %**, excluyendo pruebas/generados/terceros segun el contador
+lexico. **50 % sigue incumplido**, sin inflar lineas.
+
+Sin nuevas mediciones release o memoria: no se afirma dual 1080p30 estable ni
+ausencia de fugas. No se abrio `.ok`, imagenes, cuentas ni almacen real; no hubo
+push ni emision externa. Siguiente: RTMPS audiovisual contra servidor local
+antes de habilitar EMITIR; despues paridad de UI y mediciones release.

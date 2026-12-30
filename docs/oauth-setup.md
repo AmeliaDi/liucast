@@ -258,6 +258,45 @@ conjunto/legado, limites de TTL, grant/identidad/guardado fallidos, worker unico
 cancelacion antes/despues del grant y entrega tardia. No hay renovacion real
 contra proveedores ni acceso al almacen del sistema durante estas pruebas.
 
+## Stream keys manuales sin exponer el valor
+
+F3 / STREAM KEYS, independiente del login. Twitch, YouTube y RTMP propio
+escriben respectivamente sus claves en `org.liucast.LiuCast`, el servicio por
+defecto de preflight/record-live. No se consulta el almacen al abrir ni para dibujar:
+el formulario no afirma que ya exista una clave ni permite mostrarla.
+
+El buffer privado solo acepta ASCII grafico, sin espacios/control, hasta 4096
+bytes. Blood recibe destino, longitud, busy y una mascara truncada a 48 signos;
+el valor nunca entra en Blood, snapshot, layout, status o capturas. Tab cambia destino
+y descarta el buffer para evitar guardar en otro proveedor por accidente.
+Backspace edita, VACIAR limpia, Enter/GUARDAR reemplaza solo la clave elegida.
+No modifica OAuth, otra clave, PREVIEW/PROGRAM ni comienza una emision.
+
+La escritura usa un unico worker del controlador y limpia el buffer UI antes
+de arrancarlo. Confirmada, no es cancelable: Esc no deshace el guardado. Error
+o fallo de arranque no confirma exito y exige reintroducir para reintentar.
+No se garantiza rollback del backend real, zeroization ni tiempo duro de OS.
+Se permite cerrar la ventana; terminar el proceso durante una escritura puede
+dejar un resultado no confirmado. Cancelar antes no invoca el almacen.
+
+El controlador captura caracteres residuales del mismo lote tras cancelar o
+fallar la apertura, para que no entren en el inspector ni en Client IDs. El
+modo de teclado se activa al abrir, antes del siguiente present; Win32 usa
+WM_CHAR para texto sin duplicar digitos de KeyDown. X11 usa XLookupString para
+respetar Shift/Lock, en lugar del keysym de indice cero. Se retiran trazas raw de
+teclas/caracteres y se omiten InspectorChar/Backspace en los logs nativos.
+Mientras el modal esta abierto se pausa el planificador OAuth; sus deadlines
+siguen transcurriendo y sus badges no extienden vigencia.
+
+OBTENER OAUTH esta deshabilitado por falta del scope/endpoint integrado; PEGAR,
+por ausencia de puente de portapapeles. No se pide un secreto por CLI ni se
+escribe en archivos. Guardado local no significa clave valida ni permiso de
+emision: sigue pendiente RTMPS audiovisual contra servidor local.
+
+Contratos con memoria y fallos inyectados, pruebas de teclas/clics y posiciones;
+sin claves reales, ventanas nativas ni almacen OS real. Una captura de fixture
+marcada SIN CLAVE REAL se exporta sin abrirla ni analizar imagenes.
+
 ## Pendiente para login validado en produccion y EMITIR
 
 Probar el flujo completo con un registro y cuenta autorizados, navegador real,

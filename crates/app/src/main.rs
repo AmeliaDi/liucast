@@ -4,6 +4,7 @@ mod lut_editor;
 mod oauth_renewal;
 mod oauth_session;
 mod oauth_vigilance;
+mod stream_keys;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 #[cfg(target_os = "linux")]
@@ -3835,6 +3836,7 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
     load_ui_layout(&mut core, &layout_path);
     let mut design_state = blood_design.then(|| blood_studio::initial_state(&core));
     let mut lut_editor = lut_editor::LutEditor::default();
+    let mut stream_keys = stream_keys::NativeStreamKeys::default();
     match probe_hardware(&ProbeOptions::default()) {
         Ok(profile) => {
             let verified = profile
@@ -3889,6 +3891,7 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
             snapshot.design_state = design_state;
             snapshot.design_lut_editor = lut_editor.view.clone();
             snapshot.design_oauth = oauth.view();
+            snapshot.design_stream_keys = stream_keys.view();
             backend.present(&snapshot).map_err(|error| {
                 liucast_log::error!("app::ui", "present failed: {error}");
                 error.to_string()
@@ -3899,6 +3902,7 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
         let had_event = event.is_some();
         while let Some(next_event) = event {
             if !oauth.modal_open()
+                && !stream_keys.owns_input()
                 && !matches!(
                     &next_event,
                     UiEvent::InspectorChar(_) | UiEvent::InspectorBackspace
@@ -3909,11 +3913,27 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
             if let Some(state) = &mut design_state {
                 let result = match next_event {
                     UiEvent::DesignAction { action, x, y, size } => {
+                        if action == 21 {
+                            stream_keys.mark_requested();
+                        }
                         if action == 24 {
                             oauth.cancel();
                         }
-                        if oauth.modal_open() {
+                        if stream_keys.modal_open() {
+                            stream_keys
+                                .action(&mut core, state, action, true)
+                                .map(|_| ())
+                        } else if oauth.modal_open() {
                             oauth.action(&mut core, state, action).map(|_| ())
+                        } else if action == 21 {
+                            stream_keys
+                                .action(
+                                    &mut core,
+                                    state,
+                                    action,
+                                    !oauth.view().busy && lut_editor.view.is_none(),
+                                )
+                                .map(|_| ())
                         } else {
                             match lut_editor.action(&mut core, state, action) {
                                 Ok(true) => Ok(()),
@@ -3933,6 +3953,15 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
                                 Err(error) => Err(error),
                             }
                         }
+                    }
+                    UiEvent::InspectorChar(ch) if stream_keys.owns_input() => {
+                        stream_keys.character(ch)
+                    }
+                    UiEvent::InspectorBackspace if stream_keys.owns_input() => {
+                        stream_keys.backspace()
+                    }
+                    event if stream_keys.blocks_event(&event) => {
+                        Err("CLAVES: guarda o cancela antes de otro control".into())
                     }
                     event if oauth.blocks_event(&event) => Err(
                         "OAuth: aplica, confirma o cancela el modal antes de otro control".into(),
@@ -3967,6 +3996,7 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
             }
             event = backend.poll_event().map_err(|error| error.to_string())?;
         }
+        stream_keys.end_input_batch();
         if had_event {
             redraw = true;
         }
@@ -3976,7 +4006,10 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
         if lut_editor.poll(&mut core) {
             redraw = true;
         }
-        if oauth.poll(&mut core) {
+        if stream_keys.poll(&mut core) {
+            redraw = true;
+        }
+        if !stream_keys.modal_open() && oauth.poll(&mut core) {
             redraw = true;
         }
         if last_telemetry.elapsed() >= Duration::from_secs(1) {
