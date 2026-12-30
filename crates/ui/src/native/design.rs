@@ -688,6 +688,12 @@ mod tests {
                 720,
                 transition(base, 20, 0, 0).unwrap(),
             ),
+            (
+                "blood-renovacion-local-1280x720",
+                1280,
+                720,
+                transition(base, 20, 0, 0).unwrap(),
+            ),
             ("blood-lut-editor-1280x720", 1280, 720, {
                 let mut state = base;
                 state[4] = 3;
@@ -696,11 +702,19 @@ mod tests {
         ] {
             let ui = if name == "blood-lut-editor-1280x720" {
                 render_live(&lut_editor_snapshot(), state, w, h).unwrap()
-            } else if name == "blood-restauracion-local-1280x720" {
+            } else if matches!(
+                name,
+                "blood-restauracion-local-1280x720" | "blood-renovacion-local-1280x720"
+            ) {
                 let mut snapshot = UiSnapshot::from_core(&UiCore::default());
                 snapshot.design_oauth.twitch_ready = true;
                 snapshot.design_oauth.youtube_ready = true;
-                snapshot.status = "CONTRATO LOCAL / SIN CUENTAS / TOKENS NO LEIDOS".into();
+                snapshot.status = if name == "blood-renovacion-local-1280x720" {
+                    "CONTRATO LOCAL / SIN CUENTAS / SIN RENOVACION REAL"
+                } else {
+                    "CONTRATO LOCAL / SIN CUENTAS / TOKENS NO LEIDOS"
+                }
+                .into();
                 render_live(&snapshot, state, w, h).unwrap()
             } else if name == "blood-borrado-local-1280x720" {
                 let mut snapshot = UiSnapshot::from_core(&UiCore::default());
@@ -977,6 +991,16 @@ mod tests {
             .hitmap
             .regions
             .iter()
+            .any(|region| region.hit == UiHit::Design(240)));
+        assert!(!ui
+            .hitmap
+            .regions
+            .iter()
+            .any(|region| region.hit == UiHit::Design(241)));
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
             .any(|region| region.hit == UiHit::Design(230)));
         assert!(ui
             .hitmap
@@ -999,6 +1023,11 @@ mod tests {
             .hitmap
             .regions
             .iter()
+            .any(|region| region.hit == UiHit::Design(241)));
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
             .any(|region| region.hit == UiHit::Design(231)));
         assert!(ui
             .hitmap
@@ -1015,7 +1044,7 @@ mod tests {
     }
 
     #[test]
-    fn restoration_controls_have_real_clicks_and_remain_below_maximum_monitors() {
+    fn stored_session_controls_have_real_clicks_and_remain_below_maximum_monitors() {
         for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440)] {
             let mut state = initial_state();
             state[4] = 1;
@@ -1024,11 +1053,11 @@ mod tests {
             snapshot.design_oauth.twitch_ready = true;
             snapshot.design_oauth.youtube_ready = true;
             let ui = render_live(&snapshot, state, w, h).unwrap();
-            assert_eq!(ui.hitmap.regions.len(), 8);
+            assert_eq!(ui.hitmap.regions.len(), 10);
             let mut interaction = Interaction::new();
             interaction.set_design_mode(true, [w as u32, h as u32]);
             let mut events = VecDeque::new();
-            for action in [230, 231] {
+            for action in [230, 231, 240, 241, 24] {
                 let region = ui
                     .hitmap
                     .regions
@@ -1078,7 +1107,9 @@ mod tests {
             for expected in [
                 "RESTAURAR TWITCH",
                 "RESTAURAR YOUTUBE",
-                "CLIENT ID PARA LOGIN/RESTAURAR; EMITIR BLOQUEADO.",
+                "RENOVAR TWITCH",
+                "RENOVAR YOUTUBE",
+                "CLIENT ID; RENOVAR REQUIERE REFRESH TOKEN. NO EMITE.",
             ] {
                 assert!(texts.iter().any(|text| text == expected));
             }

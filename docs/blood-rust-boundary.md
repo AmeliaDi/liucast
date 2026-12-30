@@ -131,7 +131,7 @@ publicarlo tarde no extiende su vigencia. El mismo worker revalida cada
 acorta la conocida. Caducidad, error o cancelacion retiran el estado verificado
 y exigen reautorizar; cambiar un Client ID invalida solo su sesion privada.
 El formulario puede seguir editandose durante una revision, pero aplicar se
-bloquea. No hay restauracion automatica, renovacion ni revocacion remota.
+bloquea. No hay restauracion/renovacion automatica ni revocacion remota.
 
 Acciones 230/231 de LOGIN restauran explicitamente Twitch/YouTube, solo con
 Client ID y sin modal/trabajo pendiente. No agregan etiquetas ni bits al ABI:
@@ -142,6 +142,16 @@ publican VALIDADA. La duracion relativa cargada se descarta: solo el TTL actual
 de Twitch puede acotar la nueva sesion; YouTube conserva vigencia desconocida
 y plazo de comprobacion de 50 minutos, no prueba origen del Client ID.
 No hay lectura al arrancar y PREVIEW/PROGRAM permanecen fuera del flujo OAuth.
+
+Acciones 240/241 renuevan explicitamente con las mismas guardas, flags y
+tarea unica que 230/231. `oauth_renewal.rs` separa grant/rotacion y limites de
+vigencia de la UI: usa el motor HTTP existente, conserva el refresh solo si
+la respuesta lo omite y valida identidad antes de guardar/publicar. Google
+nativo solicita offline sin ampliar scopes. El guardado conjunto se hace
+al publicar en el hilo UI, como login, con latencia OS no medida. Error,
+cancelacion o entrega tardia no publican VALIDADA; descartar localmente no
+deshace una rotacion remota. Sin refresco pide OAUTH, sin retry/browser fallback.
+LOGIN mide 460x308 y queda debajo de los monitores, sin efectos sobre el video.
 
 ## Sonda actual
 

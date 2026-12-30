@@ -253,10 +253,10 @@ tokens ni stream keys; el texto introducido no se registra en logs.
 Tambien se puede iniciar con `--twitch-client-id ID_PUBLICO` /
 `--youtube-client-id ID_PUBLICO` y `--blood-design`. El proveedor configurado usa navegador del sistema,
 PKCE, retorno local, canje y validacion de identidad antes de guardar una unica
-credencial del sistema. Esc descarta resultados pendientes de login/revision/restauracion; solo un intento
+credencial del sistema. Esc descarta resultados pendientes; solo un intento
 a la vez. Sin Client ID queda deshabilitado. La integracion se probo con
 contratos locales, **no con cuentas, navegador ni llavero reales**. Renovacion
-de tokens/revocacion remota y stream keys siguen pendientes; EMITIR bloqueado.
+automatica/revocacion remota y stream keys siguen pendientes; EMITIR bloqueado.
 Las sesiones validadas de este proceso se revalidan cada 50 minutos
 en el unico worker OAuth. `VALIDADA` indica una comprobacion reciente, no
 permiso para emitir ni una cuenta simulada; desaparece al vencer la vigencia,
@@ -277,6 +277,14 @@ Ausencia, fallo o cancelacion conservan el almacen y no publican una sesion.
 La lectura no ocurre automaticamente al iniciar. Twitch aporta TTL actual;
 YouTube solo verifica canal propio, sin TTL ni prueba de origen del Client ID.
 No se recicla una duracion guardada como si fuera una caducidad nueva.
+RENOVAR TWITCH/YOUTUBE lee el refresh token local, solicita un grant y valida
+el acceso nuevo antes de guardar una sola credencial y publicar VALIDADA.
+Sin refresh pide OAUTH, sin bucles ni navegador automatico. Conserva el refresh
+anterior solo si el grant no devuelve otro; una rotacion vacia se rechaza.
+Google nativo solicita acceso offline sin ampliar scopes ni forzar consentimiento.
+Esc descarta el resultado local, pero no deshace una posible rotacion remota:
+cancelacion/fallo puede exigir OAUTH de nuevo. No toca stream keys ni el video.
+La latencia del guardado nativo en el hilo UI, como en login, no se ha medido.
 Registros, permisos y dependencia opcional C de escritorio (GLib `gio` >=2.50
 en Linux; utilidad de sistema en Windows) en [OAuth de escritorio](docs/oauth-setup.md).
 

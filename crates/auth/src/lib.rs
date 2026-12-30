@@ -1529,7 +1529,11 @@ mod tests {
                     assert!(request.contains("grant_type=refresh_token"));
                     assert!(request.contains("refresh_token=refresh"));
                 }
-                let body = r#"{"access_token":"access","refresh_token":"refresh"}"#;
+                let body = if request_index == 0 {
+                    r#"{"access_token":"access","refresh_token":"refresh"}"#
+                } else {
+                    r#"{"access_token":"access"}"#
+                };
                 let split = body.len() / 2;
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{split:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
@@ -1549,6 +1553,7 @@ mod tests {
         assert_eq!(exchanged.access_token, "access");
         let refreshed = client.refresh("refresh").unwrap();
         assert_eq!(refreshed.access_token, "access");
+        assert_eq!(refreshed.refresh_token.as_deref(), Some("refresh"));
         server.join().unwrap();
     }
 

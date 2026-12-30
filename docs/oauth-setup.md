@@ -26,9 +26,9 @@ de ejemplo utilizables, ni login simulado.
    moderacion ni edicion del canal por defecto.
 5. El intento comprueba `/validate` antes de guardar: Client ID igual al
    configurado, user_id presente y expires_in entero positivo representable.
-   Las sesiones nuevas se revalidan a los 50 minutos; renovar/revocar y
-   desconectar desde la UI, y validar ese mantenimiento con cuentas reales,
-   siguen pendientes. No se afirma cumplimiento operativo de Twitch solo por
+   Las sesiones nuevas se revalidan a los 50 minutos; renovacion automatica,
+   revocacion remota y validar el mantenimiento con cuentas reales siguen
+   pendientes. No se afirma cumplimiento operativo de Twitch solo por
    tener pruebas locales del planificador.
    Obtener una clave no autoriza a iniciar una emision.
 
@@ -54,7 +54,8 @@ Referencias: [registro](https://dev.twitch.tv/docs/authentication/register-app/)
    `https://www.googleapis.com/auth/youtube.force-ssl` solo cuando se implemente
    ese flujo con consentimiento explicito. Un scope de lectura no habilita crear
    emisiones. El canal tambien debe tener acceso a funciones de directo.
-4. Solicitar acceso offline solo para la funcion que necesite renovacion.
+4. El login nativo solicita `access_type=offline` para RENOVAR explicito,
+   sin ampliar scopes ni imponer `prompt=consent`.
    El proveedor puede no devolver un refresh token en cada autorizacion.
    OAuth no inicia ni publica un directo por si solo.
 
@@ -138,8 +139,8 @@ Headless, incluso con Client IDs, no inicia browser/captura/red/almacen.
 
 ## Vigilancia de sesiones nuevas
 
-Solo un login validado y guardado correctamente crea una sesion privada en
-memoria. `VALIDADA` en el boton del proveedor significa comprobacion reciente,
+Login/renovacion validados y guardados, o restauracion validada sin escritura,
+crean una sesion privada en memoria. `VALIDADA` significa comprobacion reciente,
 no EN VIVO ni un permiso para emitir. No hay carga automatica del almacen al
 arrancar. El reloj es monotonicamente acotado a la caducidad conocida y a
 50 minutos desde la ultima validacion, no al momento tardio de publicacion UI.
@@ -223,10 +224,44 @@ propio, pero su respuesta no aporta TTL ni prueba que el token provenga del
 Client ID configurado. Se exige otra comprobacion como maximo en 50 minutos,
 sin prometer que no caduque o sea revocado antes. No se simula una renovacion.
 
+## Renovacion explicita desde LOGIN
+
+F2 > RENOVAR TWITCH/YOUTUBE, con Client ID configurado y sin otro trabajo.
+La UI no consulta presencia de tokens para dibujar ni promete que haya refresh:
+el modal explica el requisito. Sin credencial o refresh no se solicita el grant;
+se informa que hay que autorizar con OAUTH. No hay lectura al iniciar,
+renovacion automatica ni navegador como fallback. El login Google pide acceso
+offline, pero el proveedor puede no entregar refresh en cada autorizacion.
+
+`oauth_renewal` reutiliza `SystemOAuthClient::refresh`, el formulario HTTPS del
+motor y la validacion de identidad nativa. Se descarta el plazo antiguo cargado.
+La vigencia nueva queda acotada al minimo del grant actual y la identidad,
+descontando conservadoramente los tiempos de grant/consulta. Si ambos omiten
+TTL queda desconocida con comprobacion a 50 minutos, no una vida inventada.
+YouTube sigue sin probar origen del Client ID mediante la consulta de canal.
+
+Una rotacion no vacia reemplaza el refresh; si falta en la respuesta se conserva
+el que produjo el grant, no el de otra cuenta. Antes de publicar se comprueba
+vigencia y se guarda una sola credencial conjunta, como en login, en el hilo UI:
+su latencia nativa sigue sin medirse. No se eliminan claves legadas ni stream
+keys; PREVIEW/PROGRAM y otra sesion permanecen fuera del flujo.
+
+Ausencia, rechazo, fallo de identidad, plazo vencido o cancelacion antes de
+publicar no escriben ni muestran VALIDADA. Fallo del guardado no publica exito;
+su atomicidad real depende del backend y no se ha probado. Esc descarta la
+publicacion local, **no revierte un grant ni una rotacion remota**: el refresh
+anterior conservado puede dejar de funcionar y exigir nueva autorizacion.
+No hay reintentos en bucle ni garantia de interrupcion dura de almacen/DNS/TLS.
+
+Pruebas de memoria y fixtures: rotacion/fallback, ambos proveedores y almacen
+conjunto/legado, limites de TTL, grant/identidad/guardado fallidos, worker unico,
+cancelacion antes/despues del grant y entrega tardia. No hay renovacion real
+contra proveedores ni acceso al almacen del sistema durante estas pruebas.
+
 ## Pendiente para login validado en produccion y EMITIR
 
 Probar el flujo completo con un registro y cuenta autorizados, navegador real,
-TLS externo y almacen del OS. La UI aun no renueva tokens ni restaura automaticamente
+TLS externo y almacen del OS. La UI aun no renueva ni restaura automaticamente
 ni ofrece revocacion remota. Probar permisos denegados y puerto
 ocupado desde ventana nativa; en memoria ya se comprueban cancelacion, rechazo
 de validacion y fallo de guardado sin publicar exito. No introducir tokens, stream

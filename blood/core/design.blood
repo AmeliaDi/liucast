@@ -340,11 +340,11 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
         } else {
         let px = width / 2 - 230
         let py = if state[4] == 1 { top + 4 } else { height / 2 - 110 }
-        box(mut out, px, py, 460, if state[4] == 1 { 280 } else { 220 }, 0x20374e, 0)
+        box(mut out, px, py, 460, if state[4] == 1 { 308 } else { 220 }, 0x20374e, 0)
         text(mut out, px + 20, py + 20, 420, cyan, if state[4] == 1 { "LOGIN / CUENTAS" } else if state[4] == 2 { "STREAM KEYS / ALMACEN SEGURO" } else if state[4] == 3 { "LUT / CONFIGURACION" } else if state[4] == 4 { "ASISTENTE DE PRIMER USO" } else if state[4] == 6 { "BUSCAR Y AGREGAR NODO" } else { "FUNCION NO CONECTADA" })
         if live && state[4] == 1 { live_text(mut out, input, labels[8], px + 20, py + 52, 420, ink) }
         else { text(mut out, px + 20, py + 52, 420, ink, if state[4] == 4 { "1 FUENTE > 2 PREVIEW > 3 CORTAR > 4 SALIDA" } else if live && state[4] == 6 { "AGREGAR CAMBIA SOLO PREVIEW. PROGRAM SE CONSERVA." } else if live { "ESTE CONTROL AUN NO ESTA CONECTADO AL MOTOR." } else { "MAQUETA NAVEGABLE. CONEXION REAL EN PARTE 2." }) }
-        text(mut out, px + 20, py + 78, 420, amber, if live && state[4] == 1 { "CLIENT ID PARA LOGIN/RESTAURAR; EMITIR BLOQUEADO." } else { "NO SE PIDEN NI GUARDAN SECRETOS EN ESTA PARTE" })
+        text(mut out, px + 20, py + 78, 420, amber, if live && state[4] == 1 { "CLIENT ID; RENOVAR REQUIERE REFRESH TOKEN. NO EMITE." } else { "NO SE PIDEN NI GUARDAN SECRETOS EN ESTA PARTE" })
         if state[4] == 1 {
             let twitch = !live || input[16] & 40960 == 8192
             let youtube = !live || input[16] & 49152 == 16384
@@ -355,6 +355,8 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
             control(mut out, px + 20, py + 168, 420, if live && input[16] & 32768 != 0 { "CONFIGURAR CLIENT IDS [--]" } else { "CONFIGURAR CLIENT IDS PUBLICOS" }, if live && input[16] & 32768 == 0 { 62 } else { 0 }, cyan)
             control(mut out, px + 20, py + 196, 180, if live && twitch { "RESTAURAR TWITCH" } else { "RESTAURAR TWITCH [--]" }, if live && twitch { 230 } else { 0 }, cyan)
             control(mut out, px + 216, py + 196, 220, if live && youtube { "RESTAURAR YOUTUBE" } else { "RESTAURAR YOUTUBE [--]" }, if live && youtube { 231 } else { 0 }, cyan)
+            control(mut out, px + 20, py + 224, 180, if live && twitch { "RENOVAR TWITCH" } else { "RENOVAR TWITCH [--]" }, if live && twitch { 240 } else { 0 }, amber)
+            control(mut out, px + 216, py + 224, 220, if live && youtube { "RENOVAR YOUTUBE" } else { "RENOVAR YOUTUBE [--]" }, if live && youtube { 241 } else { 0 }, amber)
         }
         if state[4] == 6 {
             for i in 0..6 {
@@ -364,7 +366,7 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
                 control(mut out, px + 20, py + 108, 420, "CONFIGURAR LOGIN / CLIENT IDS PUBLICOS", if input[16] & 32768 == 0 { 62 } else { 0 }, cyan)
             }
         }
-        control(mut out, px + 20, py + if state[4] == 1 { 224 } else if state[4] == 6 { 184 } else { 168 }, 420, "VOLVER / ESC", 24, cyan)
+        control(mut out, px + 20, py + if state[4] == 1 { 252 } else if state[4] == 6 { 184 } else { 168 }, 420, "VOLVER / ESC", 24, cyan)
         }
     }
     if out.len() > output.len() { return 1 }

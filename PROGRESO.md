@@ -1126,3 +1126,66 @@ resultado si fue cancelado. No se garantiza zeroization. No se abrio `.ok`,
 ninguna imagen, cuenta ni almacen real; no hubo push ni emision externa.
 Siguiente: renovacion con validacion/publicacion segura y contratos de fallo;
 stream keys y RTMPS audiovisual contra servidor local antes de habilitar EMITIR.
+
+## 20. RENOVAR explicito, con rotacion y validacion antes de publicar
+
+- LOGIN Blood agrega RENOVAR TWITCH/YOUTUBE (240/241), con Client ID publico
+  y sin otro trabajo; explica que requiere refresh token, sin consultar el
+  almacen al dibujar ni fingir su presencia. Panel 460x308 debajo del video;
+  RESTAURAR, BORRAR y VOLVER se conservan. No se elimina la UI antigua.
+- `oauth_renewal.rs` separa grant/rotacion y limites de vigencia del controlador.
+  Reutiliza `SystemOAuthClient::refresh` y su politica de conservar el refresh
+  cuando falta en la respuesta, sin duplicarla. La respuesta con rotacion
+  vacia se rechaza. Solo una tarea para login/revision/restauracion/renovacion
+  o borrado; no hay renovacion automatica ni fallback a navegador.
+- Se carga la credencial conjunta/legada en el worker, sin reutilizar un TTL
+  relativo antiguo. Grant nuevo y validacion de identidad acotan el plazo
+  conservadoramente; si ambos omiten TTL permanece desconocido, con revision
+  como maximo en 50 minutos. Google nativo solicita `access_type=offline`, sin
+  ampliar scopes ni forzar `prompt=consent`; puede no recibir refresh cada vez.
+- Una sesion solo se publica tras validacion vigente y guardado de la pareja
+  conjunta. Este guardado sigue en el hilo UI como login, con latencia OS no
+  medida. Cancelacion/ausencia/rechazo/caducidad previos no solicitan guardado;
+  fallo de guardado no publica exito. Atomicidad real del backend sin probar.
+- Esc descarta el resultado local, **no revierte grant ni rotacion remota**:
+  el refresh conservado puede ser invalidado y exigir OAUTH de nuevo. No se
+  promete interrupcion dura de almacen/DNS/TLS. No hay bucles de reintento.
+  Se preservan PREVIEW/PROGRAM, stream keys y otra sesion/credencial.
+- Cinco regresiones nuevas: tres de limites/rotacion/cancelacion y dos del
+  controlador, incluidos ambos proveedores, almacenamiento conjunto/legado,
+  rechazo de identidad, error de guardado y publicacion tardia. Se amplian las
+  pruebas de UI, PKCE offline y HTTP TCP local (respuesta chunked sin refresh),
+  sin borrar ni relajar pruebas. Sin dependencias nuevas.
+
+| Estado | Evidencia |
+|---|---|
+| Hecho y probado | `verify` PASS: **681 Rust pasan, 0 fallan, 14 ignoradas**; fmt/Clippy/self-test PASS; Blood **11 compartidas** (incluye cache), check/test/lint PASS |
+| Hecho y probado | `matrix` **4/4**, check y Clippy estricto; no enlace/runtime cruzado |
+| Hecho y probado | **24 contratos OAuth del app** y **1 contrato HTTP TCP local de auth** en el selector focalizado; memoria, identidad de fixture y errores inyectados, sin proveedores reales |
+| Hecho y probado | UI focalizada **11 pasan, 2 ignoradas**; 10 hits exactos con ambos IDs, clics 230/231/240/241/VOLVER, texto y barrera; **1280x720, 1920x1080 y 2560x1440**, monitores con altura maxima |
+| Hecho y probado | Exportador independiente **1 pasa**; nueva captura guardada sin abrir ni analizar imagenes |
+| Hecho sin probar | Grants/rotacion reales con Twitch/Google, consentimiento offline, kernel keyring/Credential Manager, latencia de guardado, ventana y DPI nativos |
+| Pendiente | Renovacion automatica, revocacion remota, stream keys y RTMPS audiovisual local; paridad de nodos/transiciones, cuota Blood y optimizacion release/soak |
+
+| Plataforma / arquitectura | Compilado/check | Probado | Sin probar |
+|---|---|---|---|
+| Linux x64 | Debug/Blood real, check/Clippy | Memoria, HTTP TCP local, UI geometrica y self-test | Proveedor/almacen/ventana reales y release |
+| Linux ARM64 | Check/Clippy; runtime Blood omitido | No | Enlace/runtime/renovacion nativa |
+| Windows x64 | Check/Clippy; DLL Blood omitida | No | Enlace/DLL/runtime/renovacion nativa |
+| Windows ARM64 | Check/Clippy; DLL Blood omitida | No | Enlace/DLL/runtime/renovacion nativa |
+
+[Captura de renovacion](docs/capturas/blood-renovacion-local-1280x720.bmp):
+**2.764.854 bytes**, marcada **CONTRATO LOCAL / SIN CUENTAS / SIN RENOVACION REAL**.
+Es un fixture navegable, no evidencia de grant real. Solo se comprobaron la
+exportacion y metadatos. Se preservan las capturas historicas restaurando
+exclusivamente las reescrituras del exportador.
+
+`cargo run -p xtask -- loc`: Rust **70.633**, Blood **485**, Assembly **0**;
+Blood **0,681965 %**, excluyendo pruebas/generados/terceros segun el contador
+lexico. **50 % sigue incumplido**, sin relleno de lineas.
+
+No hay mediciones nuevas de rendimiento/memoria ni afirmacion de dual 1080p30
+estable o ausencia de fugas. No se abrio `.ok`, ninguna imagen, cuenta o almacen
+real; no hubo push ni emision externa. No se garantiza zeroization de tokens.
+Siguiente: stream keys en almacen seguro y RTMPS audiovisual contra servidor
+local antes de habilitar EMITIR; despues paridad de UI y medicion release.

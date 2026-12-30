@@ -1,6 +1,7 @@
 use std::env;
 mod blood_studio;
 mod lut_editor;
+mod oauth_renewal;
 mod oauth_session;
 mod oauth_vigilance;
 use std::path::{Path, PathBuf};
