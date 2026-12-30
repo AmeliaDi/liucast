@@ -3202,14 +3202,20 @@ impl UiCore {
     /// (e.g. the local output file name) so typing never starts from blank
     /// after the inspector showed the default value.
     fn node_params_entry(&mut self, node: u64) -> Option<&mut NodeParams> {
-        let kind = self.graph.node(node)?.kind;
-        let default_ingest = match kind {
+        let graph_node = self.graph.node(node)?;
+        let default_ingest = match graph_node.kind {
             NodeKind::Output(kind) => Self::default_ingest_for(kind),
             _ => String::new(),
         };
-        Some(self.node_params.entry(node).or_insert_with(|| NodeParams {
-            ingest: default_ingest,
-            ..NodeParams::default()
+        Some(self.node_params.entry(node).or_insert_with(|| {
+            let mut params = NodeParams {
+                ingest: default_ingest,
+                ..NodeParams::default()
+            };
+            for published in &graph_node.params {
+                params.set_value(&published.key, &published.value);
+            }
+            params
         }))
     }
 
@@ -3492,7 +3498,31 @@ impl UiCore {
         Ok(())
     }
 
-    /// Typed character for the LUT `.cube` file path field.
+    /// Commits a previously validated LUT path as one PREVIEW history entry.
+    pub fn set_lut_file(&mut self, node: u64, path: &str) -> Result<(), UiCoreError> {
+        if !matches!(
+            self.graph.node(node).map(|node| node.kind),
+            Some(NodeKind::Filter(FilterKind::Lut))
+        ) {
+            return Err(UiCoreError::InvalidState("selecciona un nodo LUT".into()));
+        }
+        if path.chars().any(char::is_control) || path.chars().count() > 512 {
+            return Err(UiCoreError::InvalidState(
+                "ruta LUT invalida o demasiado larga".into(),
+            ));
+        }
+        self.graph.set_node_param(node, "lut_file", path)?;
+        self.node_params_entry(node)
+            .expect("validated LUT node")
+            .lut_file = path.to_string();
+        self.revalidate_graph();
+        self.record_graph_history();
+        self.status =
+            format!("LUT nodo {node}: ruta aplicada a PREVIEW; PROGRAM no cambia hasta CUT");
+        Ok(())
+    }
+
+    /// Typed character for the legacy LUT path field.
     pub fn node_lut_file_char(&mut self, node: u64, ch: char) -> Result<(), UiCoreError> {
         let Some(params) = self.node_params_entry(node) else {
             return Err(UiCoreError::InvalidState("nodo no encontrado".into()));
@@ -6229,6 +6259,31 @@ mod tests {
         );
         assert!(!broken.graph_valid);
         assert!(broken.graph_status.starts_with("GRAFO:"));
+    }
+
+    #[test]
+    fn first_lut_inspector_edit_preserves_published_parameters() {
+        let mut core = UiCore::default();
+        let node = core
+            .graph
+            .add_node(NodeKind::Filter(FilterKind::Lut), 8, 8, Some(1))
+            .unwrap();
+        for (key, value) in [
+            ("lut_file", "existing.cube"),
+            ("lut_intensity", "40"),
+            ("lut_tetrahedral", "false"),
+            ("lut_order", "1"),
+        ] {
+            core.graph.set_node_param(node, key, value).unwrap();
+        }
+        assert!(!core.node_params.contains_key(&node));
+        core.node_param_step(node, InspectorControl::LutIntensity, 5)
+            .unwrap();
+        let params = core.node_params.get(&node).unwrap();
+        assert_eq!(params.lut_intensity, 45);
+        assert_eq!(params.lut_file, "existing.cube");
+        assert!(!params.lut_tetrahedral);
+        assert_eq!(params.lut_order, 1);
     }
 
     #[test]

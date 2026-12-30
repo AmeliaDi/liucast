@@ -230,8 +230,17 @@ nodos, bypass e historial llegan al motor; GRABAR/DETENER usan su worker local
 Linux y muestran errores reales. Las pruebas de esta integración son offline,
 no demuestran captura/grabación física desde la ventana nueva. MIC/MASTER
 mute y ganancia llegan al mezclador existente; SISTEMA no tiene captura loopback.
+F4 abre el editor del nodo LUT seleccionado: escribir la ruta no modifica el
+grafo; Enter/APLICAR valida un `.cube` UTF-8 regular de hasta 16 MiB en un único
+worker y aplica una entrada de historial a PREVIEW. Esc cancela la publicación
+pendiente; QUITAR limpia la LUT. Intensidad, tetraedral, orden y espacios IN/OUT
+se aplican inmediatamente a PREVIEW, no se revierten al cerrar el editor.
+PROGRAM conserva sus parámetros hasta CORTAR. Se rechazan enlaces simbólicos
+y rutas con `.ok`; errores de lectura/parseo aparecen en el editor. La validación
+no congela el archivo: el pipeline lo vuelve a leer y puede fallar si cambia.
+Comparación A/B sigue deshabilitada porque el pipeline no la implementa.
 EMITIR queda bloqueado hasta validar RTMPS audiovisual local. Login, stream keys,
-configuración del archivo LUT, escala independiente y búsqueda textual siguen
+escala independiente y búsqueda textual siguen
 sin conectarse: no hay logins simulados ni entrada de secretos. Sus controles
 muestran `[--]` o explican la indisponibilidad al pulsarlos.
 
@@ -240,6 +249,8 @@ snapshot del motor; no abre captura, grabación, red ni almacenes de secretos.
 No admite `--mock`, que pertenece a la interfaz anterior. Las capturas antiguas
 `blood-estudio-*` son de la maqueta aprobada; `blood-motor-1280x720.bmp` muestra
 el nuevo snapshot del motor sin señal, guardado sin analizar imágenes.
+`blood-lut-editor-1280x720.bmp` muestra el editor navegable con una ruta de
+ejemplo, no una LUT cargada ni una sesión de captura física.
 
 `cargo run -p xtask -- loc` mide líneas propias de producción Rust/Blood/Assembly
 en `crates/` y `blood/`, excluyendo pruebas, manifiestos, generados, terceros y

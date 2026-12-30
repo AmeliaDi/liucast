@@ -582,6 +582,8 @@ impl X11Backend {
     }
 
     pub(super) fn present(&mut self, snapshot: &UiSnapshot) -> Result<(), UiError> {
+        self.interaction
+            .set_design_lut_editing(snapshot.design_lut_editor.is_some());
         static PRESENT_LOGGED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         self.interaction.set_design_mode(

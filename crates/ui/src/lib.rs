@@ -257,8 +257,17 @@ pub enum UiCommand {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct LutEditorView {
+    pub node: u64,
+    pub path: String,
+    pub error: Option<String>,
+    pub loading: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct UiSnapshot {
     pub design_state: Option<[u32; 8]>,
+    pub design_lut_editor: Option<LutEditorView>,
     pub workspace: liucast_ui_core::StudioWorkspace,
     pub target_os: String,
     pub target_arch: String,
@@ -378,6 +387,7 @@ impl UiSnapshot {
             .unwrap_or(profile.video.frame_rate.numerator);
         Self {
             design_state: None,
+            design_lut_editor: None,
             workspace: snapshot.workspace,
             target_os: std::env::consts::OS.into(),
             target_arch: std::env::consts::ARCH.into(),
@@ -652,6 +662,7 @@ impl UiModel {
     pub fn snapshot(&self, target_os: &str, target_arch: &str) -> UiSnapshot {
         UiSnapshot {
             design_state: None,
+            design_lut_editor: None,
             workspace: liucast_ui_core::StudioWorkspace::default(),
             target_os: target_os.into(),
             target_arch: target_arch.into(),

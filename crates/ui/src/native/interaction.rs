@@ -125,6 +125,7 @@ fn clamp_window(hitmap: &HitMap, x: i32, y: i32) -> (i32, i32) {
 
 pub(crate) struct Interaction {
     design_mode: bool,
+    design_lut_editing: bool,
     design_size: [u32; 2],
     pointer: Option<PointerAction>,
     recording: bool,
@@ -142,6 +143,7 @@ impl Interaction {
     pub(crate) fn new() -> Self {
         Self {
             design_mode: false,
+            design_lut_editing: false,
             design_size: [1280, 720],
             pointer: None,
             recording: false,
@@ -165,6 +167,10 @@ impl Interaction {
     pub(crate) fn set_design_mode(&mut self, enabled: bool, size: [u32; 2]) {
         self.design_mode = enabled;
         self.design_size = size;
+    }
+
+    pub(crate) fn set_design_lut_editing(&mut self, editing: bool) {
+        self.design_lut_editing = editing;
     }
 
     pub(crate) fn sync(
@@ -685,6 +691,28 @@ impl Interaction {
 
     pub(crate) fn key_with(&mut self, key: Key, mods: Modifiers, out: &mut VecDeque<UiEvent>) {
         if self.design_mode {
+            if self.design_lut_editing {
+                match key {
+                    Key::Char(ch) if !mods.ctrl && !mods.alt => {
+                        out.push_back(UiEvent::InspectorChar(ch))
+                    }
+                    Key::Digit1 if !mods.ctrl && !mods.alt => {
+                        out.push_back(UiEvent::InspectorChar('1'))
+                    }
+                    Key::Digit2 if !mods.ctrl && !mods.alt => {
+                        out.push_back(UiEvent::InspectorChar('2'))
+                    }
+                    Key::Backspace => out.push_back(UiEvent::InspectorBackspace),
+                    Key::Enter | Key::Escape => out.push_back(UiEvent::DesignAction {
+                        action: if key == Key::Enter { 96 } else { 24 },
+                        x: 0,
+                        y: 0,
+                        size: self.design_size,
+                    }),
+                    _ => {}
+                }
+                return;
+            }
             if mods.ctrl {
                 let action = match key {
                     Key::Char('z' | 'Z') => Some(if mods.shift { 67 } else { 66 }),
@@ -901,6 +929,54 @@ fn widget_canvas_origin(hitmap: &HitMap, id: u64) -> Option<(f64, f64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blood_lut_keyboard_owns_text_and_suppresses_studio_shortcuts() {
+        let mut interaction = super::Interaction::new();
+        interaction.set_design_mode(true, [1280, 720]);
+        interaction.set_design_lut_editing(true);
+        let mut events = std::collections::VecDeque::new();
+        for (key, expected) in [
+            (super::Key::Char('b'), crate::UiEvent::InspectorChar('b')),
+            (super::Key::Digit1, crate::UiEvent::InspectorChar('1')),
+            (super::Key::Digit2, crate::UiEvent::InspectorChar('2')),
+            (super::Key::Backspace, crate::UiEvent::InspectorBackspace),
+        ] {
+            interaction.key(key, &mut events);
+            assert_eq!(events.pop_front(), Some(expected));
+        }
+        for key in [
+            super::Key::Char('z'),
+            super::Key::Digit1,
+            super::Key::Digit2,
+        ] {
+            for mods in [
+                super::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+                super::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            ] {
+                interaction.key_with(key, mods, &mut events);
+                assert!(events.is_empty());
+            }
+        }
+        for (key, action) in [(super::Key::Enter, 96), (super::Key::Escape, 24)] {
+            interaction.key(key, &mut events);
+            assert_eq!(
+                events.pop_front(),
+                Some(crate::UiEvent::DesignAction {
+                    action,
+                    x: 0,
+                    y: 0,
+                    size: [1280, 720],
+                })
+            );
+        }
+    }
+
     use super::*;
     use liucast_graph::{NodeKind, WidgetNodeKind};
     use liucast_ui_core::{LeftTab, PaletteCategory, UiCore, UiCoreEvent, UiModuleKind};

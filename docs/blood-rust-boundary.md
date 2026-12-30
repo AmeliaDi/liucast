@@ -44,7 +44,7 @@ antes de escribir. Los buffers pertenecen a Rust y sólo duran la llamada.
 El renderer usa estas reglas reales; si Blood no está disponible, muestra y
 registra explícitamente el fallback Rust. No se trasladan frames ni audio.
 
-### Diseño independiente: mensajes v2/v3 sobre la misma exportación
+### Diseño independiente: mensajes v2/v3/v4 sobre la misma exportación
 
 La UI nueva usa `blood/core/design.blood`, sin reutilizar el layout legacy.
 Se mantiene la exportación `liucast_blood_studio_layout_v1` para no cambiar
@@ -58,6 +58,13 @@ los símbolos de la DLL. La versión del **mensaje** identifica cada ruta:
   conexiones. Cada conexión son cinco palabras: índices de nodo origen/destino,
   puertos y tipo. Las etiquetas tienen hasta 512 caracteres; se valida tamaño,
   selección, número de conexiones y límites antes de escribir la respuesta.
+- v4: conserva el prefijo y los puertos de v3; incluye trece etiquetas en vez
+  de diez. Las tres nuevas son la ruta editable (cola visible), el error/estado
+  de validación y los parámetros LUT reales. Los bits 11/12 de capacidades
+  indican selección LUT/validación en curso. La lista de conexiones sigue a
+  las trece etiquetas. Blood dibuja el modal y bloquea los clics de fondo;
+  durante validación solo permite cancelar. Los mensajes truncados se rechazan
+  sin escribir la respuesta. La ruta no contiene credenciales.
 
 La respuesta conserva `[2, longitud_total, estado_local[8], comandos...]`.
 Cada comando tiene ocho palabras: tipo, x, y, ancho, alto, color, acción/bus y
@@ -73,6 +80,14 @@ local. Los eventos de emisión están bloqueados en este adaptador. El bucle
 nativo reutiliza los workers existentes; headless renderiza el snapshot sin
 arrancar captura ni salidas. El fallo de Blood en la UI nueva es explícito,
 no una sustitución silenciosa por el diseño viejo.
+
+`crates/app/src/lut_editor.rs` mantiene el borrador fuera del grafo y valida
+archivos `.cube` con el parser de vídeo existente en un worker acotado a un
+trabajo y 16 MiB de entrada. Cancelar descarta el resultado, no interrumpe una
+lectura del sistema operativo. Solo un resultado vigente puede publicar la
+ruta mediante `UiCore::set_lut_file`; el archivo se vuelve a leer al construir
+el pipeline. Intensidad/tetraedral/orden/espacios reutilizan los eventos del
+inspector y cambian PREVIEW inmediatamente. Comparación A/B no genera acción.
 
 ## Sonda actual
 

@@ -59,7 +59,19 @@ pub(super) fn render_live(
         | (u32::from(node_start + 6 < snapshot.graph.nodes.len()) << 7)
         | (u32::from(node_start > 0) << 8)
         | (u32::from(scene_start + 2 < snapshot.scenes.len()) << 9)
-        | (u32::from(scene_start > 0) << 10);
+        | (u32::from(scene_start > 0) << 10)
+        | (u32::from(
+            snapshot
+                .node_inspector
+                .as_ref()
+                .is_some_and(|inspector| inspector.kind == NodeKind::Filter(FilterKind::Lut)),
+        ) << 11)
+        | (u32::from(
+            snapshot
+                .design_lut_editor
+                .as_ref()
+                .is_some_and(|editor| editor.loading),
+        ) << 12);
     let mut payload = vec![
         flags,
         snapshot.graph.nodes.len().saturating_sub(node_start).min(6) as u32,
@@ -142,6 +154,38 @@ pub(super) fn render_live(
         },
         telemetry_line(snapshot)
     ));
+    if let Some(editor) = &snapshot.design_lut_editor {
+        let count = editor.path.chars().count();
+        let tail: String = editor.path.chars().skip(count.saturating_sub(76)).collect();
+        labels.push(format!("{}{}_", if count > 76 { "..." } else { "" }, tail));
+        labels.push(editor.error.clone().unwrap_or_else(|| {
+            if editor.loading {
+                "VALIDANDO .cube FUERA DEL HILO UI".into()
+            } else {
+                "ENTER valida el archivo; QUITAR desactiva esta LUT.".into()
+            }
+        }));
+        labels.push(
+            snapshot
+                .node_inspector
+                .as_ref()
+                .filter(|inspector| inspector.node == editor.node)
+                .map_or_else(
+                    || "NODO LUT NO ENCONTRADO".to_string(),
+                    |inspector| {
+                        let p = &inspector.params;
+                        format!(
+                            "INT {}% | TETRA {} | {} | {} > {} | A/B --",
+                            p.lut_intensity,
+                            if p.lut_tetrahedral { "SI" } else { "NO" },
+                            lut_order_label(p.lut_order),
+                            lut_space_label(p.lut_space_in),
+                            lut_space_label(p.lut_space_out)
+                        )
+                    },
+                ),
+        );
+    }
     for label in labels {
         let ascii: Vec<u32> = label
             .chars()
@@ -185,8 +229,12 @@ pub(super) fn render_live(
     }
     payload.push((edges.len() / 5) as u32);
     payload.extend(edges);
-    let reply = liucast_blood::studio_design_live(width as u32, height as u32, state, &payload)
-        .map_err(|error| UiError::Native(error.to_string()))?;
+    let reply = if snapshot.design_lut_editor.is_some() {
+        liucast_blood::studio_design_editor(width as u32, height as u32, state, &payload)
+    } else {
+        liucast_blood::studio_design_live(width as u32, height as u32, state, &payload)
+    }
+    .map_err(|error| UiError::Native(error.to_string()))?;
     render_commands(&reply, width, height, Some(snapshot))
 }
 
@@ -580,8 +628,15 @@ mod tests {
             ),
             ("blood-inicio-1280x720", 1280, 720, initial_state()),
             ("blood-motor-1280x720", 1280, 720, base),
+            ("blood-lut-editor-1280x720", 1280, 720, {
+                let mut state = base;
+                state[4] = 3;
+                state
+            }),
         ] {
-            let ui = if name == "blood-motor-1280x720" {
+            let ui = if name == "blood-lut-editor-1280x720" {
+                render_live(&lut_editor_snapshot(), state, w, h).unwrap()
+            } else if name == "blood-motor-1280x720" {
                 render_live(&UiSnapshot::from_core(&UiCore::default()), state, w, h).unwrap()
             } else {
                 render(state, w, h).unwrap()
@@ -604,10 +659,60 @@ mod tests {
                     bytes[i..i + 3].copy_from_slice(&p[..3]);
                 }
             }
+
             std::fs::write(directory.join(format!("{name}.bmp")), bytes).unwrap();
         }
     }
 
+    fn lut_editor_snapshot() -> UiSnapshot {
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::PaletteAdd(NodeKind::Filter(FilterKind::Lut)))
+            .unwrap();
+        let mut snapshot = UiSnapshot::from_core(&core);
+        snapshot.design_lut_editor = Some(crate::LutEditorView {
+            node: snapshot.selected_node.unwrap(),
+            path: "grado.cube".into(),
+            error: None,
+            loading: false,
+        });
+        snapshot
+    }
+
+    #[test]
+    fn live_lut_popup_geometry_actions_and_busy_barrier() {
+        let mut snapshot = lut_editor_snapshot();
+        let mut state = transition(initial_state(), 24, 0, 0).unwrap();
+        state[4] = 3;
+        for (w, h) in [(1280, 720), (1920, 1080)] {
+            let ui = render_live(&snapshot, state, w, h).unwrap();
+            for action in [24, 96, 97, 98, 99, 200, 202, 203, 204] {
+                let region = ui
+                    .hitmap
+                    .regions
+                    .iter()
+                    .find(|r| r.hit == UiHit::Design(action))
+                    .unwrap();
+                assert!(region.rect.x >= 0.0 && region.rect.y >= 0.0);
+                assert!(region.rect.x + region.rect.width <= w as f64);
+                assert!(region.rect.y + region.rect.height <= h as f64);
+                assert_eq!(
+                    ui.hitmap
+                        .hit(region.rect.x as i32 + 10, region.rect.y as i32 + 10),
+                    Some(UiHit::Design(action))
+                );
+            }
+            assert!(ui
+                .hitmap
+                .regions
+                .iter()
+                .all(|r| matches!(r.hit, UiHit::Design(24 | 96..=99 | 200 | 202..=204))));
+            assert_eq!(ui.hitmap.hit(20, 400), None);
+        }
+        snapshot.design_lut_editor.as_mut().unwrap().loading = true;
+        let ui = render_live(&snapshot, state, 1280, 720).unwrap();
+        assert!(!ui.hitmap.regions.is_empty());
+        assert!(ui.hitmap.regions.iter().all(|r| r.hit == UiHit::Design(24)));
+    }
     #[test]
     fn live_monitors_use_independent_engine_frames_without_chrome_or_copies() {
         let mut core = UiCore::default();

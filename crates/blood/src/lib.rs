@@ -470,7 +470,26 @@ pub fn studio_design_live(
     state: [u32; 8],
     payload: &[u32],
 ) -> Result<Vec<u32>, BloodError> {
-    let mut input = vec![3, width, height, 0];
+    studio_design_message(3, width, height, state, payload)
+}
+
+pub fn studio_design_editor(
+    width: u32,
+    height: u32,
+    state: [u32; 8],
+    payload: &[u32],
+) -> Result<Vec<u32>, BloodError> {
+    studio_design_message(4, width, height, state, payload)
+}
+
+fn studio_design_message(
+    version: u32,
+    width: u32,
+    height: u32,
+    state: [u32; 8],
+    payload: &[u32],
+) -> Result<Vec<u32>, BloodError> {
+    let mut input = vec![version, width, height, 0];
     input.extend_from_slice(&state);
     input.extend_from_slice(&[0; 4]);
     input.extend_from_slice(payload);

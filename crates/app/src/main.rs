@@ -1,5 +1,6 @@
 use std::env;
 mod blood_studio;
+mod lut_editor;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 #[cfg(target_os = "linux")]
@@ -3808,6 +3809,7 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
     let layout_path = ui_layout_path();
     load_ui_layout(&mut core, &layout_path);
     let mut design_state = blood_design.then(|| blood_studio::initial_state(&core));
+    let mut lut_editor = lut_editor::LutEditor::default();
     match probe_hardware(&ProbeOptions::default()) {
         Ok(profile) => {
             let verified = profile
@@ -3860,6 +3862,7 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
         if redraw || backend.wants_redraw() {
             let mut snapshot = UiSnapshot::from_core(&core);
             snapshot.design_state = design_state;
+            snapshot.design_lut_editor = lut_editor.view.clone();
             backend.present(&snapshot).map_err(|error| {
                 liucast_log::error!("app::ui", "present failed: {error}");
                 error.to_string()
@@ -3870,19 +3873,36 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
         let had_event = event.is_some();
         while let Some(next_event) = event {
             liucast_log::debug!("app::ui", "event: {next_event:?}");
-            if let (Some(state), UiEvent::DesignAction { action, x, y, size }) =
-                (&mut design_state, &next_event)
-            {
-                if let Err(error) = blood_studio::apply(
-                    &mut core,
-                    &mut recording,
-                    &layout_path,
-                    state,
-                    *action,
-                    [*x, *y],
-                    *size,
-                ) {
-                    core.set_status(format!("BLOOD: {error}"));
+            if let Some(state) = &mut design_state {
+                let result = match next_event {
+                    UiEvent::DesignAction { action, x, y, size } => {
+                        match lut_editor.action(&mut core, state, action) {
+                            Ok(true) => Ok(()),
+                            Ok(false) => blood_studio::apply(
+                                &mut core,
+                                &mut recording,
+                                &layout_path,
+                                state,
+                                action,
+                                [x, y],
+                                size,
+                            ),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    UiEvent::InspectorChar(ch) if lut_editor.view.is_some() => {
+                        lut_editor.character(ch)
+                    }
+                    UiEvent::InspectorBackspace if lut_editor.view.is_some() => {
+                        lut_editor.backspace()
+                    }
+                    event => {
+                        apply_ui_event(&mut core, &mut recording, &layout_path, event, &mut quit);
+                        Ok(())
+                    }
+                };
+                if let Err(error) = result {
+                    lut_editor.report(&mut core, format!("BLOOD: {error}"));
                 }
             } else {
                 apply_ui_event(
@@ -3902,6 +3922,9 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
             redraw = true;
         }
         if recording.poll(&mut core) {
+            redraw = true;
+        }
+        if lut_editor.poll(&mut core) {
             redraw = true;
         }
         if last_telemetry.elapsed() >= Duration::from_secs(1) {

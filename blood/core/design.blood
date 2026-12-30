@@ -46,19 +46,44 @@ priv fn horizontal(mut out: Vec<u32>, a: u32, b: u32, y: u32, color: u32) {
     box(mut out, if a < b { a } else { b }, y, if a < b { b - a + 1 } else { a - b + 1 }, 2, color, 0)
 }
 
+priv fn lut_popup(mut out: Vec<u32>, input: [u32], labels: [u32], width: u32, top: u32) {
+    let x = width / 2 - 280
+    let y = top + 4
+    let busy = input[16] & 4096 != 0
+    panel(mut out, x, y, 560, 260, 0x20374e, 0)
+    text(mut out, x + 20, y + 14, 520, 0x63efff, "LUT // PREVIEW / EDICION TRANSACCIONAL")
+    box(mut out, x + 20, y + 36, 520, 28, 0x050c18, 0)
+    live_text(mut out, input, labels[10], x + 28, y + 46, 500, 0xe2edf5)
+    live_text(mut out, input, labels[12], x + 20, y + 80, 520, 0x63efff)
+    control(mut out, x + 20, y + 102, 40, "-", if busy { 0 } else { 98 }, 0xe2edf5)
+    control(mut out, x + 68, y + 102, 40, "+", if busy { 0 } else { 99 }, 0xe2edf5)
+    control(mut out, x + 116, y + 102, 188, "TETRA / SI-NO", if busy { 0 } else { 200 }, 0xe2edf5)
+    control(mut out, x + 312, y + 102, 228, "COMPARAR A/B [--]", 0, 0xe2edf5)
+    control(mut out, x + 20, y + 136, 168, "ORDEN >", if busy { 0 } else { 202 }, 0xe2edf5)
+    control(mut out, x + 196, y + 136, 168, "ESPACIO IN >", if busy { 0 } else { 203 }, 0xe2edf5)
+    control(mut out, x + 372, y + 136, 168, "ESPACIO OUT >", if busy { 0 } else { 204 }, 0xe2edf5)
+    live_text(mut out, input, labels[11], x + 20, y + 178, 520, 0xffc66a)
+    control(mut out, x + 20, y + 210, 168, if busy { "VALIDANDO..." } else { "APLICAR / ENTER" }, if busy { 0 } else { 96 }, 0x63efff)
+    control(mut out, x + 196, y + 210, 168, "QUITAR LUT", if busy { 0 } else { 97 }, 0xff77be)
+    control(mut out, x + 372, y + 210, 168, "CANCELAR / ESC", 24, 0xe2edf5)
+    text(mut out, x + 20, y + 244, 520, 0xe2edf5, "ESCRIBE RUTA .cube. PROGRAM NO CAMBIA HASTA CUT.")
+}
+
 // v2, width, height, action, eight local UI state words, pointer x/y, reserved.
 // Reply: v2, word length, eight updated state words, drawing commands.
 pub fn render(input: [u32], mut output: [u32]) -> i32 {
     if input.len() < 16 || output.len() < 8192 { return 1 }
-    let live = input[0] == 3
-    if (!live && (input[0] != 2 || input.len() != 16)) || (live && input.len() < 47) { return 1 }
+    let editor = input[0] == 4
+    let live = input[0] == 3 || editor
+    if (!live && (input[0] != 2 || input.len() != 16)) || (live && input.len() < 47) || (editor && input.len() < 51) { return 1 }
     if input[1] < 960 || input[2] < 540 || input[1] > 3840 || input[2] > 2160 { return 2 }
-    let labels = Vec.filled<u32>(10, 0)
+    let labels = Vec.filled<u32>(13, 0)
     let edge_start: u32 = 0
     if live {
         if input[17] > 6 || input[18] > 2 || input[19] > input[17] || input[20] > input[18] { return 1 }
         let cursor: u32 = 37
-        for i in 0..10 {
+        let label_count: u32 = if editor { 13 } else { 10 }
+        for i in 0..label_count {
             if cursor >= input.len() || input[cursor] > 512 || cursor + 1 + input[cursor] > input.len() { return 1 }
             labels[i] = cursor
             cursor = cursor + 1 + input[cursor]
@@ -239,7 +264,7 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     text(mut out, rx + 16, top + 12, state[1] - 36, cyan, "INSPECTOR")
     if live && state[3] != 0 { live_text(mut out, input, labels[state[3] + 1], rx + 16, top + 40, state[1] - 36, ink) }
     else { text(mut out, rx + 16, top + 40, state[1] - 36, ink, if state[3] == 0 { "SELECCIONA UN NODO" } else if state[3] == 1 { "PANTALLA / VIDEO" } else if state[3] == 2 { "ESCALA / VIDEO" } else if state[3] == 3 { "LUT / COLOR" } else if state[3] == 4 { "TEXTO / CAPA" } else if state[3] == 5 { "MEZCLA / VIDEO" } else if state[3] == 6 { "SALIDA / VIDEO" } else { "MICROFONO / AUDIO" }) }
-    control(mut out, rx + 12, top + 68, state[1] - 28, "LUT / ARCHIVO / MEZCLA", 22, magenta)
+    control(mut out, rx + 12, top + 68, state[1] - 28, if live { if input[16] & 2048 != 0 { "LUT / ARCHIVO / MEZCLA" } else { "SELECCIONA NODO LUT" } } else { "LUT / ARCHIVO / MEZCLA" }, if live && input[16] & 2048 == 0 { 0 } else { 22 }, magenta)
     control(mut out, rx + 12, top + 100, state[1] - 28, if live { "BYPASS / MOTOR" } else { "BYPASS: PARTE 2" }, if live { if state[3] != 0 { 68 } else { 0 } } else { 65 }, amber)
     control(mut out, rx + 12, top + 144, state[1] - 28, "BRILLO", 40, cyan)
     control(mut out, rx + 12, top + 174, state[1] - 28, "SCANLINES", 41, cyan)
@@ -271,6 +296,9 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     if state[4] != 0 {
         box(mut out, 0, 0, width, height, 0, 0)
         out[out.len() - 8] = 4
+        if editor && state[4] == 3 {
+            lut_popup(mut out, input, labels, width, top)
+        } else {
         let px = width / 2 - 230
         let py = height / 2 - 110
         box(mut out, px, py, 460, 220, 0x20374e, 0)
@@ -287,6 +315,7 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
             }
         }
         control(mut out, px + 20, py + if state[4] == 6 { 184 } else { 168 }, 420, "VOLVER / ESC", 24, cyan)
+        }
     }
     if out.len() > output.len() { return 1 }
     out[1] = out.len().to_u32()
@@ -323,5 +352,14 @@ test "live metadata rejects truncated labels and invalid selected nodes before w
     output[0] = 99; input[37] = 512
     assert render(input, mut output) == 1 && output[0] == 99
     input[37] = 0; input[19] = 1
+    assert render(input, mut output) == 1 && output[0] == 99
+}
+
+test "LUT editor rejects truncated v4 labels without writes" {
+    let input = Vec.filled<u32>(51, 0)
+    let output = Vec.filled<u32>(8192, 99)
+    input[0] = 4; input[1] = 1280; input[2] = 720; input[8] = 3
+    assert render(input, mut output) == 0 && output[0] == 2
+    output[0] = 99; input[49] = 512
     assert render(input, mut output) == 1 && output[0] == 99
 }

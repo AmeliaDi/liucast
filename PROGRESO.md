@@ -660,3 +660,79 @@ configuración OAuth real (requiere aplicaciones de desarrollador registradas)
 y credenciales solo en almacén seguro, y RTMPS audiovisual contra servidor
 local antes de habilitar EMITIR. El proyecto sigue en curso sin nueva pausa de
 aprobación; los controles incompletos y las limitaciones se mantienen explícitos.
+
+## 13. Inspector LUT conectado en la UI Blood
+
+Incremento posterior a `eeca798`, en la misma rama local de respaldo; sin push,
+sin nuevas dependencias, sin abrir `.ok`, imágenes ni almacenes de secretos.
+`CLAUDE.md` sigue ausente en el proyecto y su directorio padre. Se revisaron
+HANDOFF, progreso, estado, historial y diff antes de continuar.
+
+### Hecho y probado
+
+- F4/botón LUT exige seleccionar un nodo LUT. Nuevo modal dibujado en Blood,
+  con teclado propio, ruta, errores, intensidad, tetraedral, orden, espacios
+  IN/OUT, APPLICAR, QUITAR y CANCELAR. El fondo no recibe clics y, durante
+  validación, solo queda habilitado cancelar. A/B continúa deshabilitado:
+  `lut_compare` no se consume en el pipeline, no se simula esa función.
+- Nuevo módulo Rust pequeño `lut_editor`: escribir no reinicia captura ni
+  modifica parámetros. Un único worker valida `.cube` regular UTF-8, hasta
+  16 MiB, con el parser real de vídeo. Rechaza `.ok`, enlaces simbólicos,
+  archivos inexistentes, extensión incorrecta, exceso de tamaño y errores
+  de formato. La ruta admite hasta 512 caracteres; Backspace respeta Unicode.
+- Resultado válido publica la ruta como una sola entrada de historial en
+  PREVIEW. Deshacer/rehacer conserva PROGRAM. Cancelar descarta resultados
+  tardíos; borrar el nodo antes de terminar impide publicarlos. Los ajustes
+  y QUITAR son inmediatos en PREVIEW, no se revierten al cerrar el modal.
+- Corrección acoplada: el primer ajuste del inspector ahora parte de los
+  parámetros publicados del grafo, sin restablecer una LUT existente a defaults.
+- Regresión con grafo conectado y plan compilado: editor -> parser ->
+  FilterChain transforma RGBA `[10,20,30,255]` en `[30,20,10,255]`; PROGRAM
+  queda intacto hasta CUT y después usa la misma LUT. Es procesamiento real
+  de un frame de prueba, no captura física ni una imagen analizada.
+- Geometría/clics del modal a 1280x720 y 1920x1080; foco de texto, Enter/Esc,
+  dígitos y bloqueo de atajos Ctrl/Alt; prueba Blood del mensaje v4 truncado.
+
+### Validación final de este incremento
+
+| Estado | Evidencia |
+|---|---|
+| Hecho y probado | `cargo run -p xtask -- verify` PASS: **643 Rust pasan, 0 fallan, 14 ignoradas**; fmt, Clippy estricto y self-test PASS |
+| Hecho y probado | Blood check/test/lint PASS: **11 pruebas compartidas**, 0 fallos/observaciones; no se borraron ni relajaron pruebas |
+| Hecho y probado | `cargo run -p xtask -- matrix` **4/4** check/Clippy; headless y exportador manual ejecutados explícitamente |
+| Hecho sin probar | Ventana nativa/DPI, selección de archivos físicos desde ella, captura/grabación de hardware y ejecución cruzada |
+| Pendiente | OAuth/llavero y stream keys, RTMPS audiovisual local, A/B, FUNDIDO, búsqueda/arrastre y paridad completa antes de retirar la UI antigua |
+
+La primera ejecución de gates detectó un test de geometría anidado por error
+y una aserción Linux compilada en Windows. Se corrigieron la ubicación del
+test y el alcance de esa aserción; la prueba de geometría ahora ejecuta un
+test registrado y los gates completos se repitieron hasta PASS.
+
+| Plataforma / arquitectura | Compilado/check | Probado en ejecución | Sin probar |
+|---|---|---|---|
+| Linux x64 | Debug nativo y Blood real; check/Clippy | Pruebas, self-test, headless y exportador | Ventana/captura/grabación física; release de este incremento |
+| Linux ARM64 | Check/Clippy de matrix; omite runtime Blood | No | Enlace y runtime |
+| Windows x64 | Check/Clippy de matrix; omite construir DLL Blood | No | Enlace/DLL y runtime |
+| Windows ARM64 | Check/Clippy de matrix; omite construir DLL Blood | No | Enlace/DLL y runtime |
+
+### Captura, límites y porcentaje
+
+`docs/capturas/blood-lut-editor-1280x720.bmp`: **2.764.854 bytes**, ruta de
+ejemplo en el modal del motor sin señal. Se guardó y comprobó solo por
+metadatos, sin abrirla. Las capturas anteriores se conservaron.
+
+`cargo run -p xtask -- loc`: Rust **69.353**, Blood **435**, Assembly **0**;
+Blood **0,623316 %** con las exclusiones de producción existentes. **50 %
+sigue incumplido**. No se añadieron líneas de relleno ni se afirma una
+migración del motor que no se ha realizado.
+
+Cancelar no mata el hilo: una lectura de filesystem lento puede seguir
+pendiente, pero no se acumulan workers ni se publica su resultado cancelado.
+La comprobación de enlaces previa no es una garantía contra carreras de
+filesystem. Validar no conserva bytes inmutables: si el archivo cambia o se
+borra, el pipeline lo relee y muestra su propio error. No se midió rendimiento
+release/dual 1080p30 en este incremento; las cifras anteriores son históricas.
+
+Siguiente: conexión OAuth real y almacén seguro sin secretos en la UI/ABI,
+registraciones de desarrollador documentadas y RTMPS audiovisual contra
+servidor local. Mantener EMITIR bloqueado hasta disponer de esa evidencia.

@@ -4,6 +4,7 @@ namespace liucast_blood_probe
 pub fn studio_layout(input: [u32], mut output: [u32]) -> i32 {
     if input.len() == 16 && input[0] == 2 { return liucast_design.render(input, mut output) }
     if input.len() >= 47 && input[0] == 3 { return liucast_design.render(input, mut output) }
+    if input.len() >= 51 && input[0] == 4 { return liucast_design.render(input, mut output) }
     liucast_studio.geometry(input, mut output)
 }
 

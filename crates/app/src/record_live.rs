@@ -5466,6 +5466,72 @@ mod tests {
     }
 
     #[test]
+    fn blood_lut_editor_drives_compiled_preview_and_cut_filter_chain() {
+        use liucast_ui_core::{UiCore, UiCoreEvent};
+        let path = temporary_cube(&channel_swap_cube_3d());
+        let mut core = UiCore::default();
+        let original_program = core.snapshot().workspace.program_graph;
+        core.apply(UiCoreEvent::PaletteAdd(NodeKind::Filter(FilterKind::Lut)))
+            .unwrap();
+        let node = core.snapshot().selected_node.unwrap();
+        core.apply(UiCoreEvent::DisconnectPort {
+            node: 4,
+            port: 0,
+            out: false,
+        })
+        .unwrap();
+        for (source, target) in [(1, node), (node, 4)] {
+            core.apply(UiCoreEvent::BeginLink {
+                node: source,
+                port: 0,
+                out: true,
+            })
+            .unwrap();
+            core.apply(UiCoreEvent::CompleteLink {
+                node: target,
+                port: 0,
+                out: false,
+            })
+            .unwrap();
+        }
+        let mut editor = crate::lut_editor::LutEditor::default();
+        editor.open(&core).unwrap();
+        for ch in path.to_str().unwrap().chars() {
+            editor.character(ch).unwrap();
+        }
+        editor.validate().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while editor.view.as_ref().unwrap().loading {
+            assert!(std::time::Instant::now() < deadline);
+            editor.poll(&mut core);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(editor.view.as_ref().unwrap().error.is_none());
+        assert_eq!(core.snapshot().workspace.program_graph, original_program);
+        let graph = core.snapshot().graph;
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        assert!(plan.active_order.contains(&node));
+        let options = parse_args(&["--dither", "no", "--noise", "no"]).unwrap();
+        let mut chain = FilterChain::build(&options, &graph, &plan.active_order, true).unwrap();
+        let mut frame = preview_frame(2, 2, PixelFormat::Rgba8, [10, 20, 30, 255]);
+        chain.apply(&mut frame).unwrap();
+        assert_eq!(&frame.data[..4], &[30, 20, 10, 255]);
+        core.apply(UiCoreEvent::StudioCut).unwrap();
+        let program = core.snapshot().workspace.program_graph;
+        assert_eq!(program, graph);
+        let plan = program
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        let mut chain = FilterChain::build(&options, &program, &plan.active_order, true).unwrap();
+        let mut frame = preview_frame(2, 2, PixelFormat::Rgba8, [10, 20, 30, 255]);
+        chain.apply(&mut frame).unwrap();
+        assert_eq!(&frame.data[..4], &[30, 20, 10, 255]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn primary_recording_health_accepts_clean_stats_and_rejects_any_drop() {
         use liucast_stream::DropCounters;
 
