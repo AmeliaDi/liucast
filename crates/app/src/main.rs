@@ -228,6 +228,10 @@ Usage:\n\
                                  bitrate). --headless --duration-ms runs a
                                  stability loop publishing mock events and
                                  sampling RSS without opening a window
+  liucast ui --blood-design [--headless] [--duration-ms N]
+                                 Independent Blood mockup; no media, network or
+                                 secrets. F1 setup, F2 login, F3 keys, F4 LUT,
+                                 Tab catalog, +/- zoom, h/l pan, Esc close
   liucast --version             Print version\n\
   liucast --help                Print this help\n\
 \n\
@@ -3361,6 +3365,9 @@ fn apply_ui_event(
         UiEvent::SetStudioSidebar { scenes, sources } => {
             apply_core_event(core, UiCoreEvent::SetStudioSidebar { scenes, sources })
         }
+        UiEvent::DesignAction { .. } => {
+            core.set_status("La maqueta independiente requiere ui --blood-design")
+        }
         UiEvent::ShowStudioSetup(open) => {
             apply_core_event(core, UiCoreEvent::ShowStudioSetup(open))
         }
@@ -3684,13 +3691,48 @@ fn run_headless_stability(core: &mut UiCore, duration_ms: u64, mock: bool) -> Re
     Ok(())
 }
 
+fn run_blood_design(headless: bool, duration_ms: u64) -> Result<(), String> {
+    let mut backend = if headless {
+        NativeBackend::headless()
+    } else {
+        NativeBackend::new().map_err(|error| error.to_string())?
+    };
+    let core = UiCore::default();
+    let mut state = liucast_ui::blood_design_initial_state();
+    let start = Instant::now();
+    loop {
+        let mut snapshot = UiSnapshot::from_core(&core);
+        snapshot.design_state = Some(state);
+        backend
+            .present(&snapshot)
+            .map_err(|error| error.to_string())?;
+        while let Some(event) = backend.poll_event().map_err(|error| error.to_string())? {
+            match event {
+                UiEvent::Quit => return Ok(()),
+                UiEvent::DesignAction { action, x, y, size } => {
+                    state = liucast_ui::blood_design_transition(state, action, x, y, size)
+                        .map_err(|error| error.to_string())?;
+                }
+                _ => return Err("unexpected engine event in independent Blood design".into()),
+            }
+        }
+        if headless && (duration_ms == 0 || start.elapsed() >= Duration::from_millis(duration_ms)) {
+            outln!("Blood design: local mockup rendered; no capture, OAuth, secrets or output sessions opened");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(33));
+    }
+}
+
 fn ui_command(arguments: &[String]) -> Result<(), String> {
+    let mut blood_design = false;
     let mut headless = false;
     let mut mock = false;
     let mut duration_ms: u64 = 0;
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
+            "--blood-design" => blood_design = true,
             "--headless" => headless = true,
             "--mock" => mock = true,
             "--duration-ms" => {
@@ -3711,6 +3753,12 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
     }
     if duration_ms > 0 && !headless {
         return Err("--duration-ms requires --headless".into());
+    }
+    if blood_design {
+        if mock {
+            return Err("--mock cannot be used with the isolated --blood-design UI".into());
+        }
+        return run_blood_design(headless, duration_ms);
     }
     let mut core = UiCore::default();
     if mock {
@@ -4086,6 +4134,19 @@ mod tests {
         }
         assert!(run(vec!["ui".into(), "--headless".into()]).is_ok());
         assert!(run(vec!["ui".into(), "--headless".into(), "--mock".into()]).is_ok());
+        assert!(run(vec![
+            "ui".into(),
+            "--blood-design".into(),
+            "--headless".into()
+        ])
+        .is_ok());
+        assert!(run(vec![
+            "ui".into(),
+            "--blood-design".into(),
+            "--headless".into(),
+            "--mock".into()
+        ])
+        .is_err());
         assert!(run(vec!["ui".into(), "--unknown".into()]).is_err());
         // Stability loop: mock events flow, RSS stays bounded and the flag
         // requires headless mode with an explicit value.

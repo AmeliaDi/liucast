@@ -85,6 +85,7 @@ pub(crate) struct Modifiers {
 }
 
 enum PointerAction {
+    DesignResize(u32),
     Panels {
         left: u16,
         right: u16,
@@ -123,6 +124,8 @@ fn clamp_window(hitmap: &HitMap, x: i32, y: i32) -> (i32, i32) {
 }
 
 pub(crate) struct Interaction {
+    design_mode: bool,
+    design_size: [u32; 2],
     pointer: Option<PointerAction>,
     recording: bool,
     streaming: bool,
@@ -138,6 +141,8 @@ pub(crate) struct Interaction {
 impl Interaction {
     pub(crate) fn new() -> Self {
         Self {
+            design_mode: false,
+            design_size: [1280, 720],
             pointer: None,
             recording: false,
             streaming: false,
@@ -157,6 +162,11 @@ impl Interaction {
 
     /// Updates the state mirrored from the latest snapshot (record/emit
     /// toggles, whether the `[CFG]` modal swallows input and the active view).
+    pub(crate) fn set_design_mode(&mut self, enabled: bool, size: [u32; 2]) {
+        self.design_mode = enabled;
+        self.design_size = size;
+    }
+
     pub(crate) fn sync(
         &mut self,
         recording: bool,
@@ -231,6 +241,18 @@ impl Interaction {
             return;
         }
         match hit {
+            UiHit::Design(action) => {
+                if (50..=52).contains(&action) {
+                    self.pointer = Some(PointerAction::DesignResize(action));
+                } else {
+                    out.push_back(UiEvent::DesignAction {
+                        action,
+                        x: x as u32,
+                        y: y as u32,
+                        size: self.design_size,
+                    });
+                }
+            }
             UiHit::StudioCut => out.push_back(UiEvent::StudioCut),
             UiHit::SourceNode(id) => out.push_back(UiEvent::SelectNode(id)),
             UiHit::Setup(open) => out.push_back(UiEvent::ShowStudioSetup(open)),
@@ -540,6 +562,16 @@ impl Interaction {
             return;
         };
         let (x, y) = clamp_window(hitmap, x, y);
+        if let PointerAction::DesignResize(action) = action {
+            out.push_back(UiEvent::DesignAction {
+                action: *action,
+                x: x as u32,
+                y: y as u32,
+                size: self.design_size,
+            });
+            self.redraw = true;
+            return;
+        }
         if let PointerAction::Panels {
             left,
             right,
@@ -625,7 +657,8 @@ impl Interaction {
             PointerAction::DragNode { .. }
             | PointerAction::DragNodes { .. }
             | PointerAction::Marquee
-            | PointerAction::Panels { .. } => {}
+            | PointerAction::Panels { .. }
+            | PointerAction::DesignResize(_) => {}
         }
         self.redraw = true;
     }
@@ -638,7 +671,8 @@ impl Interaction {
                 PointerAction::DragNode { .. }
                 | PointerAction::DragNodes { .. }
                 | PointerAction::Resize { .. }
-                | PointerAction::Panels { .. } => {}
+                | PointerAction::Panels { .. }
+                | PointerAction::DesignResize(_) => {}
             }
             self.redraw = true;
         }
@@ -650,6 +684,32 @@ impl Interaction {
     }
 
     pub(crate) fn key_with(&mut self, key: Key, mods: Modifiers, out: &mut VecDeque<UiEvent>) {
+        if self.design_mode {
+            let action = match key {
+                Key::Escape => Some(24),
+                Key::F1 => Some(23),
+                Key::F2 => Some(20),
+                Key::F3 => Some(21),
+                Key::F4 => Some(22),
+                Key::F5 => Some(3),
+                Key::F6 => Some(1),
+                Key::Tab => Some(31),
+                Key::Char('+') => Some(25),
+                Key::Char('-') => Some(26),
+                Key::Char('h') => Some(27),
+                Key::Char('l') => Some(28),
+                _ => None,
+            };
+            if let Some(action) = action {
+                out.push_back(UiEvent::DesignAction {
+                    action,
+                    x: 0,
+                    y: 0,
+                    size: self.design_size,
+                });
+            }
+            return;
+        }
         if mods.ctrl {
             if self.config_open
                 || self.scene_renaming

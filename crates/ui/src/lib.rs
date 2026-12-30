@@ -19,10 +19,14 @@ use liucast_ui_core::{
 use liucast_widget::{CanvasSpec, WidgetKind, WidgetLayout};
 
 mod native;
+pub use native::design::{
+    initial_state as blood_design_initial_state, transition as blood_design_transition,
+};
 pub use native::{NativeBackend, NativeBackendKind};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UiError {
+    Native(String),
     Unsupported(&'static str),
     InvalidState(&'static str),
 }
@@ -30,6 +34,7 @@ pub enum UiError {
 impl fmt::Display for UiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Native(message) => write!(f, "UI Blood: {message}"),
             Self::Unsupported(feature) => write!(f, "backend de UI no soportado: {feature}"),
             Self::InvalidState(message) => write!(f, "estado de UI invalido: {message}"),
         }
@@ -40,6 +45,12 @@ impl std::error::Error for UiError {}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiEvent {
+    DesignAction {
+        action: u32,
+        x: u32,
+        y: u32,
+        size: [u32; 2],
+    },
     StudioCut,
     StudioFade,
     UndoGraph,
@@ -247,6 +258,7 @@ pub enum UiCommand {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiSnapshot {
+    pub design_state: Option<[u32; 8]>,
     pub workspace: liucast_ui_core::StudioWorkspace,
     pub target_os: String,
     pub target_arch: String,
@@ -365,6 +377,7 @@ impl UiSnapshot {
             })
             .unwrap_or(profile.video.frame_rate.numerator);
         Self {
+            design_state: None,
             workspace: snapshot.workspace,
             target_os: std::env::consts::OS.into(),
             target_arch: std::env::consts::ARCH.into(),
@@ -535,6 +548,7 @@ impl UiModel {
             | UiEvent::SetStudioPanels { .. }
             | UiEvent::SetStudioSidebar { .. }
             | UiEvent::ShowStudioSetup(_)
+            | UiEvent::DesignAction { .. }
             | UiEvent::SelectCanvas(_)
             | UiEvent::ToggleDither
             | UiEvent::ToggleNoise
@@ -637,6 +651,7 @@ impl UiModel {
 
     pub fn snapshot(&self, target_os: &str, target_arch: &str) -> UiSnapshot {
         UiSnapshot {
+            design_state: None,
             workspace: liucast_ui_core::StudioWorkspace::default(),
             target_os: target_os.into(),
             target_arch: target_arch.into(),

@@ -3,7 +3,8 @@ use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 
 use super::interaction::{Interaction, Key, Modifiers};
 use super::{
-    render_ui_sized, HitMap, MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH, WIDE_HEIGHT, WIDE_WIDTH,
+    try_render_ui_sized, HitMap, MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH, WIDE_HEIGHT,
+    WIDE_WIDTH,
 };
 use crate::{UiError, UiEvent, UiSnapshot};
 
@@ -583,7 +584,11 @@ impl X11Backend {
     pub(super) fn present(&mut self, snapshot: &UiSnapshot) -> Result<(), UiError> {
         static PRESENT_LOGGED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
-        let rendered = render_ui_sized(snapshot, self.width, self.height);
+        self.interaction.set_design_mode(
+            snapshot.design_state.is_some(),
+            [self.width as u32, self.height as u32],
+        );
+        let rendered = try_render_ui_sized(snapshot, self.width, self.height)?;
         debug_assert_eq!(rendered.pixels.len(), self.width * self.height);
         if !PRESENT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             liucast_log::info!(

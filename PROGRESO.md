@@ -456,3 +456,104 @@ Siguiente parte: inspector coherente sin selección y asistente inicial con
 estados de disponibilidad reales, preservando acceso a configuración de
 salidas; después puente audiovisual RTMPS exclusivamente local. El proyecto
 global sigue **en curso**; esta entrega no declara finalizadas sus fases.
+
+## 11. Parte 1: estudio nuevo e independiente en Blood; pausa para aprobación
+
+2026-12-30. La petición nueva sustituye la continuación del diseño anterior:
+se creó una maqueta independiente, no otra disposición del estudio legacy.
+Leídos HANDOFF_OPT, PROGRESO, arquitectura, estado, diff e historial. CLAUDE.md
+no aparece en el proyecto ni en su directorio padre. No se abrió `.ok`, no se
+leyeron imágenes, no se imprimieron/guardaron secretos ni hubo emisión externa.
+
+### Respaldo local
+
+Antes del rediseño se preservó el trabajo anterior mediante el commit local
+**4913205**, `backup: preserve verified studio before independent Blood redesign`,
+en la rama nueva **backup/blood-redesign-20261230**. Revisión acotada de patrones
+de credenciales sin coincidencias; no es una auditoría exhaustiva de secretos.
+No hubo push ni eliminación de archivos del usuario.
+
+### Diseño desde cero y frontera con el motor
+
+- `blood/core/design.blood` define geometría, colores, textos, catálogo y
+  navegación mediante comandos propios; no invoca el layout del estudio viejo.
+  Rust valida/rasteriza los comandos y adapta entrada X11/Win32. La presentación
+  y el estado local son Blood; la infraestructura nativa/raster no se declara
+  migrada íntegramente a Blood.
+- Una pantalla con PREVIEW y PROGRAMA arriba, CORTAR/FUNDIDO entre ellos,
+  escenas/fuentes a la izquierda, nodos centrales, inspector derecho, mezclador
+  y GRABAR/EMITIR abajo, barra de estado. Fondo azul casi negro, cian/magenta/
+  ámbar, paneles recortados, rejilla, fuente bitmap del adaptador. Minimap con
+  representación de nodos, puertos coloreados, selección, zoom/desplazamiento.
+- Login Twitch/YouTube, stream keys, LUT y asistente tienen pantallas navegables.
+  No solicitan credenciales ni ejecutan OAuth. Los comandos de medios y edición
+  no conectados muestran `[--]`, `SIN MOTOR` o `PARTE 2`; al pulsar explican la
+  indisponibilidad. No se muestran métricas ni niveles de audio inventados.
+- Tres divisores ajustables y estado conservado durante la sesión; las acciones
+  usan las dimensiones reales de la ventana, no coordenadas fijas a 1280x720.
+  Los modales bloquean clics a los controles de fondo. Brillo/scanlines solo
+  alteran el editor: pruebas comparan ambos monitores sin cambios.
+- Atajos: F1 asistente, F2 login, F3 keys, F4 LUT, F5 aviso de grabación,
+  F6 aviso de corte, Tab catálogo, +/- zoom, h/l desplazamiento, Esc volver.
+- Arranque: `cargo run -p liucast-app -- ui --blood-design`. La ruta aislada no
+  inicia captura, preview del motor, red, almacén de secretos ni salidas. La UI
+  vieja sigue siendo `ui` sin flag y conserva sus funciones. `--mock` se rechaza
+  explícitamente en la nueva ruta.
+
+### Verificación final de esta parte
+
+| Estado | Evidencia |
+|---|---|
+| Hecho y probado | `cargo run -p xtask -- verify` PASS: **631 Rust pasan, 0 fallan, 13 ignoradas**; las 12 anteriores se conservan y se añade un exportador manual |
+| Hecho y probado | Blood check/test/lint PASS: 9 pruebas compartidas, incluidas dos nuevas del diseño; resultados cacheados cuando no cambió el código |
+| Hecho y probado | Cuatro pruebas nuevas de UI: textos y posiciones exactas, nodos dentro del editor, clics/atajos, zoom extremo, resize con dimensiones actuales, modales y aislamiento de vídeo |
+| Hecho y probado | Ruta real `ui --blood-design --headless` y regresión de CLI; exportador ejecutado explícitamente: 1 prueba PASS |
+| Hecho y probado | `cargo run -p xtask -- matrix`: **4/4 PASS**, check + Clippy con warnings como errores; `git diff --check` PASS |
+| Hecho sin probar | Estética de las capturas, interacción de ventana nativa, escalado/DPI/accesibilidad y fluidez medida |
+| Pendiente tras aprobación | Conectar fuentes, preview/program, nodos, historial/bypass, LUT/audio, grabación, OAuth/llavero y RTMPS local; persistencia de paneles entre ejecuciones y búsqueda textual |
+
+| Plataforma / arquitectura | Compilación comprobada ahora | Ejecutado ahora | Sin probar |
+|---|---|---|---|
+| Linux x64 | check/Clippy y binario debug con Blood real | pruebas host y maqueta headless | ventana/DPI, benchmark de la nueva UI |
+| Linux ARM64 | check/Clippy; matrix omite runtime Blood | no | enlace y ejecución del nuevo diseño con Blood real |
+| Windows x64 | check/Clippy; matrix omite construir DLL Blood | no | enlace/DLL y ejecución del nuevo diseño |
+| Windows ARM64 | check/Clippy; matrix omite construir DLL Blood | no | enlace/DLL y ejecución del nuevo diseño |
+
+Los releases de cuatro destinos citados antes son históricos: no se reenlazaron
+en esta parte ni se usan para afirmar ejecución de la maqueta cruzada.
+
+### Capturas: guardadas sin abrir
+
+BMP del framebuffer real de la maqueta, no capturas de pantalla del sistema.
+Solo se comprobó escritura y tamaño mediante metadatos. No se abrieron ni
+analizaron; la revisión visual corresponde al usuario.
+
+| Archivo en docs/capturas/ | Bytes |
+|---|---:|
+| blood-estudio-1280x720.bmp | 2.764.854 |
+| blood-estudio-1600x900.bmp | 4.320.054 |
+| blood-login-1280x720.bmp | 2.764.854 |
+| blood-lut-1280x720.bmp | 2.764.854 |
+| blood-inicio-1280x720.bmp | 2.764.854 |
+
+Regeneración manual:
+
+```bash
+cargo test -p liucast-ui export_blood_design_captures_without_opening -- --ignored
+```
+
+### Cuota Blood: medida, no cumplida
+
+Nuevo comando reproducible: `cargo run -p xtask -- loc`. Recorre exclusivamente
+`crates/` y `blood/`, excluye comentarios/líneas vacías, pruebas, manifiestos,
+generados, terceros, ejemplos y symlinks. No inspecciona `.ok`. Es un contador
+léxico, no AST; assembly inline pertenece a la línea Rust que lo contiene.
+Las cifras no son directamente comparables con scanners históricos distintos.
+
+Rust **68.529**, Blood **302**, Assembly en archivos propios separados **0**:
+Blood **0,438756 %**. El **50 % sigue pendiente**, sin relleno ni afirmación de
+cumplimiento. La migración modular y nuevas mediciones de rendimiento pertenecen
+a la Parte 3; no se iniciaron como sustituto del diseño prioritario.
+
+**Pausa solicitada al entregar la maqueta navegable.** Esperar aprobación del
+usuario antes de Parte 2. El producto global y las Partes 2/3 no están terminados.

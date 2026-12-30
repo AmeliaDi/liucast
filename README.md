@@ -203,6 +203,33 @@ Cambios por versión en [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Ejecutar
 
+### Maqueta independiente: nuevo estudio en Blood
+
+`cargo run -p liucast-app -- ui --blood-design` abre el nuevo diseño separado
+del motor. Su geometría, textos, catálogo de nodos, navegación y estados locales
+se calculan en `blood/core/design.blood`; Rust rasteriza los comandos y adapta
+la entrada X11/Win32. La UI anterior sigue disponible con `ui`, sin el flag.
+
+PREVIEW y PROGRAMA permanecen visibles; paneles ajustables mediante los tres
+divisores, zoom y desplazamiento, escenas/fuentes, inspector, mezclador y barra
+de estado. Atajos: F1 asistente, F2 login, F3 stream keys, F4 LUT, Tab catálogo,
+`+`/`-` zoom, `h`/`l` desplazamiento y Esc cerrar. Brillo y scanlines solo
+afectan al editor, nunca al vídeo. Los tamaños y clics se prueban sin analizar
+imágenes; las capturas para revisión humana están en `docs/capturas/blood-*.bmp`.
+
+**Es una maqueta, no una sesión de medios:** no captura, graba, emite, inicia
+OAuth ni pide/guarda secretos. Los controles no conectados muestran `[--]` o
+`PARTE 2` y explican su estado al pulsarlos. El catálogo permite seleccionar
+tipos; filtrado textual, edición real del grafo, historial, parámetros LUT,
+persistencia de paneles y conexión al motor quedan para después de aprobación.
+La prueba headless es `cargo run -p liucast-app -- ui --blood-design --headless`.
+No admite `--mock`, que pertenece a la interfaz anterior.
+
+`cargo run -p xtask -- loc` mide líneas propias de producción Rust/Blood/Assembly
+en `crates/` y `blood/`, excluyendo pruebas, manifiestos, generados, terceros y
+enlaces simbólicos. Es un contador léxico reproducible, no una certificación
+AST ni una afirmación de que se haya alcanzado el 50 % Blood.
+
 ```sh
 cd liucast
 cargo run -p liucast-app -- --help

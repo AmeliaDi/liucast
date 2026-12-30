@@ -19,6 +19,7 @@ mod win32;
 #[cfg(target_os = "linux")]
 mod x11;
 
+pub(crate) mod design;
 mod font;
 mod interaction;
 mod studio;
@@ -39,6 +40,18 @@ pub enum NativeBackendKind {
     X11,
     Win32,
     Headless,
+}
+
+fn try_render_ui_sized(
+    snapshot: &UiSnapshot,
+    width: usize,
+    height: usize,
+) -> Result<RenderedUi, UiError> {
+    if let Some(state) = snapshot.design_state {
+        design::render(state, width, height)
+    } else {
+        Ok(render_ui_sized(snapshot, width, height))
+    }
 }
 
 enum NativeInner {
@@ -135,6 +148,9 @@ impl UiBackend for NativeBackend {
     }
 
     fn present(&mut self, snapshot: &UiSnapshot) -> Result<(), UiError> {
+        if snapshot.design_state.is_some() && self.kind() == NativeBackendKind::Headless {
+            try_render_ui_sized(snapshot, WIDE_WIDTH, WIDE_HEIGHT)?;
+        }
         match &mut self.inner {
             #[cfg(target_os = "linux")]
             NativeInner::X11(backend) => backend.present(snapshot),
@@ -314,6 +330,7 @@ pub(crate) enum UiHit {
     Scene(u64),
     SourceNode(u64),
     Setup(bool),
+    Design(u32),
     SidebarPage {
         scenes: u16,
         sources: u16,

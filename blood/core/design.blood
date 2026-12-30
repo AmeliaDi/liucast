@@ -1,0 +1,212 @@
+namespace liucast_design
+
+priv fn bound(v: u32, low: u32, high: u32) -> u32 {
+    if v < low { low } else if v > high { high } else { v }
+}
+
+// Commands are eight words followed by ASCII text; kind 4 blocks background input.
+// No pixels or secrets cross
+// this boundary. Rust only rasterizes commands and forwards native input.
+priv fn box(mut out: Vec<u32>, x: u32, y: u32, w: u32, h: u32, color: u32, hit: u32) {
+    out.push(1); out.push(x); out.push(y); out.push(w); out.push(h)
+    out.push(color); out.push(hit); out.push(0)
+}
+
+priv fn text(mut out: Vec<u32>, x: u32, y: u32, width: u32, color: u32, value: str) {
+    out.push(2); out.push(x); out.push(y); out.push(width); out.push(9)
+    out.push(color); out.push(0); out.push(value.len().to_u32())
+    for i in 0..value.len() { out.push(value.byte(i).to_u32()) }
+}
+
+priv fn panel(mut out: Vec<u32>, x: u32, y: u32, w: u32, h: u32, color: u32, hit: u32) {
+    box(mut out, x, y, w, h, color, hit)
+    out[out.len() - 8] = 3
+}
+
+priv fn control(mut out: Vec<u32>, x: u32, y: u32, w: u32, value: str, hit: u32, color: u32) {
+    box(mut out, x, y, w, 24, 0x163149, hit)
+    text(mut out, x + 8, y + 8, w - 16, color, value)
+}
+
+// v2, width, height, action, eight local UI state words, pointer x/y, reserved.
+// Reply: v2, word length, eight updated state words, drawing commands.
+pub fn render(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 16 || output.len() < 8192 { return 1 }
+    if input[0] != 2 || input[1] < 960 || input[2] < 540 || input[1] > 3840 || input[2] > 2160 { return 2 }
+    let width = input[1]
+    let height = input[2]
+    let state = Vec.filled<u32>(8, 0)
+    for i in 0..8 { state[i] = input[i + 4] }
+    let action = input[3]
+    state[5] = bound(state[5], 50, 180)
+    state[6] = bound(state[6], 0, 400)
+    if action >= 10 && action <= 16 { state[3] = action - 9; state[4] = 0 }
+    if action >= 20 && action <= 23 { state[4] = action - 19 }
+    if action == 24 { state[4] = 0 }
+    if action == 25 { state[5] = state[5] + 10 }
+    if action == 26 { state[5] = if state[5] > 60 { state[5] - 10 } else { 50 } }
+    if action == 27 { state[6] = if state[6] >= 40 { state[6] - 40 } else { 0 } }
+    if action == 28 { state[6] = state[6] + 40 }
+    if action == 40 { state[7] = state[7] ^ 1 }
+    if action == 41 { state[7] = state[7] ^ 2 }
+    if action == 50 { state[0] = input[12] }
+    if action == 51 { state[1] = if input[12] < width { width - input[12] } else { 180 } }
+    if action == 52 { state[2] = input[13] }
+    if action == 1 || action == 2 || action == 3 || action == 4 || action == 60 || action == 61 || action == 65 { state[4] = 5 }
+    if action == 31 { state[4] = 6 }
+    if action == 29 { state[7] = state[7] & 3 }
+    if action == 30 { state[7] = state[7] | 4 }
+    state[0] = bound(state[0], 180, width / 4)
+    state[1] = bound(state[1], 200, width / 4)
+    state[2] = bound(state[2], 170, height / 3)
+    state[5] = bound(state[5], 50, 180)
+    state[6] = bound(state[6], 0, 400)
+    state[7] = state[7] & 7
+    let out = Vec.with_capacity<u32>(4096)
+    out.push(2); out.push(0)
+    for i in 0..8 { out.push(state[i]) }
+    let cyan: u32 = 0x63efff
+    let magenta: u32 = 0xff77be
+    let amber: u32 = 0xffc66a
+    let ink: u32 = 0xe2edf5
+    let top = 48 + state[2]
+    let bottom = height - 112
+    let gx = state[0] + 16
+    let gw = width - state[0] - state[1] - 32
+    let rx = width - state[1]
+    box(mut out, 0, 0, width, height, 0x050c18, 0)
+    text(mut out, 20, 16, 300, cyan, "LIUCAST // CONTROL ROOM")
+    text(mut out, 320, 16, 250, amber, "MAQUETA BLOOD / SIN MEDIOS")
+    control(mut out, width - 330, 7, 100, "LOGIN", 20, ink)
+    control(mut out, width - 220, 7, 100, "STREAM KEY", 21, ink)
+    control(mut out, width - 110, 7, 100, "ASISTENTE", 23, cyan)
+    let mw = (width - 152) / 2
+    for i in 0..2 {
+        let x = if i == 0 { 12 } else { width - mw - 12 }
+        box(mut out, x, 42, mw, state[2] - 6, 0x122336, 0)
+        text(mut out, x + 12, 52, mw - 24, if i == 0 { cyan } else { magenta }, if i == 0 { "PREVIEW / PREPARACION" } else { "PROGRAMA / SALIDA" })
+        box(mut out, x + 8, 72, mw - 16, state[2] - 46, 0x000000, 0)
+        text(mut out, x + 24, 100, mw - 48, ink, "SIN SENAL / CONEXION EN PARTE 2")
+    }
+    control(mut out, mw + 24, 88, 104, "CORTAR [--]", 1, cyan)
+    control(mut out, mw + 24, 122, 104, "FUNDIDO [--]", 2, magenta)
+    panel(mut out, 8, top, state[0] - 12, bottom - top - 8, 0x101e30, 0)
+    text(mut out, 20, top + 12, state[0] - 32, cyan, "ESCENAS")
+    control(mut out, 16, top + 32, state[0] - 28, "01 / ESTUDIO", 29, if state[7] & 4 == 0 { cyan } else { ink })
+    control(mut out, 16, top + 60, state[0] - 28, "02 / ENTREVISTA", 30, if state[7] & 4 != 0 { cyan } else { ink })
+    text(mut out, 20, top + 104, state[0] - 32, cyan, "FUENTES")
+    control(mut out, 16, top + 124, state[0] - 28, "PANTALLA", 10, ink)
+    control(mut out, 16, top + 152, state[0] - 28, "MICROFONO", 16, ink)
+    control(mut out, 16, top + 184, state[0] - 28, "+ FUENTE / NODO", 31, amber)
+    panel(mut out, gx, top, gw, bottom - top - 8, 0x0a1626, 0)
+    text(mut out, gx + 12, top + 12, gw - 24, cyan, "NODOS // PREVIEW")
+    control(mut out, gx + 12, top + 30, 112, "BUSCAR / +", 31, ink)
+    control(mut out, gx + 130, top + 30, 60, "UNDO --", 65, ink)
+    control(mut out, gx + 194, top + 30, 60, "REDO --", 65, ink)
+    control(mut out, gx + gw - 164, top + 30, 36, "-", 26, ink)
+    control(mut out, gx + gw - 124, top + 30, 36, "+", 25, ink)
+    control(mut out, gx + gw - 84, top + 30, 36, "<", 27, ink)
+    control(mut out, gx + gw - 44, top + 30, 36, ">", 28, ink)
+    let graph_y = top + 68
+    if state[7] & 1 != 0 { box(mut out, gx, top, gw, 2, cyan, 0) }
+    if state[7] & 2 != 0 {
+        for line in 0..((bottom - graph_y - 16) / 4) {
+            box(mut out, gx + 4, graph_y + line * 4, gw - 8, 1, 0x1b3144, 0)
+        }
+    }
+    for line in 0..((bottom - graph_y - 16) / 24) {
+        box(mut out, gx + 4, graph_y + line * 24, gw - 8, 1, 0x162538, 0)
+    }
+    let nw = bound(120 * state[5] / 100, 60, 150)
+    for col in 0..2 {
+        let start = gx + 14 + col.to_u32() * (gw - 28) / 3 + nw + state[6] / 4
+        let end = gx + 14 + (col.to_u32() + 1) * (gw - 28) / 3 + state[6] / 4
+        if end > start && end < gx + gw {
+            box(mut out, start, graph_y + 70, end - start, 2, cyan, 0)
+            if graph_y + 178 < bottom { box(mut out, start, graph_y + 176, end - start, 2, magenta, 0) }
+        }
+    }
+    for i in 0..6 {
+        let col = i % 3
+        let row = i / 3
+        let shift = state[6] / 4
+        let x = gx + 14 + col.to_u32() * (gw - 28) / 3 + shift
+        let y = graph_y + 28 + row.to_u32() * 106
+        if x + nw < gx + gw && y + 64 < bottom - 12 {
+            panel(mut out, x, y, nw, 64, if state[3] == i.to_u32() + 1 { 0x255467 } else { 0x183047 }, i.to_u32() + 10)
+            text(mut out, x + 8, y + 10, nw - 16, ink, if i == 0 { "PANTALLA" } else if i == 1 { "ESCALA" } else if i == 2 { "LUT" } else if i == 3 { "TEXTO" } else if i == 4 { "MEZCLA" } else { "SALIDA" })
+            box(mut out, x, y + 38, 6, 8, if i == 4 { amber } else { cyan }, 0)
+            box(mut out, x + nw - 6, y + 38, 6, 8, if i == 3 { magenta } else { cyan }, 0)
+            text(mut out, x + 10, y + 42, nw - 20, amber, "SIN MOTOR")
+        }
+    }
+    box(mut out, gx + gw - 112, bottom - 72, 100, 52, 0x183047, 28)
+    text(mut out, gx + gw - 104, bottom - 62, 84, cyan, "MINIMAPA")
+    for i in 0..6 {
+        box(mut out, gx + gw - 102 + (i % 3).to_u32() * 28, bottom - 46 + (i / 3).to_u32() * 12, 20, 7, if state[3] == i.to_u32() + 1 { cyan } else { 0x46617b }, 0)
+    }
+    panel(mut out, rx + 4, top, state[1] - 12, bottom - top - 8, 0x101e30, 0)
+    text(mut out, rx + 16, top + 12, state[1] - 36, cyan, "INSPECTOR")
+    text(mut out, rx + 16, top + 40, state[1] - 36, ink, if state[3] == 0 { "SELECCIONA UN NODO" } else if state[3] == 1 { "PANTALLA / VIDEO" } else if state[3] == 2 { "ESCALA / VIDEO" } else if state[3] == 3 { "LUT / COLOR" } else if state[3] == 4 { "TEXTO / CAPA" } else if state[3] == 5 { "MEZCLA / VIDEO" } else if state[3] == 6 { "SALIDA / VIDEO" } else { "MICROFONO / AUDIO" })
+    control(mut out, rx + 12, top + 68, state[1] - 28, "LUT / ARCHIVO / MEZCLA", 22, magenta)
+    control(mut out, rx + 12, top + 100, state[1] - 28, "BYPASS: PARTE 2", 65, amber)
+    control(mut out, rx + 12, top + 144, state[1] - 28, "BRILLO", 40, cyan)
+    control(mut out, rx + 12, top + 174, state[1] - 28, "SCANLINES", 41, cyan)
+    panel(mut out, 8, bottom, width - 16, 76, 0x101e30, 0)
+    text(mut out, 20, bottom + 12, 300, cyan, "MEZCLADOR / SIN AUDIO")
+    text(mut out, 20, bottom + 36, 500, ink, "MIC [--]     SISTEMA [--]     MASTER [--]")
+    for i in 0..3 {
+        box(mut out, 20 + i.to_u32() * 150, bottom + 56, 130, 6, 0x26384b, 0)
+    }
+    control(mut out, width - 264, bottom + 16, 116, "GRABAR [--]", 3, magenta)
+    control(mut out, width - 140, bottom + 16, 116, "EMITIR [--]", 4, cyan)
+    text(mut out, 16, height - 22, width - 32, ink, "EN ESPERA | TIEMPO -- | FPS -- | DROPS -- | BITRATE -- | CPU -- | DISCO --")
+    box(mut out, state[0], top, 6, bottom - top, cyan, 50)
+    box(mut out, rx - 6, top, 6, bottom - top, cyan, 51)
+    box(mut out, 8, top - 4, width - 16, 4, cyan, 52)
+    if state[4] != 0 {
+        box(mut out, 0, 0, width, height, 0, 0)
+        out[out.len() - 8] = 4
+        let px = width / 2 - 230
+        let py = height / 2 - 110
+        box(mut out, px, py, 460, 220, 0x20374e, 0)
+        text(mut out, px + 20, py + 20, 420, cyan, if state[4] == 1 { "LOGIN / CUENTAS" } else if state[4] == 2 { "STREAM KEYS / ALMACEN SEGURO" } else if state[4] == 3 { "LUT / CONFIGURACION" } else if state[4] == 4 { "ASISTENTE DE PRIMER USO" } else if state[4] == 6 { "BUSCAR Y AGREGAR NODO" } else { "FUNCION NO CONECTADA" })
+        text(mut out, px + 20, py + 52, 420, ink, if state[4] == 4 { "1 FUENTE > 2 PREVIEW > 3 CORTAR > 4 SALIDA" } else { "MAQUETA NAVEGABLE. CONEXION REAL EN PARTE 2." })
+        text(mut out, px + 20, py + 78, 420, amber, "NO SE PIDEN NI GUARDAN SECRETOS EN ESTA PARTE")
+        if state[4] == 1 {
+            control(mut out, px + 20, py + 108, 180, "TWITCH / OAUTH", 60, ink)
+            control(mut out, px + 216, py + 108, 220, "YOUTUBE / OAUTH", 61, ink)
+        }
+        if state[4] == 6 {
+            for i in 0..6 {
+                control(mut out, px + 20 + (i % 2).to_u32() * 214, py + 96 + (i / 2).to_u32() * 28, 206, if i == 0 { "PANTALLA" } else if i == 1 { "ESCALA" } else if i == 2 { "LUT" } else if i == 3 { "TEXTO" } else if i == 4 { "MEZCLA" } else { "SALIDA" }, i.to_u32() + 10, ink)
+            }
+        }
+        control(mut out, px + 20, py + if state[4] == 6 { 184 } else { 168 }, 420, "VOLVER / ESC", 24, cyan)
+    }
+    if out.len() > output.len() { return 1 }
+    out[1] = out.len().to_u32()
+    for i in 0..out.len() { output[i] = out[i] }
+    0
+}
+
+test "design rejects unsupported sizes and short buffers without writes" {
+    let input = Vec.filled<u32>(16, 0)
+    let output = Vec.filled<u32>(8192, 99)
+    input[0] = 2; input[1] = 1280; input[2] = 720
+    assert render(input, mut output) == 0
+    assert output[0] == 2 && output[1] > 500
+    input[1] = 0; output[0] = 99
+    assert render(input, mut output) == 2 && output[0] == 99
+}
+
+test "design navigation and resizing change only local UI state" {
+    let input = Vec.filled<u32>(16, 0)
+    let output = Vec.filled<u32>(8192, 0)
+    input[0] = 2; input[1] = 1280; input[2] = 720; input[3] = 20
+    assert render(input, mut output) == 0 && output[6] == 1
+    input[3] = 50; input[12] = 9999
+    assert render(input, mut output) == 0 && output[2] == 320
+    input[3] = 13
+    assert render(input, mut output) == 0 && output[5] == 4
+}

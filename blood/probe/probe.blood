@@ -2,6 +2,7 @@ namespace liucast_blood_probe
 
 @export("liucast_blood_studio_layout_v1")
 pub fn studio_layout(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() == 16 && input[0] == 2 { return liucast_design.render(input, mut output) }
     liucast_studio.geometry(input, mut output)
 }
 

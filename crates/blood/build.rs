@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-changed=../../blood/core/design.blood");
     println!("cargo:rustc-check-cfg=cfg(blood_stub)");
     println!("cargo:rustc-check-cfg=cfg(blood_skip_build)");
     println!("cargo:rerun-if-env-changed=BLOOD");

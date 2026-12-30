@@ -1,3 +1,4 @@
+mod loc;
 mod package;
 mod windows_dll;
 
@@ -25,6 +26,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         [command] if command == "verify" => verify(),
+        [command] if command == "loc" => loc::command(&workspace_root()),
         [command] if command == "matrix" => matrix(false),
         [command, option] if command == "matrix" && option == "--allow-missing" => matrix(true),
         [command, rest @ ..] if command == "package" => package::command(rest),
@@ -48,6 +50,7 @@ fn print_help() {
 \n\
 Usage:\n\
   cargo run -p xtask -- verify               Run all host checks\n\
+  cargo run -p xtask -- loc                  Measure production Rust/Blood/Assembly\n\
   cargo run -p xtask -- matrix               Check all four Rust targets\n\
   cargo run -p xtask -- matrix --allow-missing\n\
                                              Skip targets whose Rust std is absent\n\

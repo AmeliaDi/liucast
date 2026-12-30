@@ -447,6 +447,31 @@ pub struct StudioGeometry {
     pub top: i32,
 }
 
+pub fn studio_design(
+    width: u32,
+    height: u32,
+    state: [u32; 8],
+    action: u32,
+    x: u32,
+    y: u32,
+) -> Result<Vec<u32>, BloodError> {
+    let mut input = [0; 16];
+    input[..4].copy_from_slice(&[2, width, height, action]);
+    input[4..12].copy_from_slice(&state);
+    input[12] = x;
+    input[13] = y;
+    let mut output = vec![0; 8192];
+    global_runtime()?.studio_layout(&input, &mut output)?;
+    let length = output[1] as usize;
+    if output[0] != 2 || !(10..=output.len()).contains(&length) {
+        return Err(BloodError::Unavailable(
+            "invalid independent design reply".into(),
+        ));
+    }
+    output.truncate(length);
+    Ok(output)
+}
+
 pub fn studio_geometry(
     width: u32,
     height: u32,
