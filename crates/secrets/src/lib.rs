@@ -16,6 +16,9 @@ pub enum SecretKey {
     YouTubeOAuthRefreshToken,
     TikTokOAuthAccessToken,
     TikTokOAuthRefreshToken,
+    TwitchOAuthSession,
+    YouTubeOAuthSession,
+    TikTokOAuthSession,
 }
 
 impl SecretKey {
@@ -33,6 +36,9 @@ impl SecretKey {
             Self::YouTubeOAuthRefreshToken => "youtube-oauth-refresh-token",
             Self::TikTokOAuthAccessToken => "tiktok-oauth-access-token",
             Self::TikTokOAuthRefreshToken => "tiktok-oauth-refresh-token",
+            Self::TwitchOAuthSession => "twitch-oauth-session",
+            Self::YouTubeOAuthSession => "youtube-oauth-session",
+            Self::TikTokOAuthSession => "tiktok-oauth-session",
         }
     }
 }

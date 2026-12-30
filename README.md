@@ -239,15 +239,20 @@ PROGRAM conserva sus parámetros hasta CORTAR. Se rechazan enlaces simbólicos
 y rutas con `.ok`; errores de lectura/parseo aparecen en el editor. La validación
 no congela el archivo: el pipeline lo vuelve a leer y puede fallar si cambia.
 Comparación A/B sigue deshabilitada porque el pipeline no la implementa.
-EMITIR queda bloqueado hasta validar RTMPS audiovisual local. Login, stream keys,
+EMITIR queda bloqueado hasta validar RTMPS audiovisual local. Stream keys,
 escala independiente y búsqueda textual siguen
 sin conectarse: no hay logins simulados ni entrada de secretos. Sus controles
 muestran `[--]` o explican la indisponibilidad al pulsarlos.
 
-El modal LOGIN mantiene Twitch/YouTube deshabilitados hasta completar el flujo
-nativo. Los registros, permisos minimos y limites comprobados estan en
-[OAuth de escritorio](docs/oauth-setup.md). El retorno local ya es acotado y
-cancelable; eso no equivale a un login real ni a permisos para emitir.
+F2 abre LOGIN. Con `--twitch-client-id ID_PUBLICO` / `--youtube-client-id ID_PUBLICO`
+y `--blood-design` se habilita el proveedor configurado: navegador del sistema,
+PKCE, retorno local, canje y validacion de identidad antes de guardar una unica
+credencial del sistema. Esc descarta resultados pendientes; solo un intento
+a la vez. Sin Client ID queda deshabilitado. La integracion se probo con
+contratos locales, **no con cuentas, navegador ni llavero reales**. Renovacion
+periodica/desconexion y stream keys siguen pendientes; EMITIR bloqueado.
+Registros, permisos y dependencia opcional C de escritorio (GLib `gio` >=2.50
+en Linux; utilidad de sistema en Windows) en [OAuth de escritorio](docs/oauth-setup.md).
 
 `cargo run -p liucast-app -- ui --blood-design --headless` solo renderiza el
 snapshot del motor; no abre captura, grabación, red ni almacenes de secretos.
@@ -256,6 +261,8 @@ No admite `--mock`, que pertenece a la interfaz anterior. Las capturas antiguas
 el nuevo snapshot del motor sin señal, guardado sin analizar imágenes.
 `blood-lut-editor-1280x720.bmp` muestra el editor navegable con una ruta de
 ejemplo, no una LUT cargada ni una sesión de captura física.
+`blood-oauth-configurado-1280x720.bmp` muestra controles habilitados por flags
+de configuracion de prueba, no una cuenta conectada ni un login simulado.
 
 `cargo run -p xtask -- loc` mide líneas propias de producción Rust/Blood/Assembly
 en `crates/` y `blood/`, excluyendo pruebas, manifiestos, generados, terceros y

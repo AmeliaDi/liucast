@@ -71,7 +71,10 @@ pub(super) fn render_live(
                 .design_lut_editor
                 .as_ref()
                 .is_some_and(|editor| editor.loading),
-        ) << 12);
+        ) << 12)
+        | (u32::from(snapshot.design_oauth.twitch_ready) << 13)
+        | (u32::from(snapshot.design_oauth.youtube_ready) << 14)
+        | (u32::from(snapshot.design_oauth.busy) << 15);
     let mut payload = vec![
         flags,
         snapshot.graph.nodes.len().saturating_sub(node_start).min(6) as u32,
@@ -634,6 +637,12 @@ mod tests {
                 720,
                 transition(base, 20, 0, 0).unwrap(),
             ),
+            (
+                "blood-oauth-configurado-1280x720",
+                1280,
+                720,
+                transition(base, 20, 0, 0).unwrap(),
+            ),
             ("blood-lut-editor-1280x720", 1280, 720, {
                 let mut state = base;
                 state[4] = 3;
@@ -642,6 +651,15 @@ mod tests {
         ] {
             let ui = if name == "blood-lut-editor-1280x720" {
                 render_live(&lut_editor_snapshot(), state, w, h).unwrap()
+            } else if name == "blood-oauth-configurado-1280x720" {
+                let mut core = UiCore::default();
+                core.set_status(
+                    "OAuth: Client IDs configurados; autoriza en el navegador. EMITIR bloqueado.",
+                );
+                let mut snapshot = UiSnapshot::from_core(&core);
+                snapshot.design_oauth.twitch_ready = true;
+                snapshot.design_oauth.youtube_ready = true;
+                render_live(&snapshot, state, w, h).unwrap()
             } else if name == "blood-motor-1280x720" || name == "blood-oauth-pendiente-1280x720" {
                 render_live(&UiSnapshot::from_core(&UiCore::default()), state, w, h).unwrap()
             } else {
@@ -724,6 +742,33 @@ mod tests {
         let state = transition(initial_state(), 20, 0, 0).unwrap();
         let ui = render_live(&UiSnapshot::from_core(&UiCore::default()), state, 1280, 720).unwrap();
         assert!(!ui.hitmap.regions.is_empty());
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
+            .all(|region| region.hit == UiHit::Design(24)));
+        let mut snapshot = UiSnapshot::from_core(&UiCore::default());
+        snapshot.design_oauth.twitch_ready = true;
+        let ui = render_live(&snapshot, state, 1280, 720).unwrap();
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
+            .any(|region| region.hit == UiHit::Design(60)));
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
+            .all(|region| region.hit != UiHit::Design(61)));
+        snapshot.design_oauth.youtube_ready = true;
+        let ui = render_live(&snapshot, state, 1280, 720).unwrap();
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
+            .any(|region| region.hit == UiHit::Design(61)));
+        snapshot.design_oauth.busy = true;
+        let ui = render_live(&snapshot, state, 1280, 720).unwrap();
         assert!(ui
             .hitmap
             .regions

@@ -1,6 +1,7 @@
 use std::env;
 mod blood_studio;
 mod lut_editor;
+mod oauth_session;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 #[cfg(target_os = "linux")]
@@ -231,10 +232,13 @@ Usage:\n\
                                  stability loop publishing mock events and
                                  sampling RSS without opening a window
   liucast ui --blood-design [--headless] [--duration-ms N]
+                                 [--twitch-client-id PUBLIC_ID]
+                                 [--youtube-client-id PUBLIC_ID]
                                  Independent Blood design with engine-backed
                                  PREVIEW/PROGRAM, CUT, nodes and local recording.
                                  Headless does not open capture or network.
-                                 F1 setup, F2/F3/F4 unavailable-control details,
+                                 F1 setup, F2 OAuth (registered public client),
+                                 F3 key details, F4 LUT; emit stays disabled.
                                  Tab catalog, +/- zoom, h/l pan, b bypass,
                                  Ctrl+Z/Y history, Ctrl+S save, Esc close
   liucast --version             Print version\n\
@@ -3726,6 +3730,8 @@ fn run_blood_design_headless(duration_ms: u64) -> Result<(), String> {
 }
 
 fn ui_command(arguments: &[String]) -> Result<(), String> {
+    let mut twitch_client = None;
+    let mut youtube_client = None;
     let mut blood_design = false;
     let mut headless = false;
     let mut mock = false;
@@ -3736,6 +3742,19 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
             "--blood-design" => blood_design = true,
             "--headless" => headless = true,
             "--mock" => mock = true,
+            "--twitch-client-id" | "--youtube-client-id" => {
+                let option = &arguments[index];
+                let value = arguments
+                    .get(index + 1)
+                    .ok_or("OAuth: falta Client ID publico")?
+                    .clone();
+                if option == "--twitch-client-id" {
+                    twitch_client = Some(value);
+                } else {
+                    youtube_client = Some(value);
+                }
+                index += 1;
+            }
             "--duration-ms" => {
                 let value = arguments
                     .get(index + 1)
@@ -3758,6 +3777,10 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
     if blood_design && mock {
         return Err("--mock cannot be used with the --blood-design UI".into());
     }
+    if !blood_design && (twitch_client.is_some() || youtube_client.is_some()) {
+        return Err("OAuth: Client IDs nativos requieren --blood-design".into());
+    }
+    let mut oauth = oauth_session::NativeOAuth::new(twitch_client, youtube_client)?;
     let mut core = UiCore::default();
     if mock {
         core.apply(UiCoreEvent::SetMock(true))
@@ -3863,6 +3886,7 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
             let mut snapshot = UiSnapshot::from_core(&core);
             snapshot.design_state = design_state;
             snapshot.design_lut_editor = lut_editor.view.clone();
+            snapshot.design_oauth = oauth.view();
             backend.present(&snapshot).map_err(|error| {
                 liucast_log::error!("app::ui", "present failed: {error}");
                 error.to_string()
@@ -3876,17 +3900,24 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
             if let Some(state) = &mut design_state {
                 let result = match next_event {
                     UiEvent::DesignAction { action, x, y, size } => {
+                        if action == 24 {
+                            oauth.cancel();
+                        }
                         match lut_editor.action(&mut core, state, action) {
                             Ok(true) => Ok(()),
-                            Ok(false) => blood_studio::apply(
-                                &mut core,
-                                &mut recording,
-                                &layout_path,
-                                state,
-                                action,
-                                [x, y],
-                                size,
-                            ),
+                            Ok(false) => match oauth.action(&mut core, state, action) {
+                                Ok(true) => Ok(()),
+                                Err(error) => Err(error),
+                                Ok(false) => blood_studio::apply(
+                                    &mut core,
+                                    &mut recording,
+                                    &layout_path,
+                                    state,
+                                    action,
+                                    [x, y],
+                                    size,
+                                ),
+                            },
                             Err(error) => Err(error),
                         }
                     }
@@ -3925,6 +3956,9 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
             redraw = true;
         }
         if lut_editor.poll(&mut core) {
+            redraw = true;
+        }
+        if oauth.poll(&mut core) {
             redraw = true;
         }
         if last_telemetry.elapsed() >= Duration::from_secs(1) {

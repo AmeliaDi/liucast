@@ -89,6 +89,17 @@ ruta mediante `UiCore::set_lut_file`; el archivo se vuelve a leer al construir
 el pipeline. Intensidad/tetraedral/orden/espacios reutilizan los eventos del
 inspector y cambian PREVIEW inmediatamente. Comparación A/B no genera acción.
 
+`crates/app/src/oauth_session.rs` mantiene el intento nativo fuera de la UI.
+Solo tres booleanos de `OAuthView` cruzan como bits 13/14/15 en las capacidades
+v3/v4: Client ID Twitch configurado, YouTube configurado e intento pendiente.
+Los IDs, URI de retorno, state, verifier, codigo y tokens no cruzan esa frontera.
+Blood habilita acciones 60/61 solo si el proveedor esta configurado y no hay
+worker pendiente; 24 cancela/cierra. La etiqueta de estado es texto publico
+sanitizado, no una respuesta de proveedor ni el cuerpo de un error.
+Validacion de identidad reutiliza `liucast-auth`; la publicacion guarda una
+unica credencial de sistema solo si el resultado no fue cancelado. Headless
+no inicia el intento aunque se proporcionen IDs en la CLI.
+
 ## Sonda actual
 
 La sonda de Fase 0 ejercita las dos direcciones de llamada:

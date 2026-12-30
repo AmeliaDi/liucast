@@ -1,9 +1,10 @@
 # OAuth de escritorio: registros y estado real
 
 Fuentes oficiales consultadas el 30-12-2026. Esta guia describe los registros
-necesarios; **no afirma que el login nativo de LiuCast este conectado**.
-Los botones Twitch/YouTube de la UI Blood permanecen deshabilitados y explican
-que faltan el registro y el flujo nativo. No hay cuentas, tokens ni claves
+necesarios. **El intento nativo esta conectado y probado con contratos locales,
+no con cuentas reales de proveedores**. Los botones Twitch/YouTube de la UI
+Blood se habilitan solo al configurar su Client ID publico y si no hay otro
+intento pendiente. Sin registro siguen deshabilitados. No hay cuentas, tokens ni claves
 de ejemplo utilizables, ni login simulado.
 
 ## Twitch
@@ -14,17 +15,18 @@ de ejemplo utilizables, ni login simulado.
    y el flujo **Authorization Code con PKCE S256**. Twitch lo documenta para
    clientes publicos; en ese flujo no se incluye `client_secret`. No distribuir
    un secreto de cliente confidencial dentro del ejecutable.
-3. Registrar exactamente la URI de retorno que use el programa. Propuesta
-   para la futura integracion: `http://127.0.0.1:53682/callback`, coherente con
+3. Registrar exactamente `http://127.0.0.1:53682/callback`, coherente con
    el valor por defecto de la CLI existente. `LoopbackReceiver::bind_port`
    permite reservar ese puerto y falla explicitamente si ya esta ocupado;
-   todavia no hay un consumidor de login UI que lo configure.
-4. Pedir solo permisos usados. Para recuperar la clave de emision mediante
+   el intento nativo usa ese puerto.
+4. El login actual comprueba identidad con `/validate`, sin permisos de correo,
+   chat o emision; envia `scope=` vacio. Para recuperar la clave de emision mediante
    Get Stream Key: `channel:read:stream_key`. Para chat, un incremento distinto
    debera elegir los permisos de sus endpoints concretos; no pedir correo,
    moderacion ni edicion del canal por defecto.
-5. La futura sesion debe verificar `/validate` y mantener la comprobacion
-   exigida por Twitch; renovar/revocar tokens y limpiar la sesion al desconectar.
+5. El intento comprueba `/validate` antes de guardar: Client ID igual al
+   configurado, user_id presente y expires_in positivo. Sigue pendiente mantener
+   la comprobacion periodica exigida, renovar/revocar y desconectar desde la UI.
    Obtener una clave no autoriza a iniciar una emision.
 
 Referencias: [registro](https://dev.twitch.tv/docs/authentication/register-app/),
@@ -72,15 +74,54 @@ Referencias: [OAuth desktop/PKCE](https://developers.google.com/identity/protoco
   (Twitch) se conservan, y arrays malformados fallan explicitamente.
 - Almacenes existentes: kernel keyring Linux (no Secret Service persistente
   de escritorio) y Credential Manager Windows. En este incremento no se
-  leyeron ni escribieron almacenes reales; solo contratos en memoria anteriores.
+  leyeron ni escribieron almacenes reales en las pruebas; se usaron contratos
+  en memoria. El codigo nativo guarda solo tras validar y si no se cancelo.
+- `NativeOAuth` mantiene un unico worker. La captura/grabacion no necesita
+  esperar su callback o canje. Cancelar descarta resultados tardios sin escribir
+  credenciales; el worker retirado debe terminar antes de iniciar otro.
+- Access/refresh se guardan juntos en una unica credencial JSON del almacen
+  del sistema, no en un archivo. La lectura admite las claves separadas antiguas
+  solo si no hay nueva credencial; no se borran al guardar. Una nueva autorizacion
+  sin refresh no hereda el de otra cuenta; la renovacion conserva el refresh
+  previo si el proveedor no devuelve uno rotado.
 
-## Pendiente antes de habilitar LOGIN y EMITIR
+## Uso nativo y dependencia de escritorio
 
-Configuracion publica del Client ID/retorno, navegador del sistema, un unico
-worker por intento, cancelacion desde la UI, state/verifier privados fuera de
-snapshots/ABI/logs, token validation, renovacion/desconexion y publicacion
-atomica en el almacen seguro. Probar permisos denegados, puerto ocupado, TLS,
-fallo de almacen y cuentas de prueba autorizadas. No introducir tokens, stream
+Una vez registrados los clientes propios (los IDs son publicos, no secretos):
+
+```bash
+cargo run -p liucast-app -- ui --blood-design --twitch-client-id ID_PUBLICO --youtube-client-id ID_PUBLICO
+```
+
+F2 abre LOGIN; seleccionar proveedor abre el navegador del sistema y espera
+el retorno, con PKCE S256 y state privado. YouTube pide `youtube.readonly` y
+comprueba `channels.list?part=id&mine=true`; debe existir un canal. No solicita
+scopes de creacion de emisiones ni acceso offline en este incremento.
+
+- Linux x64/ARM64: utilidad opcional **gio** de GLib, escrita en C, version
+  minima **2.50**, licencia **LGPL-2.1-or-later**; invocada como `gio open` para
+  respetar el navegador predeterminado del escritorio. Host detectado: **2.90.3**,
+  sin ejecutar una apertura. No se usa un script shell ni un navegador embebido.
+  Ausencia/fallo se informa y no produce login. No es dependencia de grabacion.
+- Windows x64/ARM64: `rundll32.exe url.dll,FileProtocolHandler`, utilidad del
+  sistema Windows, bajo su licencia de sistema; sin paquete adicional.
+- Lanzador con salida descartada, sin tokens/verifier en argumentos, plazo de
+  10 s y limpieza de su proceso hijo especifico si no termina. No se instalaron
+  utilidades, bibliotecas ni crates externos.
+
+Esc cancela/cierra. Cancelar callback es inmediato por polling; cancelar durante
+el lanzador, DNS o una operacion TLS/canje no interrumpe esa operacion del OS:
+se descarta el resultado cuando acaba. La escritura de una sola credencial se
+hace al publicar el resultado en el hilo UI; su latencia nativa no se midio.
+Headless, incluso con Client IDs, no inicia browser/captura/red/almacen.
+
+## Pendiente para login validado en produccion y EMITIR
+
+Probar el flujo completo con un registro y cuenta autorizados, navegador real,
+TLS externo y almacen del OS. La UI aun no mantiene renovacion/validacion
+periodica ni ofrece desconexion/revocacion. Probar permisos denegados y puerto
+ocupado desde ventana nativa; en memoria ya se comprueban cancelacion, rechazo
+de validacion y fallo de guardado sin publicar exito. No introducir tokens, stream
 keys ni secrets en archivos de layout, capturas, comandos con argumentos,
 repositorio o mensajes de chat. No usar la CLI de canje con secretos en argv
 como sustituto del flujo nativo.

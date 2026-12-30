@@ -798,3 +798,86 @@ incumplido**, sin relleno ni afirmaciones de migracion. No hay dependencias nuev
 Siguiente incremento: orquestacion nativa de un intento OAuth y configuracion
 publica de proveedores, reutilizando estos contratos y sin secretos en UI/ABI.
 No habilitar LOGIN ni EMITIR por tener solo un contrato de retorno local.
+
+## 15. Intento OAuth conectado desde LOGIN
+
+Incremento posterior a `2d7e5de`, en la rama local existente. Se revisaron
+HANDOFF, progreso, estado e historial; `CLAUDE.md` sigue ausente en proyecto y
+padre. Sin push, sin abrir `.ok` ni capturas, sin credenciales reales, registros
+de aplicaciones, login externo o emisiones durante las pruebas.
+
+### Implementacion y evidencia
+
+- Nuevo modulo `crates/app/src/oauth_session.rs`: un solo worker para navegador,
+  PKCE, retorno local y canje/validacion. IDs publicos via
+  `ui --blood-design --twitch-client-id ID --youtube-client-id ID`; ausencia
+  deshabilita solo ese proveedor. No se aceptan secrets en esas opciones.
+- F2 abre cuentas. Blood habilita las acciones del proveedor configurado y las
+  bloquea mientras hay un intento pendiente. Esc cancela/cierra; resultados
+  cancelados no llegan al almacen y el worker debe terminar antes de otro.
+- Twitch Public sin client secret, scope vacio explicito, puerto 53682 y
+  `/validate` antes de guardar (Client ID, user_id y vigencia). YouTube Desktop
+  con puerto libre, `youtube.readonly` y consulta de canal propio antes de
+  guardar. No se piden permisos de emision, chat, correo o acceso offline.
+- Tres booleanos de configuracion/ocupacion llegan a Blood (bits 13/14/15),
+  no Client IDs, URL, state, verifier, codigo ni tokens. Estado publico
+  sanitizado; no se presenta un nombre de cuenta ficticio ni EN VIVO.
+- `liucast-auth` valida respuestas de identidad; reutiliza su parser y TLS,
+  sin introducir una dependencia de encoding en app ni otro parser.
+- Access/refresh se publican juntos en una sola credencial JSON del almacen
+  del sistema, no en archivos. La carga mantiene compatibilidad con claves
+  separadas existentes si no hay nueva credencial; guardar no las borra.
+  Nueva autorizacion sin refresh no mezcla el de otra cuenta. Renovar conserva
+  refresh previo cuando el proveedor no lo rota. Fallo de una escritura en
+  memoria conserva la pareja anterior y no imprime valores del backend.
+- Dependencia opcional solo para abrir navegador en Linux: `gio` de GLib
+  (C, >=2.50, LGPL-2.1-or-later, x64/ARM64), justificada/documentada; version
+  detectada 2.90.3, sin abrir navegador. Windows usa utilidad del sistema.
+  Lanzador con plazo de 10 s y limpieza de su hijo especifico. No se instalaron
+  paquetes ni se agregaron crates externos. La grabacion no requiere `gio`.
+
+| Estado | Evidencia |
+|---|---|
+| Hecho y probado | `verify` PASS: **657 Rust pasan, 0 fallan, 14 ignoradas**; fmt, Clippy estricto y self-test PASS |
+| Hecho y probado | Blood check/test/lint: **11 compartidas**, 0 fallos/observaciones |
+| Hecho y probado | Cinco pruebas nativas registradas: retorno TCP real con PKCE, rechazo de identidad, limite de un worker, cancelacion sin guardado y publicacion/fallos en memoria sin exito ficticio |
+| Hecho y probado | **21 auth tests**: compatibilidad/pareja de credenciales y renovacion sin rotacion; UI prueba habilitacion por proveedor y bloqueo ocupado |
+| Hecho y probado | `matrix` **4/4** check/Clippy; headless con IDs de fixture no inicia browser, OAuth, captura ni secretos; exportador manual ejecutado |
+| Hecho sin probar | Login con registros/cuentas reales, permisos/rechazos desde navegador, TLS externo, escritura del llavero del OS, ventana nativa y latencia de publicacion |
+| Pendiente | Configurar IDs desde un formulario/asistente, renovacion/validacion periodica, desconexion/revocacion y stream keys; RTMPS audiovisual local antes de habilitar EMITIR |
+
+El contrato nativo de pruebas inyecta el navegador y canje con fixtures
+identificados; el retorno usa TCP real. No demuestra acceso a Twitch/Google.
+Los tokens de fixture solo viven en memoria y nunca en capturas/archivos de
+configuracion. La ruta de produccion no tiene opcion de login simulado.
+Clippy detecto inicialmente pruebas anidadas; se corrigio su alcance y se
+ejecutaron explicitamente los cinco tests antes de repetir todos los gates.
+
+| Plataforma / arquitectura | Compilado/check | Probado | Sin probar |
+|---|---|---|---|
+| Linux x64 | Debug nativo/Blood real, check/Clippy | Contratos, self-test, headless/exportador | Navegador, cuenta y almacen reales; release |
+| Linux ARM64 | Check/Clippy de matrix; runtime Blood omitido | No | Enlace/runtime/login |
+| Windows x64 | Check/Clippy; construccion DLL Blood omitida | No | Enlace/DLL/runtime/login |
+| Windows ARM64 | Check/Clippy; construccion DLL Blood omitida | No | Enlace/DLL/runtime/login |
+
+### Captura, cuota y limites
+
+`docs/capturas/blood-oauth-configurado-1280x720.bmp`: **2.764.854 bytes**,
+controles activados mediante flags publicos de configuracion de prueba; no
+una cuenta conectada. Guardada y comprobada solo por metadatos, sin abrir.
+Capturas anteriores conservadas.
+
+`cargo run -p xtask -- loc`: Rust **69.912**, Blood **438**, Assembly **0**;
+Blood **0,622601 %**. **La cuota de 50 % sigue incumplida**, sin relleno.
+No se midio release, dual 1080p30 ni ausencia de fugas en este incremento.
+
+Cancelar no interrumpe un lanzador, DNS o canje TLS en curso: el resultado se
+descarta al acabar. La publicacion usa una escritura del almacen en el hilo
+UI; su latencia no fue medida. La credencial conjunta evita mezclar dos
+escrituras, pero solo se probo su fallo en memoria, no atomicidad del OS.
+No hay mantenimiento de sesion ni desconexion nativa todavia; guardar tokens
+validados no equivale a una sesion de producto terminada.
+
+Siguiente: configuracion/formulario y mantenimiento de sesion, stream keys
+en almacen seguro y RTMPS audiovisual local; mantener EMITIR bloqueado y la
+UI antigua disponible hasta paridad completa.

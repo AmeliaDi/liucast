@@ -264,10 +264,18 @@ pub struct LutEditorView {
     pub loading: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OAuthView {
+    pub twitch_ready: bool,
+    pub youtube_ready: bool,
+    pub busy: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiSnapshot {
     pub design_state: Option<[u32; 8]>,
     pub design_lut_editor: Option<LutEditorView>,
+    pub design_oauth: OAuthView,
     pub workspace: liucast_ui_core::StudioWorkspace,
     pub target_os: String,
     pub target_arch: String,
@@ -388,6 +396,7 @@ impl UiSnapshot {
         Self {
             design_state: None,
             design_lut_editor: None,
+            design_oauth: OAuthView::default(),
             workspace: snapshot.workspace,
             target_os: std::env::consts::OS.into(),
             target_arch: std::env::consts::ARCH.into(),
@@ -663,6 +672,7 @@ impl UiModel {
         UiSnapshot {
             design_state: None,
             design_lut_editor: None,
+            design_oauth: OAuthView::default(),
             workspace: liucast_ui_core::StudioWorkspace::default(),
             target_os: target_os.into(),
             target_arch: target_arch.into(),

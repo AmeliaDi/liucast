@@ -303,11 +303,14 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
         let py = height / 2 - 110
         box(mut out, px, py, 460, 220, 0x20374e, 0)
         text(mut out, px + 20, py + 20, 420, cyan, if state[4] == 1 { "LOGIN / CUENTAS" } else if state[4] == 2 { "STREAM KEYS / ALMACEN SEGURO" } else if state[4] == 3 { "LUT / CONFIGURACION" } else if state[4] == 4 { "ASISTENTE DE PRIMER USO" } else if state[4] == 6 { "BUSCAR Y AGREGAR NODO" } else { "FUNCION NO CONECTADA" })
-        text(mut out, px + 20, py + 52, 420, ink, if state[4] == 4 { "1 FUENTE > 2 PREVIEW > 3 CORTAR > 4 SALIDA" } else if live && state[4] == 1 { "OAUTH: REGISTRO Y FLUJO NATIVO PENDIENTES." } else if live && state[4] == 6 { "AGREGAR CAMBIA SOLO PREVIEW. PROGRAM SE CONSERVA." } else if live { "ESTE CONTROL AUN NO ESTA CONECTADO AL MOTOR." } else { "MAQUETA NAVEGABLE. CONEXION REAL EN PARTE 2." })
+        if live && state[4] == 1 { live_text(mut out, input, labels[8], px + 20, py + 52, 420, ink) }
+        else { text(mut out, px + 20, py + 52, 420, ink, if state[4] == 4 { "1 FUENTE > 2 PREVIEW > 3 CORTAR > 4 SALIDA" } else if live && state[4] == 6 { "AGREGAR CAMBIA SOLO PREVIEW. PROGRAM SE CONSERVA." } else if live { "ESTE CONTROL AUN NO ESTA CONECTADO AL MOTOR." } else { "MAQUETA NAVEGABLE. CONEXION REAL EN PARTE 2." }) }
         text(mut out, px + 20, py + 78, 420, amber, "NO SE PIDEN NI GUARDAN SECRETOS EN ESTA PARTE")
         if state[4] == 1 {
-            control(mut out, px + 20, py + 108, 180, if live { "TWITCH / OAUTH [--]" } else { "TWITCH / OAUTH" }, if live { 0 } else { 60 }, ink)
-            control(mut out, px + 216, py + 108, 220, if live { "YOUTUBE / OAUTH [--]" } else { "YOUTUBE / OAUTH" }, if live { 0 } else { 61 }, ink)
+            let twitch = !live || input[16] & 40960 == 8192
+            let youtube = !live || input[16] & 49152 == 16384
+            control(mut out, px + 20, py + 108, 180, if twitch { "TWITCH / OAUTH" } else { "TWITCH / OAUTH [--]" }, if twitch { 60 } else { 0 }, ink)
+            control(mut out, px + 216, py + 108, 220, if youtube { "YOUTUBE / OAUTH" } else { "YOUTUBE / OAUTH [--]" }, if youtube { 61 } else { 0 }, ink)
         }
         if state[4] == 6 {
             for i in 0..6 {

@@ -1,5 +1,7 @@
 use std::fmt;
 mod callback;
+mod native_identity;
+pub use native_identity::validate_native_identity;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum OAuthProvider {
@@ -181,7 +183,12 @@ impl<T: liucast_net::Transport> OAuthClient<T> {
 
     pub fn refresh(&mut self, refresh_token: &str) -> Result<OAuthTokens, AuthError> {
         let parameters = refresh_parameters(&self.config, refresh_token)?;
-        Self::token_request(&mut self.transport, &self.config, &parameters)
+        Self::token_request(&mut self.transport, &self.config, &parameters).map(|mut tokens| {
+            tokens
+                .refresh_token
+                .get_or_insert_with(|| refresh_token.to_string());
+            tokens
+        })
     }
 
     fn token_request(
@@ -229,7 +236,12 @@ impl SystemOAuthClient {
 
     pub fn refresh(&self, refresh_token: &str) -> Result<OAuthTokens, AuthError> {
         let parameters = refresh_parameters(&self.config, refresh_token)?;
-        self.token_request(&parameters)
+        self.token_request(&parameters).map(|mut tokens| {
+            tokens
+                .refresh_token
+                .get_or_insert_with(|| refresh_token.to_string());
+            tokens
+        })
     }
 
     fn token_request(&self, parameters: &[(&str, String)]) -> Result<OAuthTokens, AuthError> {
@@ -263,7 +275,7 @@ fn build_authorization_url(
         ("code_challenge".to_string(), challenge.to_string()),
         ("code_challenge_method".to_string(), "S256".to_string()),
     ];
-    if !config.scopes.is_empty() {
+    if !config.scopes.is_empty() || config.provider == OAuthProvider::Twitch {
         parameters.push(("scope".into(), config.scopes.join(" ")));
     }
     parameters.extend(config.extra_authorization_params.clone());
@@ -444,6 +456,7 @@ pub struct OAuthTokenStore<S> {
     service: String,
     access_key: liucast_secrets::SecretKey,
     refresh_key: liucast_secrets::SecretKey,
+    session_key: liucast_secrets::SecretKey,
 }
 
 impl<S: liucast_secrets::SecretStore> OAuthTokenStore<S> {
@@ -467,6 +480,11 @@ impl<S: liucast_secrets::SecretStore> OAuthTokenStore<S> {
             service: format!("org.liucast.oauth.{}", provider.name()),
             access_key,
             refresh_key,
+            session_key: match provider {
+                OAuthProvider::Twitch => liucast_secrets::SecretKey::TwitchOAuthSession,
+                OAuthProvider::YouTube => liucast_secrets::SecretKey::YouTubeOAuthSession,
+                OAuthProvider::TikTok => liucast_secrets::SecretKey::TikTokOAuthSession,
+            },
         }
     }
 
@@ -475,18 +493,34 @@ impl<S: liucast_secrets::SecretStore> OAuthTokenStore<S> {
     }
 
     pub fn save(&self, tokens: &OAuthTokens) -> Result<(), AuthError> {
-        self.store
-            .set(self.access_key, &tokens.access_token)
-            .map_err(|error| AuthError::InvalidConfig(error.to_string()))?;
+        use liucast_encoding::JsonValue;
+        let mut fields = vec![(
+            "access_token".into(),
+            JsonValue::String(tokens.access_token.clone()),
+        )];
         if let Some(refresh) = &tokens.refresh_token {
-            self.store
-                .set(self.refresh_key, refresh)
-                .map_err(|error| AuthError::InvalidConfig(error.to_string()))?;
+            fields.push(("refresh_token".into(), JsonValue::String(refresh.clone())));
         }
-        Ok(())
+        let value = liucast_encoding::to_json(&JsonValue::Object(fields))
+            .map_err(|_| AuthError::Json("cannot encode OAuth session".into()))?;
+        self.store.set(self.session_key, &value).map_err(|_| {
+            AuthError::Io("cannot save OAuth session in system credential store".into())
+        })
     }
 
     pub fn load(&self) -> Result<Option<OAuthTokens>, AuthError> {
+        if let Some(value) = self
+            .store
+            .get(self.session_key)
+            .map_err(|_| AuthError::Io("cannot read OAuth session from credential store".into()))?
+        {
+            return parse_token_response(http::HttpResponse {
+                status: 200,
+                headers: Default::default(),
+                body: value.into_bytes(),
+            })
+            .map(Some);
+        }
         let access = self
             .store
             .get(self.access_key)
@@ -508,6 +542,9 @@ impl<S: liucast_secrets::SecretStore> OAuthTokenStore<S> {
     }
 
     pub fn clear(&self) -> Result<(), AuthError> {
+        self.store.delete(self.session_key).map_err(|_| {
+            AuthError::Io("cannot delete OAuth session from credential store".into())
+        })?;
         self.store
             .delete(self.access_key)
             .map_err(|error| AuthError::InvalidConfig(error.to_string()))?;
@@ -1379,6 +1416,12 @@ mod tests {
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("state=state"));
         assert!(url.contains("chat%3Aread"));
+        let config = OAuthProvider::Twitch.config("client", "http://127.0.0.1/callback", vec![]);
+        let client = OAuthClient::new(liucast_net::MemoryTransport::default(), config);
+        assert!(client
+            .authorization_url("state", &pkce.challenge)
+            .unwrap()
+            .contains("scope="));
     }
 
     #[test]
@@ -1534,6 +1577,114 @@ mod tests {
     fn tiktok_scope_is_marked_as_requiring_approval() {
         assert!(OAuthProvider::TikTok.requires_approved_live_scope());
         assert!(!OAuthProvider::Twitch.requires_approved_live_scope());
+    }
+
+    #[test]
+    fn session_save_uses_one_credential_and_does_not_mix_old_refresh_tokens() {
+        use liucast_secrets::{SecretKey, SecretStore};
+        let memory = MemorySecretStore::default();
+        memory
+            .set(SecretKey::TwitchOAuthAccessToken, "legacy-access")
+            .unwrap();
+        memory
+            .set(SecretKey::TwitchOAuthRefreshToken, "legacy-refresh")
+            .unwrap();
+        let store = OAuthTokenStore::new(&memory, OAuthProvider::Twitch);
+        assert_eq!(store.load().unwrap().unwrap().access_token, "legacy-access");
+        store
+            .save(&OAuthTokens {
+                access_token: "new-access".into(),
+                refresh_token: None,
+                token_type: "bearer".into(),
+                expires_in: None,
+                scope: None,
+            })
+            .unwrap();
+        let loaded = store.load().unwrap().unwrap();
+        assert_eq!(loaded.access_token, "new-access");
+        assert_eq!(loaded.refresh_token, None);
+        assert_eq!(
+            memory
+                .get(SecretKey::TwitchOAuthAccessToken)
+                .unwrap()
+                .as_deref(),
+            Some("legacy-access")
+        );
+        store.clear().unwrap();
+        assert!(store.load().unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_single_credential_save_preserves_previous_session() {
+        use liucast_secrets::{SecretError, SecretKey, SecretStore};
+        struct FailingStore {
+            memory: MemorySecretStore,
+            fail: std::sync::atomic::AtomicBool,
+        }
+        impl SecretStore for FailingStore {
+            fn get(&self, key: SecretKey) -> Result<Option<String>, SecretError> {
+                self.memory.get(key)
+            }
+            fn set(&self, key: SecretKey, value: &str) -> Result<(), SecretError> {
+                if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(SecretError::Backend("fixture-private".into()));
+                }
+                self.memory.set(key, value)
+            }
+            fn delete(&self, key: SecretKey) -> Result<(), SecretError> {
+                self.memory.delete(key)
+            }
+        }
+        let backend = FailingStore {
+            memory: MemorySecretStore::default(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        };
+        let store = OAuthTokenStore::new(&backend, OAuthProvider::YouTube);
+        let mut tokens = OAuthTokens {
+            access_token: "previous".into(),
+            refresh_token: Some("previous-refresh".into()),
+            token_type: "bearer".into(),
+            expires_in: None,
+            scope: None,
+        };
+        store.save(&tokens).unwrap();
+        backend
+            .fail
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        tokens.access_token = "new".into();
+        tokens.refresh_token = Some("new-refresh".into());
+        assert!(!store
+            .save(&tokens)
+            .unwrap_err()
+            .to_string()
+            .contains("fixture-private"));
+        let previous = store.load().unwrap().unwrap();
+        assert_eq!(previous.access_token, "previous");
+        assert_eq!(previous.refresh_token.as_deref(), Some("previous-refresh"));
+    }
+
+    #[test]
+    fn refresh_without_rotated_token_retains_original_refresh() {
+        let body = r#"{"access_token":"new-access"}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut config =
+            OAuthProvider::Twitch.config("client", "http://127.0.0.1/callback", vec![]);
+        config.token_url = "http://127.0.0.1/token".into();
+        let mut client = OAuthClient::new(
+            liucast_net::MemoryTransport::new(response.into_bytes()),
+            config,
+        );
+        assert_eq!(
+            client
+                .refresh("old-refresh")
+                .unwrap()
+                .refresh_token
+                .as_deref(),
+            Some("old-refresh")
+        );
     }
 
     #[test]
