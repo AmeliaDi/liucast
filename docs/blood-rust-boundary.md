@@ -109,6 +109,17 @@ borrador y regresa a LOGIN, o cierra/cancela el intento fuera del formulario.
 Tab/Enter/Backspace se capturan en el modal y no ejecutan atajos del motor;
 otro modal se rechaza hasta aplicar/cancelar. La etiqueta de estado es texto publico
 sanitizado, no una respuesta de proveedor ni el cuerpo de un error.
+El bit 19 solo selecciona YouTube en la confirmacion de borrado (estado 8);
+no indica presencia de una credencial ni contiene identidad/token. Las
+acciones 221/222 abren confirmacion local Twitch/YouTube sin leer el almacen;
+223 solo inicia eliminacion tras confirmar con clic, 24 cancela antes.
+Enter no confirma y otros controles quedan bloqueados por el controlador
+nativo mientras el modal este abierto, incluidos eventos residuales de texto
+del inspector; cerrar la ventana sigue permitido. El formulario publico
+conserva sus eventos de texto. Login, revision y borrado comparten
+el limite de una tarea pendiente. El borrado confirmado no es cancelable:
+quita la sesion privada y publica exito o fallo parcial sanitizado sin tocar
+PROGRAM, stream keys ni otra cuenta. No equivale a revocacion remota.
 Validacion de identidad reutiliza `liucast-auth`; la publicacion guarda una
 unica credencial de sistema solo si el resultado no fue cancelado. Headless
 no inicia el intento aunque se proporcionen IDs en la CLI.

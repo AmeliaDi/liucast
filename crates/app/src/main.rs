@@ -3897,7 +3897,7 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
         let mut event = backend.poll_event().map_err(|error| error.to_string())?;
         let had_event = event.is_some();
         while let Some(next_event) = event {
-            if !oauth.editing()
+            if !oauth.modal_open()
                 && !matches!(
                     &next_event,
                     UiEvent::InspectorChar(_) | UiEvent::InspectorBackspace
@@ -3911,7 +3911,7 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
                         if action == 24 {
                             oauth.cancel();
                         }
-                        if oauth.editing() {
+                        if oauth.modal_open() {
                             oauth.action(&mut core, state, action).map(|_| ())
                         } else {
                             match lut_editor.action(&mut core, state, action) {
@@ -3933,6 +3933,9 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
                             }
                         }
                     }
+                    event if oauth.blocks_event(&event) => Err(
+                        "OAuth: aplica, confirma o cancela el modal antes de otro control".into(),
+                    ),
                     UiEvent::InspectorChar(ch) if lut_editor.view.is_some() => {
                         lut_editor.character(ch)
                     }

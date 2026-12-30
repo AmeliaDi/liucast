@@ -130,7 +130,7 @@ scopes de creacion de emisiones ni acceso offline en este incremento.
   10 s y limpieza de su proceso hijo especifico si no termina. No se instalaron
   utilidades, bibliotecas ni crates externos.
 
-Esc cancela/cierra. Cancelar callback es inmediato por polling; cancelar durante
+Esc cancela/cierra, salvo un borrado local ya confirmado (ver abajo). Cancelar callback es inmediato por polling; cancelar durante
 el lanzador, DNS o una operacion TLS/canje no interrumpe esa operacion del OS:
 se descarta el resultado cuando acaba. La escritura de una sola credencial se
 hace al publicar el resultado en el hilo UI; su latencia nativa no se midio.
@@ -163,11 +163,42 @@ Contratos probados con reloj adelantado y respuestas de fixture; no se hizo
 un ciclo real de 50 minutos con proveedor, navegador, llavero o ventana nativa.
 No se promete cancelacion de DNS/TLS ni zeroization de strings en RAM.
 
+## Borrar credenciales locales con confirmacion
+
+F2 > BORRAR TWITCH LOCAL o BORRAR YOUTUBE LOCAL. No hace falta un Client ID
+configurado ni se consulta el almacen para decidir si el control esta activo:
+la pantalla dice **SI HAY TOKENS**, no inventa una cuenta conectada.
+El modal queda bajo los monitores y bloquea los controles de fondo.
+CONFIRMAR BORRADO LOCAL requiere clic explicito; Enter no confirma. Esc o
+CANCELAR antes de confirmar no inicia trabajo ni borra credenciales.
+
+La confirmacion inicia una sola tarea OAuth simultanea, fuera del hilo UI.
+Retira inmediatamente el estado privado VALIDADA del proveedor; elimina su
+credencial conjunta y sus dos claves OAuth legadas usando el backend existente.
+No elimina stream keys, otro proveedor ni archivos, no abre navegador/red y
+no usa una peticion de revocacion. Desde ese momento Esc no puede cancelar
+ni deshacer la operacion; siempre se publica el resultado del worker.
+Si ya hay login/revision/borrado pendiente, confirmar queda bloqueado.
+
+Las tres eliminaciones no son una transaccion: el primer error puede dejar
+claves restantes. Se informa **borrado local incompleto**, sin valores del
+backend, y debe repetirse la confirmacion para reintentar; no se recupera
+VALIDADA automaticamente. Ausencia de claves es idempotente en los contratos
+y en la implementacion de los backends; estos ultimos no se ejecutaron aqui.
+Fallo del worker tambien se informa como incompleto, nunca como exito.
+No hay plazo duro para las llamadas del almacen ni zeroization garantizada;
+cerrar el proceso mientras borra podria dejar una eliminacion parcial.
+
+**La cuenta remota NO queda revocada**: puede seguir autorizada en el proveedor
+y abierta en el navegador. Revocar permisos remotos desde LiuCast sigue
+pendiente. Las pruebas usan exclusivamente almacen en memoria y un backend
+de fallo inyectado; no se eliminaron credenciales reales del sistema.
+
 ## Pendiente para login validado en produccion y EMITIR
 
 Probar el flujo completo con un registro y cuenta autorizados, navegador real,
 TLS externo y almacen del OS. La UI aun no renueva tokens, restaura sesiones
-ni ofrece desconexion/revocacion. Probar permisos denegados y puerto
+ni ofrece revocacion remota. Probar permisos denegados y puerto
 ocupado desde ventana nativa; en memoria ya se comprueban cancelacion, rechazo
 de validacion y fallo de guardado sin publicar exito. No introducir tokens, stream
 keys ni secrets en archivos de layout, capturas, comandos con argumentos,

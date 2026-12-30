@@ -253,16 +253,23 @@ tokens ni stream keys; el texto introducido no se registra en logs.
 Tambien se puede iniciar con `--twitch-client-id ID_PUBLICO` /
 `--youtube-client-id ID_PUBLICO` y `--blood-design`. El proveedor configurado usa navegador del sistema,
 PKCE, retorno local, canje y validacion de identidad antes de guardar una unica
-credencial del sistema. Esc descarta resultados pendientes; solo un intento
+credencial del sistema. Esc descarta resultados pendientes de login/revision; solo un intento
 a la vez. Sin Client ID queda deshabilitado. La integracion se probo con
 contratos locales, **no con cuentas, navegador ni llavero reales**. Renovacion
-de tokens/desconexion y stream keys siguen pendientes; EMITIR bloqueado.
+de tokens/revocacion remota y stream keys siguen pendientes; EMITIR bloqueado.
 Las sesiones recien autorizadas de este proceso se revalidan cada 50 minutos
 en el unico worker OAuth. `VALIDADA` indica una comprobacion reciente, no
 permiso para emitir ni una cuenta simulada; desaparece al vencer la vigencia,
 fallar o cancelar la revision. Caducidad monotonicamente acotada, sin extender
 la vida del token al revalidar. No se restauran credenciales al iniciar.
 Revisar no reescribe ni elimina el almacen; fallo exige reautorizar.
+LOGIN ofrece BORRAR TWITCH/YOUTUBE LOCAL, incluso sin Client ID: abre una
+confirmacion explicita que no consulta el almacen. Solo CONFIRMAR BORRADO LOCAL
+elimina tokens OAuth actuales/legados del proveedor elegido en un worker,
+sin tocar stream keys, archivos ni otro proveedor. Cancelar antes no borra;
+despues de confirmar Esc no detiene la eliminacion. Un fallo parcial se informa
+como incompleto y exige reintentar; no revive el estado VALIDADA. No revoca
+la cuenta remota ni cierra el navegador. Probado solo con almacen en memoria.
 Registros, permisos y dependencia opcional C de escritorio (GLib `gio` >=2.50
 en Linux; utilidad de sistema en Windows) en [OAuth de escritorio](docs/oauth-setup.md).
 

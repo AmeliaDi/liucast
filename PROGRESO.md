@@ -1004,3 +1004,68 @@ la revalidacion no usa ese almacen. VALIDADA significa comprobacion reciente,
 no garantia contra una revocacion posterior ni cumplimiento operativo de
 Twitch probado. Siguiente: restauracion/renovacion y desconexion segura,
 stream keys y RTMPS audiovisual local. EMITIR sigue bloqueado.
+
+## 18. Borrado local OAuth con confirmacion explicita
+
+Continuacion aprobada de `e330c7c`, en la misma rama local. Se revisaron
+HANDOFF, progreso, estado e historial; `CLAUDE.md` sigue ausente en proyecto
+y padre. Sin push, sin abrir `.ok` ni imagenes, sin navegador, cuentas,
+almacenes reales ni emisiones externas durante las pruebas.
+
+- LOGIN ofrece BORRAR TWITCH LOCAL y BORRAR YOUTUBE LOCAL, incluso sin
+  Client ID: no consulta el almacen ni inventa que haya una cuenta guardada.
+  Blood dibuja una confirmacion nueva bajo ambos monitores, con aviso
+  condicional de tokens actuales/legados, irreversibilidad y NO revocacion.
+- Solo clic en CONFIRMAR BORRADO LOCAL inicia trabajo. Enter no confirma;
+  CANCELAR/Esc antes no borra. El modal bloquea controles y eventos residuales
+  del inspector, mantiene el texto del formulario publico y permite cerrar
+  la ventana. Se rechaza un 223 sin confirmacion, incluso si llega duplicado.
+- Una sola tarea OAuth simultanea para login, revision o borrado, fuera del
+  hilo UI. Se reutiliza `OAuthTokenStore::clear`: elimina la credencial
+  conjunta y las dos claves legadas del proveedor; no toca stream keys,
+  otro proveedor, archivos, PREVIEW ni PROGRAM. TikTok nativo se rechaza.
+- Confirmar retira inmediatamente VALIDADA del proveedor. Esc despues no
+  cancela el borrado; siempre se procesa su resultado. Reabrir LOGIN informa
+  correctamente que Esc no lo cancela, sin prometer deshacer la operacion.
+- Las tres eliminaciones no son atomicas: un fallo puede dejar claves
+  restantes. Se informa borrado incompleto, sin valores del backend, y exige
+  nueva confirmacion para reintentar. Ausencia de claves es idempotente en
+  memoria; un fallo no revive la sesion privada ni se presenta como exito.
+  Fallo del worker tambien se informa. No hay browser, red ni revocacion.
+- README, guia OAuth y frontera Blood/Rust actualizados. Sin nuevas
+  dependencias, sin pruebas borradas o relajadas. Las expectativas exactas
+  de LOGIN incorporan los dos controles funcionales nuevos.
+
+| Estado | Evidencia |
+|---|---|
+| Hecho y probado | `verify` PASS: **672 Rust pasan, 0 fallan, 14 ignoradas**; fmt/Clippy/self-test PASS; Blood **11 compartidas** (incluye cache), check/test/lint PASS |
+| Hecho y probado | `matrix` **4/4** check/Clippy, no enlace/runtime de plataformas cruzadas |
+| Hecho y probado | **16 contratos OAuth del app**, incluidos abrir/cancelar sin borrar, confirmar durante revision, worker unico, duplicados, cancelacion despues de confirmar, eliminacion parcial/reintento e idempotencia; solo memoria/fallos inyectados |
+| Hecho y probado | Scope por proveedor: se conservan otra credencial, stream keys, PREVIEW y PROGRAM; errores no muestran el valor privado de fixture |
+| Hecho y probado | UI: textos, clics reales de Interaction, Enter/Esc, barrera modal y no interseccion con los dos monitores en **1280x720, 1920x1080 y 2560x1440**, con altura de monitor maxima; confirmar deshabilitado durante trabajo |
+| Hecho sin probar | Borrado real con kernel keyring/Credential Manager, permisos/fallos del OS, ventana/DPI nativos y cuentas/proveedores reales |
+| Pendiente | Revocacion remota, restauracion/renovacion, portapapeles/persistencia de IDs, stream keys y RTMPS audiovisual local; cuota Blood y mediciones release/soak |
+
+| Plataforma / arquitectura | Compilado/check | Probado | Sin probar |
+|---|---|---|---|
+| Linux x64 | Debug/Blood real, check/Clippy | Contratos de memoria, teclado/clics, self-test y exportador | Almacen/ventana/proveedor reales y release |
+| Linux ARM64 | Check/Clippy; runtime Blood omitido | No | Enlace/runtime/borrado nativo |
+| Windows x64 | Check/Clippy; DLL Blood omitida | No | Enlace/DLL/runtime/borrado nativo |
+| Windows ARM64 | Check/Clippy; DLL Blood omitida | No | Enlace/DLL/runtime/borrado nativo |
+
+[Captura de confirmacion](docs/capturas/blood-borrado-local-1280x720.bmp):
+**2.764.854 bytes**, marcada **CONTRATO LOCAL / SIN CUENTA REAL / SIN BORRADO
+REAL**. Exportada y comprobada solo por metadatos, sin abrir. Se preservan
+las capturas historicas restaurando exclusivamente reescrituras del exportador.
+
+`cargo run -p xtask -- loc`: Rust **70.450**, Blood **481**, Assembly **0**;
+Blood **0,678124 %**, excluyendo pruebas/generados/terceros segun el contador
+lexico. **50 % sigue incumplido**, sin relleno de lineas.
+
+No se midieron rendimiento ni memoria; no se afirma dual 1080p30 ni ausencia
+de fugas. El almacen no tiene plazo duro ni zeroization garantizada; cerrar
+el proceso mientras borra puede dejar una eliminacion parcial. Borrar local
+no cierra el navegador, no retira permisos remotos y no autoriza EMITIR.
+Siguiente: restauracion/renovacion con contratos de fallo, claves en almacen
+seguro y RTMPS audiovisual contra servidor local. EMITIR sigue bloqueado;
+la UI antigua se conserva hasta paridad funcional.

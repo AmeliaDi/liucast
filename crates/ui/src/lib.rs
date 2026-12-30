@@ -277,6 +277,7 @@ pub struct OAuthView {
     pub busy: bool,
     pub twitch_validated: bool,
     pub youtube_validated: bool,
+    pub forget_youtube: bool,
     pub configuration: Option<OAuthConfigView>,
 }
 

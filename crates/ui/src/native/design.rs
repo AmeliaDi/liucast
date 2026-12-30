@@ -77,6 +77,7 @@ pub(super) fn render_live(
         | (u32::from(snapshot.design_oauth.busy) << 15)
         | (u32::from(snapshot.design_oauth.twitch_validated) << 17)
         | (u32::from(snapshot.design_oauth.youtube_validated) << 18)
+        | (u32::from(snapshot.design_oauth.forget_youtube) << 19)
         | (u32::from(
             snapshot
                 .design_oauth
@@ -676,6 +677,11 @@ mod tests {
                 720,
                 transition(base, 20, 0, 0).unwrap(),
             ),
+            ("blood-borrado-local-1280x720", 1280, 720, {
+                let mut state = base;
+                state[4] = 8;
+                state
+            }),
             ("blood-lut-editor-1280x720", 1280, 720, {
                 let mut state = base;
                 state[4] = 3;
@@ -684,6 +690,11 @@ mod tests {
         ] {
             let ui = if name == "blood-lut-editor-1280x720" {
                 render_live(&lut_editor_snapshot(), state, w, h).unwrap()
+            } else if name == "blood-borrado-local-1280x720" {
+                let mut snapshot = UiSnapshot::from_core(&UiCore::default());
+                snapshot.design_oauth.forget_youtube = true;
+                snapshot.status = "CONTRATO LOCAL / SIN CUENTA REAL / SIN BORRADO REAL".into();
+                render_live(&snapshot, state, w, h).unwrap()
             } else if name == "blood-sesiones-contrato-1280x720" {
                 let mut snapshot = UiSnapshot::from_core(&UiCore::default());
                 snapshot.design_oauth.twitch_ready = true;
@@ -940,8 +951,8 @@ mod tests {
             .hitmap
             .regions
             .iter()
-            .all(|region| matches!(region.hit, UiHit::Design(24 | 62))));
-        assert_eq!(ui.hitmap.regions.len(), 2);
+            .all(|region| matches!(region.hit, UiHit::Design(24 | 62 | 221 | 222))));
+        assert_eq!(ui.hitmap.regions.len(), 4);
         assert!(ui
             .hitmap
             .regions
@@ -974,6 +985,114 @@ mod tests {
             .regions
             .iter()
             .all(|region| region.hit == UiHit::Design(24)));
+    }
+
+    #[test]
+    fn confirmed_local_removal_has_only_explicit_clicks_and_never_covers_video() {
+        use super::super::interaction::{Interaction, Key};
+        for (width, height) in [(1280, 720), (1920, 1080), (2560, 1440)] {
+            let mut state = initial_state();
+            state[4] = 8;
+            state[2] = height as u32 / 3;
+            for youtube in [false, true] {
+                let mut snapshot = UiSnapshot::from_core(&UiCore::default());
+                snapshot.design_oauth.forget_youtube = youtube;
+                let ui = render_live(&snapshot, state, width, height).unwrap();
+                assert_eq!(ui.hitmap.regions.len(), 2);
+                let mut texts = Vec::new();
+                let mut payload = vec![0; 35];
+                payload[0] = u32::from(youtube) << 19;
+                let commands = liucast_blood::studio_design_editor(
+                    width as u32,
+                    height as u32,
+                    state,
+                    &payload,
+                )
+                .unwrap();
+                let mut cursor = 10;
+                let mut monitors = Vec::new();
+                let mut modal = None;
+                while cursor < commands.len() {
+                    let command = &commands[cursor..];
+                    let length = command[7] as usize;
+                    if command[0] == 2 {
+                        texts.push(
+                            String::from_utf8(
+                                command[8..8 + length]
+                                    .iter()
+                                    .map(|word| *word as u8)
+                                    .collect(),
+                            )
+                            .unwrap(),
+                        );
+                    }
+                    if command[6] == 223 || command[6] == 24 {
+                        assert!(command[2] >= 48 + state[2]);
+                        assert!(command[2] + command[4] <= height as u32 - 112);
+                    }
+                    if command[0] == 5 {
+                        monitors.push((command[1], command[2], command[3], command[4]));
+                    }
+                    if command[0] == 3 && command[3] == 560 && command[4] == 230 {
+                        modal = Some((command[1], command[2], command[3], command[4]));
+                    }
+                    cursor += 8 + length;
+                }
+                assert_eq!(monitors.len(), 2);
+                let (mx, my, mw, mh) = modal.unwrap();
+                for (x, y, w, h) in monitors {
+                    assert!(x + w <= mx || mx + mw <= x || y + h <= my || my + mh <= y);
+                }
+                assert!(texts.iter().any(|text| text.ends_with(if youtube {
+                    "// YOUTUBE"
+                } else {
+                    "// TWITCH"
+                })));
+                assert!(texts.iter().any(|text| text.contains("NO REVOCA")));
+                assert!(texts
+                    .iter()
+                    .any(|text| text.contains("ESC CANCELA SOLO ANTES")));
+                assert!(texts
+                    .iter()
+                    .any(|text| text.contains("NO BORRA STREAM KEYS")));
+                for region in &ui.hitmap.regions {
+                    assert!(matches!(region.hit, UiHit::Design(223 | 24)));
+                    assert!(
+                        region.rect.x >= 0.0 && region.rect.x + region.rect.width <= width as f64
+                    );
+                    let mut interaction = Interaction::new();
+                    interaction.set_design_mode(true, [width as u32, height as u32]);
+                    let mut events = VecDeque::new();
+                    let x = region.rect.x as i32 + 10;
+                    let y = region.rect.y as i32 + 10;
+                    interaction.pointer_down(&ui.hitmap, x, y, &mut events);
+                    assert_eq!(
+                        events.pop_front(),
+                        Some(UiEvent::DesignAction {
+                            action: match region.hit {
+                                UiHit::Design(id) => id,
+                                _ => unreachable!(),
+                            },
+                            x: x as u32,
+                            y: y as u32,
+                            size: [width as u32, height as u32]
+                        })
+                    );
+                    interaction.pointer_up(&mut events);
+                    interaction.key(Key::Enter, &mut events);
+                    assert!(events.is_empty());
+                    interaction.key(Key::Escape, &mut events);
+                    assert!(matches!(
+                        events.pop_front(),
+                        Some(UiEvent::DesignAction { action: 24, .. })
+                    ));
+                }
+                snapshot.design_oauth.busy = true;
+                let busy = render_live(&snapshot, state, width, height).unwrap();
+                assert_eq!(busy.hitmap.regions.len(), 1);
+                assert_eq!(busy.hitmap.regions[0].hit, UiHit::Design(24));
+            }
+        }
     }
 
     #[test]

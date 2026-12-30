@@ -89,6 +89,19 @@ priv fn oauth_popup(mut out: Vec<u32>, input: [u32], labels: [u32], width: u32, 
     control(mut out, x + 372, y + 210, 168, "CANCELAR / ESC", 24, ink)
 }
 
+priv fn forget_popup(mut out: Vec<u32>, input: [u32], width: u32, top: u32) {
+    let x = width / 2 - 280
+    let y = top + 4
+    panel(mut out, x, y, 560, 230, 0x20374e, 0)
+    text(mut out, x + 20, y + 18, 520, 0xff77be, if input[16] & 524288 != 0 { "BORRAR SESION LOCAL // YOUTUBE" } else { "BORRAR SESION LOCAL // TWITCH" })
+    text(mut out, x + 20, y + 54, 520, 0xe2edf5, "SI HAY TOKENS OAUTH ACTUALES O LEGADOS, SE ELIMINARAN.")
+    text(mut out, x + 20, y + 78, 520, 0xe2edf5, "SOLO EN ESTE EQUIPO. NO BORRA STREAM KEYS NI ARCHIVOS.")
+    text(mut out, x + 20, y + 108, 520, 0xffc66a, "NO REVOCA TU CUENTA NI LOS PERMISOS EN EL PROVEEDOR.")
+    text(mut out, x + 20, y + 138, 520, 0xffc66a, "IRREVERSIBLE TRAS CONFIRMAR. ESC CANCELA SOLO ANTES.")
+    control(mut out, x + 20, y + 180, 252, if input[16] & 32768 != 0 { "ESPERA TRABAJO [--]" } else { "CONFIRMAR BORRADO LOCAL" }, if input[16] & 32768 == 0 { 223 } else { 0 }, 0xff77be)
+    control(mut out, x + 288, y + 180, 252, "CANCELAR / ESC", 24, 0x63efff)
+}
+
 // v2, width, height, action, eight local UI state words, pointer x/y, reserved.
 // Reply: v2, word length, eight updated state words, drawing commands.
 pub fn render(input: [u32], mut output: [u32]) -> i32 {
@@ -137,6 +150,7 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     if action == 1 || action == 2 || action == 3 || action == 4 || action == 60 || action == 61 || action == 65 { state[4] = 5 }
     if action == 31 { state[4] = 6 }
     if action == 62 { state[4] = 7 }
+    if action == 221 || action == 222 { state[4] = 8 }
     if action == 29 { state[7] = state[7] & 0xffff03 }
     if action == 30 { state[7] = state[7] | 4 }
     state[0] = bound(state[0], 180, width / 4)
@@ -321,10 +335,12 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
             lut_popup(mut out, input, labels, width, top)
         } else if editor && state[4] == 7 {
             oauth_popup(mut out, input, labels, width, top)
+        } else if live && state[4] == 8 {
+            forget_popup(mut out, input, width, top)
         } else {
         let px = width / 2 - 230
-        let py = height / 2 - 110
-        box(mut out, px, py, 460, 220, 0x20374e, 0)
+        let py = if state[4] == 1 { top + 4 } else { height / 2 - 110 }
+        box(mut out, px, py, 460, if state[4] == 1 { 280 } else { 220 }, 0x20374e, 0)
         text(mut out, px + 20, py + 20, 420, cyan, if state[4] == 1 { "LOGIN / CUENTAS" } else if state[4] == 2 { "STREAM KEYS / ALMACEN SEGURO" } else if state[4] == 3 { "LUT / CONFIGURACION" } else if state[4] == 4 { "ASISTENTE DE PRIMER USO" } else if state[4] == 6 { "BUSCAR Y AGREGAR NODO" } else { "FUNCION NO CONECTADA" })
         if live && state[4] == 1 { live_text(mut out, input, labels[8], px + 20, py + 52, 420, ink) }
         else { text(mut out, px + 20, py + 52, 420, ink, if state[4] == 4 { "1 FUENTE > 2 PREVIEW > 3 CORTAR > 4 SALIDA" } else if live && state[4] == 6 { "AGREGAR CAMBIA SOLO PREVIEW. PROGRAM SE CONSERVA." } else if live { "ESTE CONTROL AUN NO ESTA CONECTADO AL MOTOR." } else { "MAQUETA NAVEGABLE. CONEXION REAL EN PARTE 2." }) }
@@ -334,7 +350,9 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
             let youtube = !live || input[16] & 49152 == 16384
             control(mut out, px + 20, py + 108, 180, if twitch { if live && input[16] & 131072 != 0 { "TWITCH / VALIDADA" } else { "TWITCH / OAUTH" } } else { "TWITCH / OAUTH [--]" }, if twitch { 60 } else { 0 }, ink)
             control(mut out, px + 216, py + 108, 220, if youtube { if live && input[16] & 262144 != 0 { "YOUTUBE / VALIDADA" } else { "YOUTUBE / OAUTH" } } else { "YOUTUBE / OAUTH [--]" }, if youtube { 61 } else { 0 }, ink)
-            control(mut out, px + 20, py + 136, 420, if live && input[16] & 32768 != 0 { "CONFIGURAR CLIENT IDS [--]" } else { "CONFIGURAR CLIENT IDS PUBLICOS" }, if live && input[16] & 32768 == 0 { 62 } else { 0 }, cyan)
+            control(mut out, px + 20, py + 136, 180, "BORRAR TWITCH LOCAL", if live && input[16] & 32768 == 0 { 221 } else { 0 }, magenta)
+            control(mut out, px + 216, py + 136, 220, "BORRAR YOUTUBE LOCAL", if live && input[16] & 32768 == 0 { 222 } else { 0 }, magenta)
+            control(mut out, px + 20, py + 168, 420, if live && input[16] & 32768 != 0 { "CONFIGURAR CLIENT IDS [--]" } else { "CONFIGURAR CLIENT IDS PUBLICOS" }, if live && input[16] & 32768 == 0 { 62 } else { 0 }, cyan)
         }
         if state[4] == 6 {
             for i in 0..6 {
@@ -344,7 +362,7 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
                 control(mut out, px + 20, py + 108, 420, "CONFIGURAR LOGIN / CLIENT IDS PUBLICOS", if input[16] & 32768 == 0 { 62 } else { 0 }, cyan)
             }
         }
-        control(mut out, px + 20, py + if state[4] == 6 { 184 } else { 168 }, 420, "VOLVER / ESC", 24, cyan)
+        control(mut out, px + 20, py + if state[4] == 1 { 224 } else if state[4] == 6 { 184 } else { 168 }, 420, "VOLVER / ESC", 24, cyan)
         }
     }
     if out.len() > output.len() { return 1 }

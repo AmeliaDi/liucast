@@ -33,11 +33,18 @@ struct Attempt {
     handle: JoinHandle<Result<Completed, AuthError>>,
 }
 
+struct Removal {
+    provider: OAuthProvider,
+    handle: JoinHandle<Result<(), AuthError>>,
+}
+
 pub(super) struct NativeOAuth {
     clients: [Option<String>; 2],
     attempt: Option<Attempt>,
     configuration: Option<OAuthConfigView>,
     sessions: [Option<Session>; 2],
+    removal: Option<Removal>,
+    confirm_removal: Option<OAuthProvider>,
 }
 
 impl NativeOAuth {
@@ -49,6 +56,8 @@ impl NativeOAuth {
             attempt: None,
             configuration: None,
             sessions: [None, None],
+            removal: None,
+            confirm_removal: None,
         })
     }
 
@@ -66,15 +75,35 @@ impl NativeOAuth {
         OAuthView {
             twitch_ready: self.clients[0].is_some(),
             youtube_ready: self.clients[1].is_some(),
-            busy: self.attempt.is_some(),
+            busy: self.busy(),
             twitch_validated: validated(0),
             youtube_validated: validated(1),
             configuration: self.configuration.clone(),
+            forget_youtube: self.confirm_removal == Some(OAuthProvider::YouTube),
         }
     }
 
     pub(super) fn editing(&self) -> bool {
         self.configuration.is_some()
+    }
+
+    pub(super) fn modal_open(&self) -> bool {
+        self.editing() || self.confirm_removal.is_some()
+    }
+
+    pub(super) fn blocks_event(&self, event: &liucast_ui::UiEvent) -> bool {
+        use liucast_ui::UiEvent;
+        self.modal_open()
+            && !matches!(event, UiEvent::DesignAction { .. } | UiEvent::Quit)
+            && !(self.editing()
+                && matches!(
+                    event,
+                    UiEvent::InspectorChar(_) | UiEvent::InspectorBackspace
+                ))
+    }
+
+    fn busy(&self) -> bool {
+        self.attempt.is_some() || self.removal.is_some()
     }
 
     pub(super) fn character(&mut self, ch: char) -> Result<(), String> {
@@ -114,6 +143,56 @@ impl NativeOAuth {
         state: &mut [u32; 8],
         action: u32,
     ) -> Result<bool, String> {
+        self.action_with(core, state, action, |provider| {
+            liucast_auth::OAuthTokenStore::new(
+                liucast_secrets::SystemSecretStore::new(format!(
+                    "org.liucast.oauth.{}",
+                    provider.name()
+                )),
+                provider,
+            )
+            .clear()
+        })
+    }
+
+    fn action_with(
+        &mut self,
+        core: &mut UiCore,
+        state: &mut [u32; 8],
+        action: u32,
+        clear: impl FnOnce(OAuthProvider) -> Result<(), AuthError> + Send + 'static,
+    ) -> Result<bool, String> {
+        if let Some(provider) = self.confirm_removal {
+            match action {
+                24 => {
+                    self.confirm_removal = None;
+                    state[4] = 1;
+                    core.set_status(
+                        "OAuth: borrado local cancelado; no se eliminaron credenciales.",
+                    );
+                }
+                223 => {
+                    self.start_removal(provider, clear)?;
+                    self.sessions[provider_index(provider)] = None;
+                    self.confirm_removal = None;
+                    state[4] = 1;
+                    core.set_status("OAuth: borrado local en curso; no se puede deshacer. No revoca al proveedor.");
+                }
+                _ => {
+                    return Err(
+                        "OAuth: confirma o cancela el borrado local antes de otro control".into(),
+                    )
+                }
+            }
+            return Ok(true);
+        }
+        if action == 223 {
+            return Err(
+                "OAuth: el borrado requiere una confirmacion activa; no se inicia otro trabajo"
+                    .into(),
+            );
+        }
+        let busy = self.busy();
         if let Some(draft) = &mut self.configuration {
             match action {
                 24 => {
@@ -125,7 +204,7 @@ impl NativeOAuth {
                 }
                 206 | 207 => draft.selected = (action - 206) as usize,
                 208 => {
-                    if self.attempt.is_some() {
+                    if busy {
                         return Err("OAuth: espera o cancela la revision antes de aplicar".into());
                     }
                     let clients = [
@@ -153,9 +232,21 @@ impl NativeOAuth {
             }
             return Ok(true);
         }
+        if matches!(action, 221 | 222) {
+            if self.busy() {
+                return Err("OAuth: espera el trabajo pendiente antes de borrar".into());
+            }
+            self.confirm_removal = Some(if action == 221 {
+                OAuthProvider::Twitch
+            } else {
+                OAuthProvider::YouTube
+            });
+            state[4] = 8;
+            return Ok(true);
+        }
         if action == 62 {
-            if self.attempt.is_some() {
-                return Err("OAuth: cancela y espera el intento antes de configurar".into());
+            if self.busy() {
+                return Err("OAuth: espera el trabajo pendiente antes de configurar".into());
             }
             self.configuration = Some(OAuthConfigView {
                 client_ids: self.clients.clone().map(|id| id.unwrap_or_default()),
@@ -167,16 +258,18 @@ impl NativeOAuth {
         }
         if action == 20 {
             state[4] = 1;
-            core.set_status(
-                "OAuth: usa un Client ID publico registrado; Esc cancela. EMITIR sigue bloqueado.",
-            );
+            core.set_status(if self.removal.is_some() {
+                "OAuth: borrado local pendiente; Esc no cancela ni revoca la cuenta remota."
+            } else {
+                "OAuth: usa un Client ID publico registrado; Esc cancela. EMITIR sigue bloqueado."
+            });
             return Ok(true);
         }
         if !matches!(action, 60 | 61) {
             return Ok(false);
         }
-        if self.attempt.is_some() {
-            return Err("OAuth: hay un intento pendiente; cancela y espera su finalizacion".into());
+        if self.busy() {
+            return Err("OAuth: hay un trabajo pendiente; espera su finalizacion".into());
         }
         let index = (action - 60) as usize;
         let client_id = self.clients[index]
@@ -204,7 +297,7 @@ impl NativeOAuth {
         if provider == OAuthProvider::TikTok {
             return Err("OAuth: proveedor nativo no soportado".into());
         }
-        if self.attempt.is_some() {
+        if self.busy() {
             return Err("OAuth: solo un worker permitido".into());
         }
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -253,7 +346,51 @@ impl NativeOAuth {
             )
             .save(tokens)
         });
-        scheduled || completed
+        let removed = self.poll_removal(core);
+        scheduled || completed || removed
+    }
+
+    fn start_removal(
+        &mut self,
+        provider: OAuthProvider,
+        clear: impl FnOnce(OAuthProvider) -> Result<(), AuthError> + Send + 'static,
+    ) -> Result<(), String> {
+        if provider == OAuthProvider::TikTok {
+            return Err("OAuth: proveedor nativo no soportado".into());
+        }
+        if self.busy() {
+            return Err("OAuth: espera el trabajo pendiente antes de borrar".into());
+        }
+        let handle = std::thread::Builder::new()
+            .name("liucast-oauth-clear".into())
+            .spawn(move || clear(provider))
+            .map_err(|_| "OAuth: no se pudo iniciar el borrado local")?;
+        self.removal = Some(Removal { provider, handle });
+        Ok(())
+    }
+
+    fn poll_removal(&mut self, core: &mut UiCore) -> bool {
+        if !self
+            .removal
+            .as_ref()
+            .is_some_and(|removal| removal.handle.is_finished())
+        {
+            return false;
+        }
+        let removal = self.removal.take().expect("finished credential removal");
+        match removal.handle.join() {
+            Ok(Ok(())) => core.set_status(format!("OAuth {}: credenciales locales eliminadas o no presentes. Cuenta remota NO revocada.", removal.provider.name())),
+            Ok(Err(error)) => {
+                let category = match error {
+                    AuthError::Io(_) | AuthError::InvalidConfig(_) => "almacen no confirmo las eliminaciones",
+                    AuthError::Cancelled => "backend interrumpido",
+                    _ => "backend no disponible",
+                };
+                core.set_status(format!("OAuth: borrado local incompleto; {category}. Reintenta. Cuenta remota NO revocada."));
+            }
+            Err(_) => core.set_status("OAuth: worker de borrado fallo; eliminacion incompleta, reintenta. Cuenta remota NO revocada."),
+        }
+        true
     }
 
     fn schedule_with(
@@ -264,7 +401,7 @@ impl NativeOAuth {
             + Send
             + 'static,
     ) -> bool {
-        if self.attempt.is_some() {
+        if self.busy() {
             return false;
         }
         let mut changed = false;
@@ -821,6 +958,258 @@ mod tests {
         assert!(!core.snapshot().status.contains("validados y guardados"));
     }
 
+    #[test]
+    fn removal_requires_confirmation_and_cancel_never_touches_credentials() {
+        let mut oauth = NativeOAuth::new(None, None).unwrap();
+        let mut core = UiCore::default();
+        let program = core.snapshot().workspace.program_graph;
+        let mut state = [0; 8];
+        for action in [221, 222] {
+            oauth
+                .action_with(&mut core, &mut state, action, |_| {
+                    panic!("opening must not delete")
+                })
+                .unwrap();
+            assert_eq!(state[4], 8);
+            assert!(oauth.modal_open() && !oauth.editing() && !oauth.busy());
+            assert!(oauth.blocks_event(&liucast_ui::UiEvent::InspectorChar('x')));
+            assert!(oauth.blocks_event(&liucast_ui::UiEvent::SelectNode(1)));
+            assert!(!oauth.blocks_event(&liucast_ui::UiEvent::Quit));
+            assert_eq!(oauth.view().forget_youtube, action == 222);
+            assert!(oauth
+                .action_with(&mut core, &mut state, 22, |_| panic!(
+                    "other controls must not delete"
+                ))
+                .is_err());
+            oauth
+                .action_with(&mut core, &mut state, 24, |_| {
+                    panic!("cancel must not delete")
+                })
+                .unwrap();
+            assert!(!oauth.modal_open() && oauth.removal.is_none());
+            assert!(!oauth.blocks_event(&liucast_ui::UiEvent::SelectNode(1)));
+            assert!(oauth
+                .action_with(&mut core, &mut state, 223, |_| panic!(
+                    "unconfirmed action must not delete"
+                ))
+                .is_err());
+        }
+        assert!(oauth
+            .start_removal(OAuthProvider::TikTok, |_| panic!(
+                "unsupported provider must not delete"
+            ))
+            .is_err());
+        oauth
+            .action_with(&mut core, &mut state, 221, |_| {
+                panic!("opening must not delete")
+            })
+            .unwrap();
+        oauth
+            .spawn(OAuthProvider::Twitch, AttemptKind::Revalidate, |_| {
+                Err(AuthError::Cancelled)
+            })
+            .unwrap();
+        assert!(oauth
+            .action_with(&mut core, &mut state, 223, |_| panic!(
+                "busy confirmation must not delete"
+            ))
+            .is_err());
+        assert_eq!(state[4], 8);
+        oauth.cancel();
+        oauth
+            .action_with(&mut core, &mut state, 24, |_| {
+                panic!("cancel must not delete")
+            })
+            .unwrap();
+        finish(&mut oauth, &mut core, |_, _| {
+            panic!("revalidation must not save")
+        });
+        assert_eq!(core.snapshot().workspace.program_graph, program);
+    }
+
+    #[test]
+    fn confirmed_removal_is_single_worker_irreversible_and_provider_scoped() {
+        use liucast_secrets::{MemorySecretStore, SecretKey, SecretStore};
+        let memory = Arc::new(MemorySecretStore::default());
+        for provider in [OAuthProvider::Twitch, OAuthProvider::YouTube] {
+            liucast_auth::OAuthTokenStore::new(memory.as_ref(), provider)
+                .save(&tokens())
+                .unwrap();
+        }
+        for key in [
+            SecretKey::YouTubeOAuthAccessToken,
+            SecretKey::YouTubeOAuthRefreshToken,
+            SecretKey::YouTubeStreamKey,
+            SecretKey::TwitchStreamKey,
+        ] {
+            memory.set(key, "fixture-only").unwrap();
+        }
+        let mut oauth = NativeOAuth::new(None, None).unwrap();
+        oauth.sessions[0] = Some(Session::new(tokens(), Instant::now()).unwrap());
+        oauth.sessions[1] = Some(Session::new(tokens(), Instant::now()).unwrap());
+        let mut core = UiCore::default();
+        let program = core.snapshot().workspace.program_graph;
+        let preview = core.snapshot().graph;
+        let mut state = [0; 8];
+        oauth
+            .action_with(&mut core, &mut state, 222, |_| {
+                panic!("opening must not delete")
+            })
+            .unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_memory = Arc::clone(&memory);
+        oauth
+            .action_with(&mut core, &mut state, 223, move |provider| {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                liucast_auth::OAuthTokenStore::new(worker_memory.as_ref(), provider).clear()
+            })
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            oauth.view().busy && oauth.view().twitch_validated && !oauth.view().youtube_validated
+        );
+        oauth
+            .action_with(&mut core, &mut state, 20, |_| {
+                panic!("opening accounts must not delete")
+            })
+            .unwrap();
+        assert!(core.snapshot().status.contains("Esc no cancela"));
+        assert!(oauth
+            .action_with(&mut core, &mut state, 221, |_| panic!("duplicate job"))
+            .is_err());
+        assert!(oauth
+            .action_with(&mut core, &mut state, 223, |_| panic!(
+                "duplicate confirmation must not delete"
+            ))
+            .is_err());
+        assert!(oauth
+            .spawn(OAuthProvider::Twitch, AttemptKind::Login, |_| panic!(
+                "one worker only"
+            ))
+            .is_err());
+        assert!(
+            !oauth.schedule_with(&mut core, Instant::now(), |_, _, _| panic!(
+                "one worker only"
+            ))
+        );
+        oauth.cancel();
+        assert!(oauth.removal.is_some());
+        release_tx.send(()).unwrap();
+        finish_removal(&mut oauth, &mut core);
+        for key in [
+            SecretKey::YouTubeOAuthSession,
+            SecretKey::YouTubeOAuthAccessToken,
+            SecretKey::YouTubeOAuthRefreshToken,
+        ] {
+            assert!(memory.get(key).unwrap().is_none());
+        }
+        assert!(memory.get(SecretKey::TwitchOAuthSession).unwrap().is_some());
+        for key in [SecretKey::YouTubeStreamKey, SecretKey::TwitchStreamKey] {
+            assert_eq!(memory.get(key).unwrap().as_deref(), Some("fixture-only"));
+        }
+        assert!(core.snapshot().status.contains("NO revocada"));
+        assert!(!oauth.busy() && oauth.view().twitch_validated);
+        assert_eq!(core.snapshot().workspace.program_graph, program);
+        assert_eq!(core.snapshot().graph, preview);
+        oauth
+            .action_with(&mut core, &mut state, 222, |_| {
+                panic!("opening must not delete")
+            })
+            .unwrap();
+        oauth
+            .action_with(&mut core, &mut state, 223, move |provider| {
+                liucast_auth::OAuthTokenStore::new(memory.as_ref(), provider).clear()
+            })
+            .unwrap();
+        finish_removal(&mut oauth, &mut core);
+        assert!(core.snapshot().status.contains("eliminadas o no presentes"));
+    }
+
+    #[test]
+    fn partial_removal_reports_failure_without_secrets_and_can_be_retried() {
+        use liucast_secrets::{MemorySecretStore, SecretError, SecretKey, SecretStore};
+        struct Fault(Arc<MemorySecretStore>);
+        impl SecretStore for Fault {
+            fn get(&self, key: SecretKey) -> Result<Option<String>, SecretError> {
+                self.0.get(key)
+            }
+            fn set(&self, key: SecretKey, value: &str) -> Result<(), SecretError> {
+                self.0.set(key, value)
+            }
+            fn delete(&self, key: SecretKey) -> Result<(), SecretError> {
+                if key == SecretKey::YouTubeOAuthAccessToken {
+                    Err(SecretError::Backend("fixture-private".into()))
+                } else {
+                    self.0.delete(key)
+                }
+            }
+        }
+        let memory = Arc::new(MemorySecretStore::default());
+        liucast_auth::OAuthTokenStore::new(memory.as_ref(), OAuthProvider::YouTube)
+            .save(&tokens())
+            .unwrap();
+        memory
+            .set(SecretKey::YouTubeOAuthAccessToken, "fixture-only")
+            .unwrap();
+        memory
+            .set(SecretKey::YouTubeOAuthRefreshToken, "fixture-only")
+            .unwrap();
+        let mut oauth = NativeOAuth::new(None, None).unwrap();
+        oauth.sessions[1] = Some(Session::new(tokens(), Instant::now()).unwrap());
+        let mut core = UiCore::default();
+        let mut state = [0; 8];
+        oauth
+            .action_with(&mut core, &mut state, 222, |_| {
+                panic!("opening must not delete")
+            })
+            .unwrap();
+        let faulty = Arc::clone(&memory);
+        oauth
+            .action_with(&mut core, &mut state, 223, move |provider| {
+                liucast_auth::OAuthTokenStore::new(Fault(faulty), provider).clear()
+            })
+            .unwrap();
+        finish_removal(&mut oauth, &mut core);
+        assert!(memory
+            .get(SecretKey::YouTubeOAuthSession)
+            .unwrap()
+            .is_none());
+        assert!(memory
+            .get(SecretKey::YouTubeOAuthAccessToken)
+            .unwrap()
+            .is_some());
+        assert!(memory
+            .get(SecretKey::YouTubeOAuthRefreshToken)
+            .unwrap()
+            .is_some());
+        assert!(!oauth.view().youtube_validated);
+        assert!(core.snapshot().status.contains("incompleto"));
+        assert!(!core.snapshot().status.contains("fixture-private"));
+        oauth
+            .action_with(&mut core, &mut state, 222, |_| {
+                panic!("opening must not delete")
+            })
+            .unwrap();
+        oauth
+            .action_with(&mut core, &mut state, 223, move |provider| {
+                liucast_auth::OAuthTokenStore::new(memory.as_ref(), provider).clear()
+            })
+            .unwrap();
+        finish_removal(&mut oauth, &mut core);
+        assert!(core.snapshot().status.contains("eliminadas o no presentes"));
+    }
+
+    fn finish_removal(oauth: &mut NativeOAuth, core: &mut UiCore) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !oauth.removal.as_ref().unwrap().handle.is_finished() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(oauth.poll(core));
+    }
+
     fn due_oauth() -> NativeOAuth {
         let mut oauth = NativeOAuth::new(None, Some("client".into())).unwrap();
         let mut tokens = tokens();
@@ -837,6 +1226,8 @@ mod tests {
         let program = core.snapshot().workspace.program_graph;
         let mut state = [0; 8];
         oauth.action(&mut core, &mut state, 62).unwrap();
+        assert!(!oauth.blocks_event(&liucast_ui::UiEvent::InspectorChar('x')));
+        assert!(oauth.blocks_event(&liucast_ui::UiEvent::SelectNode(1)));
         assert_eq!(state[4], 7);
         oauth.action(&mut core, &mut state, 209).unwrap();
         for ch in "new-client".chars() {
