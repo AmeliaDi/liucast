@@ -48,7 +48,7 @@ fn try_render_ui_sized(
     height: usize,
 ) -> Result<RenderedUi, UiError> {
     if let Some(state) = snapshot.design_state {
-        design::render(state, width, height)
+        design::render_live(snapshot, state, width, height)
     } else {
         Ok(render_ui_sized(snapshot, width, height))
     }

@@ -460,8 +460,26 @@ pub fn studio_design(
     input[4..12].copy_from_slice(&state);
     input[12] = x;
     input[13] = y;
+    studio_design_reply(&input)
+}
+
+/// Live engine metadata and bounded ASCII labels, never frames or credentials.
+pub fn studio_design_live(
+    width: u32,
+    height: u32,
+    state: [u32; 8],
+    payload: &[u32],
+) -> Result<Vec<u32>, BloodError> {
+    let mut input = vec![3, width, height, 0];
+    input.extend_from_slice(&state);
+    input.extend_from_slice(&[0; 4]);
+    input.extend_from_slice(payload);
+    studio_design_reply(&input)
+}
+
+fn studio_design_reply(input: &[u32]) -> Result<Vec<u32>, BloodError> {
     let mut output = vec![0; 8192];
-    global_runtime()?.studio_layout(&input, &mut output)?;
+    global_runtime()?.studio_layout(input, &mut output)?;
     let length = output[1] as usize;
     if output[0] != 2 || !(10..=output.len()).contains(&length) {
         return Err(BloodError::Unavailable(

@@ -19,9 +19,183 @@ pub fn transition(
         .map_err(|_| UiError::Native("malformed Blood design state".into()))
 }
 
+#[cfg(test)]
 pub(super) fn render(state: [u32; 8], width: usize, height: usize) -> Result<RenderedUi, UiError> {
     let reply = liucast_blood::studio_design(width as u32, height as u32, state, 0, 0, 0)
         .map_err(|error| UiError::Native(error.to_string()))?;
+    render_commands(&reply, width, height, None)
+}
+
+pub(super) fn render_live(
+    snapshot: &UiSnapshot,
+    state: [u32; 8],
+    width: usize,
+    height: usize,
+) -> Result<RenderedUi, UiError> {
+    use liucast_graph::{CaptureNodeKind, NodeKind};
+    let node_start = (((state[7] >> 8) & 255) as usize)
+        .min(snapshot.graph.nodes.len().saturating_sub(1) / 6)
+        * 6;
+    let scene_start =
+        (((state[7] >> 16) & 255) as usize).min(snapshot.scenes.len().saturating_sub(1) / 2) * 2;
+    let record_available = snapshot.target_os == "linux"
+        && snapshot.workspace.program_graph.nodes.iter().any(|node| {
+            !node.bypass
+                && !node.muted
+                && matches!(
+                    node.kind,
+                    NodeKind::Capture(
+                        CaptureNodeKind::WaylandPortal
+                            | CaptureNodeKind::PipeWire
+                            | CaptureNodeKind::DrmKms
+                    )
+                )
+        });
+    let flags = u32::from(snapshot.recording)
+        | (u32::from(snapshot.graph_valid && !snapshot.recording && !snapshot.streaming) << 1)
+        | (u32::from(snapshot.workspace.can_undo) << 2)
+        | (u32::from(snapshot.workspace.can_redo) << 3)
+        | (u32::from(record_available) << 5)
+        | (u32::from(node_start + 6 < snapshot.graph.nodes.len()) << 7)
+        | (u32::from(node_start > 0) << 8)
+        | (u32::from(scene_start + 2 < snapshot.scenes.len()) << 9)
+        | (u32::from(scene_start > 0) << 10);
+    let mut payload = vec![
+        flags,
+        snapshot.graph.nodes.len().saturating_sub(node_start).min(6) as u32,
+        snapshot.scenes.len().saturating_sub(scene_start).min(2) as u32,
+        snapshot
+            .graph
+            .nodes
+            .iter()
+            .skip(node_start)
+            .take(6)
+            .position(|node| Some(node.id) == snapshot.selected_node)
+            .map_or(0, |index| index as u32 + 1),
+        snapshot
+            .scenes
+            .iter()
+            .skip(scene_start)
+            .take(2)
+            .position(|scene| scene.id == snapshot.active_scene)
+            .map_or(0, |index| index as u32 + 1),
+        u32::from(snapshot.mic_muted),
+        u32::from(snapshot.master_muted),
+        (snapshot.mic_level.clamp(0.0, 1.0) * 1000.0) as u32,
+        (snapshot.master_level.clamp(0.0, 1.0) * 1000.0) as u32,
+    ];
+    for index in 0..6 {
+        let ports = snapshot
+            .graph
+            .nodes
+            .get(node_start + index)
+            .map(|node| node.kind.ports());
+        for side in [
+            ports.map_or(&[][..], |ports| ports.0),
+            ports.map_or(&[][..], |ports| ports.1),
+        ] {
+            if side.len() > 8 {
+                return Err(UiError::Native(
+                    "Blood node card supports at most eight ports per side".into(),
+                ));
+            }
+            let mut packed = 0;
+            for (index, port) in side.iter().enumerate() {
+                let kind = match port.kind {
+                    PortKind::Video => 1,
+                    PortKind::Audio => 2,
+                    PortKind::Widget => 3,
+                    PortKind::Control => 4,
+                };
+                packed |= kind << (index * 4);
+            }
+            payload.push(packed);
+        }
+    }
+    let mut labels = Vec::new();
+    for index in 0..2 {
+        labels.push(
+            snapshot
+                .scenes
+                .get(scene_start + index)
+                .map_or("", |scene| scene.name.as_str())
+                .to_string(),
+        );
+    }
+    for index in 0..6 {
+        labels.push(
+            snapshot
+                .graph
+                .nodes
+                .get(node_start + index)
+                .map_or("", |node| node.kind.name())
+                .to_string(),
+        );
+    }
+    labels.push(snapshot.status.clone());
+    labels.push(format!(
+        "{} | {}",
+        if snapshot.recording {
+            "GRABANDO"
+        } else {
+            "EN ESPERA"
+        },
+        telemetry_line(snapshot)
+    ));
+    for label in labels {
+        let ascii: Vec<u32> = label
+            .chars()
+            .take(512)
+            .map(|ch| {
+                u32::from(if ch.is_ascii() && !ch.is_ascii_control() {
+                    ch
+                } else {
+                    '?'
+                })
+            })
+            .collect();
+        payload.push(ascii.len() as u32);
+        payload.extend(ascii);
+    }
+    let visible = &snapshot.graph.nodes[node_start..snapshot.graph.nodes.len().min(node_start + 6)];
+    let mut edges = Vec::new();
+    for edge in &snapshot.graph.edges {
+        if let (Some(from), Some(to)) = (
+            visible.iter().position(|node| node.id == edge.from_node),
+            visible.iter().position(|node| node.id == edge.to_node),
+        ) {
+            let ports = visible[from].kind.ports().1;
+            let port = ports
+                .get(usize::from(edge.from_port))
+                .ok_or_else(|| UiError::Native("graph edge source port not found".into()))?;
+            let color = match port.kind {
+                PortKind::Video => 1,
+                PortKind::Audio => 2,
+                PortKind::Widget => 3,
+                PortKind::Control => 4,
+            };
+            edges.extend_from_slice(&[
+                from as u32,
+                u32::from(edge.from_port),
+                to as u32,
+                u32::from(edge.to_port),
+                color,
+            ]);
+        }
+    }
+    payload.push((edges.len() / 5) as u32);
+    payload.extend(edges);
+    let reply = liucast_blood::studio_design_live(width as u32, height as u32, state, &payload)
+        .map_err(|error| UiError::Native(error.to_string()))?;
+    render_commands(&reply, width, height, Some(snapshot))
+}
+
+fn render_commands(
+    reply: &[u32],
+    width: usize,
+    height: usize,
+    snapshot: Option<&UiSnapshot>,
+) -> Result<RenderedUi, UiError> {
     let mut pixels = vec![0; width * height];
     let mut hitmap = HitMap {
         window: (width as i32, height as i32),
@@ -45,6 +219,27 @@ pub(super) fn render(state: [u32; 8], width: usize, height: usize) -> Result<Ren
         }
         match kind {
             4 if length == 0 && hit == 0 => hitmap.regions.clear(),
+            5 if length == 0 && hit <= 1 => {
+                let snapshot = snapshot.ok_or_else(|| {
+                    UiError::Native("live monitor without engine snapshot".into())
+                })?;
+                let slot = if hit == 0 {
+                    snapshot.preview.slot(snapshot.active_canvas)
+                } else {
+                    snapshot
+                        .workspace
+                        .program_preview
+                        .slot(snapshot.active_canvas)
+                };
+                let available = Rect::new(f64::from(x), f64::from(y), f64::from(w), f64::from(h));
+                let spec = snapshot
+                    .canvases
+                    .iter()
+                    .find(|canvas| canvas.id == snapshot.active_canvas)
+                    .ok_or_else(|| UiError::Native("live monitor canvas not found".into()))?;
+                let video = fit_canvas(spec.width, spec.height, available);
+                draw_preview_monitor(&mut pixels, width, height, video, slot, false);
+            }
             1 | 3 if length == 0 => {
                 rectangle(
                     &mut pixels,
@@ -120,6 +315,7 @@ pub(super) fn render(state: [u32; 8], width: usize, height: usize) -> Result<Ren
 mod tests {
     use super::super::interaction::{Interaction, Key, Modifiers};
     use super::*;
+    use liucast_ui_core::{UiCore, UiCoreEvent};
     use std::collections::VecDeque;
 
     fn transition(state: [u32; 8], action: u32, x: u32, y: u32) -> Result<[u32; 8], UiError> {
@@ -383,8 +579,13 @@ mod tests {
                 transition(base, 22, 0, 0).unwrap(),
             ),
             ("blood-inicio-1280x720", 1280, 720, initial_state()),
+            ("blood-motor-1280x720", 1280, 720, base),
         ] {
-            let ui = render(state, w, h).unwrap();
+            let ui = if name == "blood-motor-1280x720" {
+                render_live(&UiSnapshot::from_core(&UiCore::default()), state, w, h).unwrap()
+            } else {
+                render(state, w, h).unwrap()
+            };
             let stride = (w * 3 + 3) & !3;
             let mut bytes = vec![0; 54 + stride * h];
             bytes[..2].copy_from_slice(b"BM");
@@ -405,5 +606,109 @@ mod tests {
             }
             std::fs::write(directory.join(format!("{name}.bmp")), bytes).unwrap();
         }
+    }
+
+    #[test]
+    fn live_monitors_use_independent_engine_frames_without_chrome_or_copies() {
+        let mut core = UiCore::default();
+        core.set_preview_frame(CANVAS_LANDSCAPE, 1, 1, 1, vec![0x112233])
+            .unwrap();
+        core.apply(UiCoreEvent::StudioCut).unwrap();
+        core.set_preview_frame(CANVAS_LANDSCAPE, 2, 1, 1, vec![0x445566])
+            .unwrap();
+        let snapshot = UiSnapshot::from_core(&core);
+        let state = transition(initial_state(), 24, 0, 0).unwrap();
+        let rendered = render_live(&snapshot, state, 1280, 720).unwrap();
+        assert_eq!(rendered.pixels[120 * 1280 + 300], 0x445566);
+        assert_eq!(rendered.pixels[120 * 1280 + 980], 0x112233);
+        let mut effects = state;
+        effects[7] = 3;
+        let decorated = render_live(&snapshot, effects, 1280, 720).unwrap();
+        for y in 72..state[2] as usize + 26 {
+            for x in 20..560 {
+                assert_eq!(
+                    rendered.pixels[y * 1280 + x],
+                    decorated.pixels[y * 1280 + x]
+                );
+                assert_eq!(
+                    rendered.pixels[y * 1280 + 1279 - x],
+                    decorated.pixels[y * 1280 + 1279 - x]
+                );
+            }
+        }
+        assert!(std::sync::Arc::ptr_eq(
+            &snapshot.preview.landscape.pixels,
+            &core.preview().landscape.pixels
+        ));
+        let mut unsupported = snapshot.clone();
+        unsupported.target_os = "windows".into();
+        assert!(
+            render_live(&unsupported, state, 1280, 720)
+                .unwrap()
+                .hitmap
+                .regions
+                .iter()
+                .all(|region| region.hit != UiHit::Design(3)),
+            "unsupported platform must not enable real recording"
+        );
+        for (index, node) in snapshot.graph.nodes.iter().take(6).enumerate() {
+            let (inputs, outputs) = node.kind.ports();
+            for (offset, ports) in [(0, inputs), (8, outputs)] {
+                for port in 0..ports.len() {
+                    let id = 100 + index as u32 * 16 + offset + port as u32;
+                    assert!(
+                        rendered
+                            .hitmap
+                            .regions
+                            .iter()
+                            .any(|region| region.hit == UiHit::Design(id)),
+                        "missing actual port {id}"
+                    );
+                }
+            }
+        }
+        let mut renamed = snapshot.clone();
+        renamed.scenes[0].name = "ACTUAL ENGINE SCENE".into();
+        assert_ne!(
+            render_live(&renamed, state, 1280, 720).unwrap().pixels,
+            rendered.pixels
+        );
+        let mut disconnected = snapshot.clone();
+        disconnected.graph.edges.clear();
+        let without_wires = render_live(&disconnected, state, 1280, 720).unwrap();
+        assert!(
+            (state[2] as usize + 140..608).any(|y| (240..1000)
+                .any(|x| rendered.pixels[y * 1280 + x] != without_wires.pixels[y * 1280 + x])),
+            "editor must draw actual graph edges, not preset wires"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_blood_live_renderer() {
+        let mut core = UiCore::default();
+        core.set_preview_frame(CANVAS_LANDSCAPE, 1, 320, 180, vec![0x112233; 320 * 180])
+            .unwrap();
+        core.apply(UiCoreEvent::StudioCut).unwrap();
+        let snapshot = UiSnapshot::from_core(&core);
+        let state = transition(initial_state(), 24, 0, 0).unwrap();
+        let rss_before = liucast_sys::rss_kb();
+        for live in [false, true] {
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                let frame = if live {
+                    render_live(&snapshot, state, 1280, 720).unwrap()
+                } else {
+                    super::super::render_ui_sized(&snapshot, 1280, 720)
+                };
+                std::hint::black_box(frame);
+            }
+            eprintln!(
+                "renderer={} frames=100 average_ms={:.3}",
+                if live { "blood-live" } else { "legacy" },
+                start.elapsed().as_secs_f64() * 10.0
+            );
+        }
+        eprintln!("RSS before/after kB: {:?}/{:?}; fixture frames shared, no recording or physical capture", rss_before, liucast_sys::rss_kb());
     }
 }

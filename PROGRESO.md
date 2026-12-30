@@ -557,3 +557,106 @@ a la Parte 3; no se iniciaron como sustituto del diseño prioritario.
 
 **Pausa solicitada al entregar la maqueta navegable.** Esperar aprobación del
 usuario antes de Parte 2. El producto global y las Partes 2/3 no están terminados.
+
+## 12. Parte 2 aprobada: primer enlace del estudio Blood con el motor
+
+2026-12-30. El usuario aprobó continuar todas las partes. Leídos estado e
+historial Git, HANDOFF_OPT y PROGRESO; CLAUDE.md no aparece en proyecto/padre.
+Partida limpia en **5dee2b8**, conservando **4913205** como respaldo. No se
+abrió `.ok`, no se analizaron imágenes, no se emitió a plataformas externas,
+no hubo push ni dependencias nuevas. La aprobación anterior ya no bloquea
+la Parte 2: esta entrega es un incremento, no su finalización completa.
+
+### Conectado y probado offline
+
+- El bucle nativo `ui --blood-design` ahora usa UiCore y los workers de captura
+  independiente/grabación existentes. No arranca una maqueta aislada ni invoca
+  el diseño viejo. PREVIEW funciona sin grabar si hay una captura real activa;
+  la prueba de esta parte no abrió una captura física ni una ventana.
+- Blood recibe metadatos v3: escenas/nodos reales paginados (2/6 por página),
+  selección, capacidades, audio, estado, telemetría, tipos de puertos y enlaces.
+  Se eliminaron los nombres y cables de ejemplo de la ruta conectada. El host
+  pinta PREVIEW y PROGRAM desde sus buffers independientes y compartidos por
+  Arc; no envía píxeles ni secretos a Blood.
+- Selección/agregado de fuente Portal, LUT, texto, mezcla de audio y salida
+  MKV llegan al grafo editable. ESCALA independiente no existe y está marcado
+  deshabilitado. Clic en puertos reales inicia/completa conexiones, incluso
+  entre páginas; el motor valida tipos/ciclos. Los cables representan solo
+  conexiones reales cuyos extremos están en la página visible.
+- CUT publica PREVIEW a PROGRAM. Edición, bypass, deshacer/rehacer y nuevas
+  fuentes no cambian PROGRAM antes de CUT. FUNDIDO y CUT durante grabación
+  conservan su rechazo explícito; no se simula una transición.
+- MIC/MASTER mute y +/- ganancia usan eventos y mezclador existentes; vúmetros
+  proceden de niveles del motor, nunca de animaciones aleatorias. SISTEMA sigue
+  sin loopback. GRABAR/DETENER llama al worker local Linux; Windows muestra la
+  grabación no disponible. Solo la ruta offline y la integración de eventos se
+  probaron ahora, no una sesión física iniciada desde el nuevo botón.
+- Divisores actualizan y guardan el layout existente; recarga comprobada.
+  Ctrl+S guarda, Ctrl+Z/Y historial, b bypass y Supr borrar. Los controles de
+  login/stream keys/archivo LUT explican que aún no están conectados y no piden
+  ni guardan secretos. EMITIR se bloquea también en el adaptador de eventos.
+- Nuevo módulo pequeño `crates/app/src/blood_studio.rs`: traducción de acciones
+  y persistencia, sin duplicar lógica del motor. Documentada la frontera v3
+  en `docs/blood-rust-boundary.md`; UI vieja retenida hasta paridad completa.
+
+### Evidencia y clasificación
+
+| Estado | Resultado |
+|---|---|
+| Hecho y probado | `verify` PASS: **634 Rust pasan, 0 fallan, 14 ignoradas**; se conservan todas las anteriores y se añade un benchmark manual |
+| Hecho y probado | Blood check/test/lint PASS: **10 pruebas compartidas**, una nueva sobre metadatos truncados/selección inválida sin escrituras |
+| Hecho y probado | Regresiones de agregado/LUT, enlace entre páginas, bypass/historial y CUT; persistencia de paneles y mixer; monitores independientes, tipos de puertos y cables del modelo real, efectos fuera del vídeo y almacenamiento compartido |
+| Hecho y probado | `matrix` **4/4** check/Clippy estricto; `ui --blood-design --headless`; exportador manual y benchmark release ejecutados explícitamente |
+| Hecho sin probar | Ventana nativa, captura/permiso portal y GRABAR/DETENER físicos desde el nuevo diseño; escalado/DPI, cambios PCM desde sus botones y ejecución Windows/ARM64 |
+| Pendiente | Parámetros/archivo LUT y widgets en el nuevo inspector, arrastre de nodos, búsqueda textual, CRUD completo de escenas/fuentes, FUNDIDO real/CUT durante grabación, OAuth/llavero y puente audiovisual RTMPS local; QA física/soak y 50 % Blood |
+
+| Plataforma / arquitectura | Compilación comprobada | Ejecución de esta parte | Sin probar |
+|---|---|---|---|
+| Linux x64 | Binario debug/release de pruebas con Blood real; check/Clippy | Regresiones, headless y benchmark | Captura/grabación desde ventana nativa |
+| Linux ARM64 | Check/Clippy; matrix omite runtime Blood | No | Enlace y runtime del nuevo incremento |
+| Windows x64 | Check/Clippy; matrix omite construir DLL Blood | No | Enlace/DLL, runtime y captura/grabación |
+| Windows ARM64 | Check/Clippy; matrix omite construir DLL Blood | No | Enlace/DLL, runtime y captura/grabación |
+
+La matriz no equivale a ejecución ni a un enlace release de los destinos
+cruzados. No se amplían las afirmaciones de plataforma de etapas anteriores.
+
+### Medición release de dibujado, no del pipeline dual
+
+Mismo proceso, resolución 1280x720, 100 frames por renderer y dos buffers de
+prueba compartidos 320x180. Orden legacy y después Blood; los layouts difieren.
+
+| Renderer | Media por frame |
+|---|---:|
+| Estudio legacy | **4,427 ms** |
+| Estudio Blood conectado | **1,079 ms** |
+
+RSS antes/después: **49.104 / 53.876 kB**. La subida de 4.772 kB incluye caches
+y allocaciones; **no prueba estabilidad ni ausencia de fugas**. No se midió
+captura física, upload de ventana, CPU total ni grabación dual en esta prueba.
+La media inferior a 33,3 ms no demuestra por sí sola fluidez nativa 30 fps.
+Las cifras dual 1080p30 anteriores siguen siendo históricas del motor, no un
+benchmark integrado de esta UI.
+
+Reproducción:
+
+```bash
+cargo test --release -p liucast-ui benchmark_blood_live_renderer -- --ignored --nocapture
+```
+
+### Captura y cuota Blood
+
+`docs/capturas/blood-motor-1280x720.bmp`: **2.764.854 bytes**, framebuffer del
+snapshot real del motor sin señal, no una sesión grabando simulada. Solo se
+comprobó escritura y tamaño por metadatos; no se abrió ni evaluó. Las cinco
+capturas de la maqueta anterior se conservaron.
+
+`cargo run -p xtask -- loc`: Rust **68.966**, Blood **405**, Assembly separado
+**0**, Blood **0,583817 %**. Mismo scanner léxico y exclusiones documentadas.
+**La cuota del 50 % sigue incumplida**; no se añadió relleno. La modularización
+de medios y migración masiva aún no se consideran hechas.
+
+Siguiente incremento: inspector y archivo LUT con errores visibles; luego
+configuración OAuth real (requiere aplicaciones de desarrollador registradas)
+y credenciales solo en almacén seguro, y RTMPS audiovisual contra servidor
+local antes de habilitar EMITIR. El proyecto sigue en curso sin nueva pausa de
+aprobación; los controles incompletos y las limitaciones se mantienen explícitos.

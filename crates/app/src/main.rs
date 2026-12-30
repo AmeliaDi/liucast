@@ -1,4 +1,5 @@
 use std::env;
+mod blood_studio;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 #[cfg(target_os = "linux")]
@@ -229,9 +230,12 @@ Usage:\n\
                                  stability loop publishing mock events and
                                  sampling RSS without opening a window
   liucast ui --blood-design [--headless] [--duration-ms N]
-                                 Independent Blood mockup; no media, network or
-                                 secrets. F1 setup, F2 login, F3 keys, F4 LUT,
-                                 Tab catalog, +/- zoom, h/l pan, Esc close
+                                 Independent Blood design with engine-backed
+                                 PREVIEW/PROGRAM, CUT, nodes and local recording.
+                                 Headless does not open capture or network.
+                                 F1 setup, F2/F3/F4 unavailable-control details,
+                                 Tab catalog, +/- zoom, h/l pan, b bypass,
+                                 Ctrl+Z/Y history, Ctrl+S save, Esc close
   liucast --version             Print version\n\
   liucast --help                Print this help\n\
 \n\
@@ -3691,12 +3695,8 @@ fn run_headless_stability(core: &mut UiCore, duration_ms: u64, mock: bool) -> Re
     Ok(())
 }
 
-fn run_blood_design(headless: bool, duration_ms: u64) -> Result<(), String> {
-    let mut backend = if headless {
-        NativeBackend::headless()
-    } else {
-        NativeBackend::new().map_err(|error| error.to_string())?
-    };
+fn run_blood_design_headless(duration_ms: u64) -> Result<(), String> {
+    let mut backend = NativeBackend::headless();
     let core = UiCore::default();
     let mut state = liucast_ui::blood_design_initial_state();
     let start = Instant::now();
@@ -3716,8 +3716,8 @@ fn run_blood_design(headless: bool, duration_ms: u64) -> Result<(), String> {
                 _ => return Err("unexpected engine event in independent Blood design".into()),
             }
         }
-        if headless && (duration_ms == 0 || start.elapsed() >= Duration::from_millis(duration_ms)) {
-            outln!("Blood design: local mockup rendered; no capture, OAuth, secrets or output sessions opened");
+        if duration_ms == 0 || start.elapsed() >= Duration::from_millis(duration_ms) {
+            outln!("Blood studio: engine snapshot rendered headlessly; no capture, OAuth, secrets or output sessions opened");
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(33));
@@ -3754,11 +3754,8 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
     if duration_ms > 0 && !headless {
         return Err("--duration-ms requires --headless".into());
     }
-    if blood_design {
-        if mock {
-            return Err("--mock cannot be used with the isolated --blood-design UI".into());
-        }
-        return run_blood_design(headless, duration_ms);
+    if blood_design && mock {
+        return Err("--mock cannot be used with the --blood-design UI".into());
     }
     let mut core = UiCore::default();
     if mock {
@@ -3794,6 +3791,9 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
             .collect::<Vec<_>>()
     );
     if backend.kind() == NativeBackendKind::Headless {
+        if blood_design {
+            return run_blood_design_headless(duration_ms);
+        }
         if duration_ms > 0 {
             outln!("ui: headless stability loop duration_ms={duration_ms} mock={mock} tick_ms=50");
             return run_headless_stability(&mut core, duration_ms, mock);
@@ -3807,6 +3807,7 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
 
     let layout_path = ui_layout_path();
     load_ui_layout(&mut core, &layout_path);
+    let mut design_state = blood_design.then(|| blood_studio::initial_state(&core));
     match probe_hardware(&ProbeOptions::default()) {
         Ok(profile) => {
             let verified = profile
@@ -3857,25 +3858,41 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
             continue;
         }
         if redraw || backend.wants_redraw() {
-            backend
-                .present(&UiSnapshot::from_core(&core))
-                .map_err(|error| {
-                    liucast_log::error!("app::ui", "present failed: {error}");
-                    error.to_string()
-                })?;
+            let mut snapshot = UiSnapshot::from_core(&core);
+            snapshot.design_state = design_state;
+            backend.present(&snapshot).map_err(|error| {
+                liucast_log::error!("app::ui", "present failed: {error}");
+                error.to_string()
+            })?;
             redraw = false;
         }
         let mut event = backend.poll_event().map_err(|error| error.to_string())?;
         let had_event = event.is_some();
         while let Some(next_event) = event {
             liucast_log::debug!("app::ui", "event: {next_event:?}");
-            apply_ui_event(
-                &mut core,
-                &mut recording,
-                &layout_path,
-                next_event,
-                &mut quit,
-            );
+            if let (Some(state), UiEvent::DesignAction { action, x, y, size }) =
+                (&mut design_state, &next_event)
+            {
+                if let Err(error) = blood_studio::apply(
+                    &mut core,
+                    &mut recording,
+                    &layout_path,
+                    state,
+                    *action,
+                    [*x, *y],
+                    *size,
+                ) {
+                    core.set_status(format!("BLOOD: {error}"));
+                }
+            } else {
+                apply_ui_event(
+                    &mut core,
+                    &mut recording,
+                    &layout_path,
+                    next_event,
+                    &mut quit,
+                );
+            }
             if quit {
                 break;
             }

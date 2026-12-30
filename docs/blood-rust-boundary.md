@@ -44,6 +44,36 @@ antes de escribir. Los buffers pertenecen a Rust y sólo duran la llamada.
 El renderer usa estas reglas reales; si Blood no está disponible, muestra y
 registra explícitamente el fallback Rust. No se trasladan frames ni audio.
 
+### Diseño independiente: mensajes v2/v3 sobre la misma exportación
+
+La UI nueva usa `blood/core/design.blood`, sin reutilizar el layout legacy.
+Se mantiene la exportación `liucast_blood_studio_layout_v1` para no cambiar
+los símbolos de la DLL. La versión del **mensaje** identifica cada ruta:
+
+- v2: 16 palabras, `[2, ancho, alto, acción, estado_local[8], x, y, 0, 0]`.
+  Permite pruebas de maqueta y transiciones locales sin motor.
+- v3: mismo prefijo de 16 palabras con versión 3, nueve palabras de capacidades
+  y estado del motor, doce palabras de tipos de puertos (entrada/salida por
+  seis nodos), diez etiquetas ASCII prefijadas por longitud y una lista de
+  conexiones. Cada conexión son cinco palabras: índices de nodo origen/destino,
+  puertos y tipo. Las etiquetas tienen hasta 512 caracteres; se valida tamaño,
+  selección, número de conexiones y límites antes de escribir la respuesta.
+
+La respuesta conserva `[2, longitud_total, estado_local[8], comandos...]`.
+Cada comando tiene ocho palabras: tipo, x, y, ancho, alto, color, acción/bus y
+longitud de texto; después aparecen las palabras de texto ASCII. Tipos:
+rectángulo (1), texto (2), panel recortado (3), barrera modal de entrada (4) y
+monitor del motor (5, bus 0 PREVIEW/1 PROGRAM). Rust valida los comandos y
+rasteriza; el tipo 5 usa los buffers `Arc<Vec<u32>>` del snapshot **después**
+de volver de Blood. No cruzan la frontera píxeles, audio, claves ni tokens.
+
+`crates/app/src/blood_studio.rs` adapta acciones a eventos existentes del motor:
+selección, agregado/enlace de nodos, CUT, historial/bypass, mixer y grabación
+local. Los eventos de emisión están bloqueados en este adaptador. El bucle
+nativo reutiliza los workers existentes; headless renderiza el snapshot sin
+arrancar captura ni salidas. El fallo de Blood en la UI nueva es explícito,
+no una sustitución silenciosa por el diseño viejo.
+
 ## Sonda actual
 
 La sonda de Fase 0 ejercita las dos direcciones de llamada:

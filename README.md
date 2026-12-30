@@ -203,27 +203,43 @@ Cambios por versión en [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Ejecutar
 
-### Maqueta independiente: nuevo estudio en Blood
+### Nuevo estudio independiente en Blood
 
 `cargo run -p liucast-app -- ui --blood-design` abre el nuevo diseño separado
-del motor. Su geometría, textos, catálogo de nodos, navegación y estados locales
+de la lógica del motor. Su geometría, textos, catálogo de nodos, navegación y estados locales
 se calculan en `blood/core/design.blood`; Rust rasteriza los comandos y adapta
 la entrada X11/Win32. La UI anterior sigue disponible con `ui`, sin el flag.
 
-PREVIEW y PROGRAMA permanecen visibles; paneles ajustables mediante los tres
-divisores, zoom y desplazamiento, escenas/fuentes, inspector, mezclador y barra
-de estado. Atajos: F1 asistente, F2 login, F3 stream keys, F4 LUT, Tab catálogo,
-`+`/`-` zoom, `h`/`l` desplazamiento y Esc cerrar. Brillo y scanlines solo
+PREVIEW y PROGRAMA usan buffers independientes del motor; editar PREVIEW no
+cambia PROGRAM hasta CORTAR. La captura independiente corre en Linux cuando
+existe una fuente real activa, sin requerir grabación. FUNDIDO y CORTAR durante
+grabación siguen sin estar disponibles. Los seis nodos y dos escenas visibles
+son páginas del modelo real, no ejemplos fijos; los puertos y cables corresponden
+al grafo tipado. Clic en un puerto inicia el enlace y clic en otro lo completa.
+
+Paneles ajustables mediante los tres divisores y guardados en el layout,
+zoom/desplazamiento, inspector, mezclador MIC/MASTER y barra de estado.
+Atajos: F1 asistente, F2 login, F3 stream keys, F4 LUT, Tab catálogo,
+`+`/`-` zoom, `h`/`l` desplazamiento, `b` bypass, Supr borrar nodo,
+Ctrl+Z/Y historial, Ctrl+S guardar y Esc cerrar. Brillo y scanlines solo
 afectan al editor, nunca al vídeo. Los tamaños y clics se prueban sin analizar
 imágenes; las capturas para revisión humana están en `docs/capturas/blood-*.bmp`.
 
-**Es una maqueta, no una sesión de medios:** no captura, graba, emite, inicia
-OAuth ni pide/guarda secretos. Los controles no conectados muestran `[--]` o
-`PARTE 2` y explican su estado al pulsarlos. El catálogo permite seleccionar
-tipos; filtrado textual, edición real del grafo, historial, parámetros LUT,
-persistencia de paneles y conexión al motor quedan para después de aprobación.
-La prueba headless es `cargo run -p liucast-app -- ui --blood-design --headless`.
-No admite `--mock`, que pertenece a la interfaz anterior.
+**Integración parcial, no producto terminado:** selección/agregado/conexión de
+nodos, bypass e historial llegan al motor; GRABAR/DETENER usan su worker local
+Linux y muestran errores reales. Las pruebas de esta integración son offline,
+no demuestran captura/grabación física desde la ventana nueva. MIC/MASTER
+mute y ganancia llegan al mezclador existente; SISTEMA no tiene captura loopback.
+EMITIR queda bloqueado hasta validar RTMPS audiovisual local. Login, stream keys,
+configuración del archivo LUT, escala independiente y búsqueda textual siguen
+sin conectarse: no hay logins simulados ni entrada de secretos. Sus controles
+muestran `[--]` o explican la indisponibilidad al pulsarlos.
+
+`cargo run -p liucast-app -- ui --blood-design --headless` solo renderiza el
+snapshot del motor; no abre captura, grabación, red ni almacenes de secretos.
+No admite `--mock`, que pertenece a la interfaz anterior. Las capturas antiguas
+`blood-estudio-*` son de la maqueta aprobada; `blood-motor-1280x720.bmp` muestra
+el nuevo snapshot del motor sin señal, guardado sin analizar imágenes.
 
 `cargo run -p xtask -- loc` mide líneas propias de producción Rust/Blood/Assembly
 en `crates/` y `blood/`, excluyendo pruebas, manifiestos, generados, terceros y

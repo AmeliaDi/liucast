@@ -685,6 +685,23 @@ impl Interaction {
 
     pub(crate) fn key_with(&mut self, key: Key, mods: Modifiers, out: &mut VecDeque<UiEvent>) {
         if self.design_mode {
+            if mods.ctrl {
+                let action = match key {
+                    Key::Char('z' | 'Z') => Some(if mods.shift { 67 } else { 66 }),
+                    Key::Char('y' | 'Y') => Some(67),
+                    Key::Char('s' | 'S') => Some(94),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    out.push_back(UiEvent::DesignAction {
+                        action,
+                        x: 0,
+                        y: 0,
+                        size: self.design_size,
+                    });
+                }
+                return;
+            }
             let action = match key {
                 Key::Escape => Some(24),
                 Key::F1 => Some(23),
@@ -698,6 +715,8 @@ impl Interaction {
                 Key::Char('-') => Some(26),
                 Key::Char('h') => Some(27),
                 Key::Char('l') => Some(28),
+                Key::Char('b') => Some(68),
+                Key::Delete => Some(82),
                 _ => None,
             };
             if let Some(action) = action {
