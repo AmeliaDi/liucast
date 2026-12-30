@@ -244,6 +244,11 @@ escala independiente y búsqueda textual siguen
 sin conectarse: no hay logins simulados ni entrada de secretos. Sus controles
 muestran `[--]` o explican la indisponibilidad al pulsarlos.
 
+El modal LOGIN mantiene Twitch/YouTube deshabilitados hasta completar el flujo
+nativo. Los registros, permisos minimos y limites comprobados estan en
+[OAuth de escritorio](docs/oauth-setup.md). El retorno local ya es acotado y
+cancelable; eso no equivale a un login real ni a permisos para emitir.
+
 `cargo run -p liucast-app -- ui --blood-design --headless` solo renderiza el
 snapshot del motor; no abre captura, grabación, red ni almacenes de secretos.
 No admite `--mock`, que pertenece a la interfaz anterior. Las capturas antiguas

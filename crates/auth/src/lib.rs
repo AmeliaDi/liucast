@@ -1,4 +1,5 @@
 use std::fmt;
+mod callback;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum OAuthProvider {
@@ -63,10 +64,19 @@ pub struct ProviderConfig {
     pub extra_authorization_params: Vec<(String, String)>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct PkcePair {
     pub verifier: String,
     pub challenge: String,
+}
+
+impl fmt::Debug for PkcePair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PkcePair")
+            .field("verifier", &"<redacted>")
+            .field("challenge", &self.challenge)
+            .finish()
+    }
 }
 
 impl PkcePair {
@@ -115,6 +125,7 @@ pub enum AuthError {
     Tls(String),
     TlsUnavailable,
     Unsupported(&'static str),
+    Cancelled,
 }
 
 impl fmt::Display for AuthError {
@@ -132,6 +143,7 @@ impl fmt::Display for AuthError {
                 "OAuth token exchange requires an unavailable TLS transport"
             ),
             Self::Unsupported(feature) => write!(f, "unsupported OAuth feature: {feature}"),
+            Self::Cancelled => write!(f, "OAuth authorization cancelled"),
         }
     }
 }
@@ -328,9 +340,8 @@ fn encode_form(parameters: &[(&str, String)]) -> String {
 fn parse_token_response(response: http::HttpResponse) -> Result<OAuthTokens, AuthError> {
     if !(200..300).contains(&response.status) {
         return Err(AuthError::Http(format!(
-            "token endpoint returned HTTP {}: {}",
-            response.status,
-            String::from_utf8_lossy(&response.body)
+            "token endpoint returned HTTP {}",
+            response.status
         )));
     }
     let text = std::str::from_utf8(&response.body)
@@ -355,10 +366,22 @@ fn parse_token_response(response: http::HttpResponse) -> Result<OAuthTokens, Aut
         .get("expires_in")
         .and_then(|value| value.as_f64())
         .map(|value| value.max(0.0) as u64);
-    let scope = json
-        .get("scope")
-        .and_then(|value| value.as_str())
-        .map(str::to_string);
+    let scope = match json.get("scope") {
+        None | Some(liucast_encoding::JsonValue::Null) => None,
+        Some(liucast_encoding::JsonValue::String(value)) => Some(value.clone()),
+        Some(liucast_encoding::JsonValue::Array(values)) => {
+            let scopes: Result<Vec<_>, _> = values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .ok_or_else(|| AuthError::Json("scope array must contain strings".into()))
+                })
+                .collect();
+            Some(scopes?.join(" "))
+        }
+        Some(_) => return Err(AuthError::Json("scope must be a string or array".into())),
+    };
     Ok(OAuthTokens {
         access_token,
         refresh_token,
@@ -375,7 +398,12 @@ pub struct LoopbackReceiver {
 
 impl LoopbackReceiver {
     pub fn bind() -> Result<Self, AuthError> {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+        Self::bind_port(0)
+    }
+
+    /// A fixed port is useful for providers requiring an exact registered URI.
+    pub fn bind_port(port: u16) -> Result<Self, AuthError> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port))
             .map_err(|error| AuthError::Io(error.to_string()))?;
         let port = listener
             .local_addr()
@@ -393,79 +421,21 @@ impl LoopbackReceiver {
         expected_state: &str,
         timeout: std::time::Duration,
     ) -> Result<String, AuthError> {
-        self.listener
-            .set_nonblocking(true)
-            .map_err(|error| AuthError::Io(error.to_string()))?;
-        let deadline = std::time::Instant::now() + timeout;
-        let (mut stream, _) = loop {
-            match self.listener.accept() {
-                Ok(connection) => break connection,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(AuthError::Io(
-                            "timed out waiting for the OAuth redirect".into(),
-                        ));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(error) => return Err(AuthError::Io(error.to_string())),
-            }
-        };
-        stream
-            .set_nonblocking(false)
-            .map_err(|error| AuthError::Io(error.to_string()))?;
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|error| AuthError::Io(error.to_string()))?;
-        let mut request = Vec::new();
-        let mut buffer = [0_u8; 1024];
-        use std::io::Read;
-        loop {
-            let read = stream
-                .read(&mut buffer)
-                .map_err(|error| AuthError::Io(error.to_string()))?;
-            if read == 0 {
-                break;
-            }
-            request.extend_from_slice(&buffer[..read]);
-            if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
-            }
-        }
-        let text = String::from_utf8_lossy(&request);
-        let first_line = text.lines().next().unwrap_or_default();
-        let path = first_line.split_whitespace().nth(1).unwrap_or_default();
-        let query = path.split_once('?').map(|(_, query)| query).unwrap_or("");
-        let mut code = None;
-        let mut state = None;
-        for pair in query.split('&') {
-            if let Some((name, value)) = pair.split_once('=') {
-                let value = liucast_encoding::percent_decode(value)
-                    .map_err(|error| AuthError::InvalidConfig(error.to_string()))?;
-                match name {
-                    "code" => code = Some(value),
-                    "state" => state = Some(value),
-                    "error" => {
-                        return Err(AuthError::Http(format!("authorization failed: {value}")))
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let response = if state.as_deref() == Some(expected_state) && code.is_some() {
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 32\r\nConnection: close\r\n\r\nLiuCast: authorization received."
-        } else {
-            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 32\r\nConnection: close\r\n\r\nLiuCast: invalid OAuth callback."
-        };
-        use std::io::Write;
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.flush();
-        if state.as_deref() != Some(expected_state) {
-            return Err(AuthError::InvalidConfig(
-                "OAuth state mismatch; possible CSRF".into(),
-            ));
-        }
-        code.ok_or(AuthError::MissingField("code"))
+        self.wait_for_code_cancellable(
+            expected_state,
+            timeout,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    /// Cancellation and the deadline cover accept, header reads and reply writes.
+    pub fn wait_for_code_cancellable(
+        &self,
+        expected_state: &str,
+        timeout: std::time::Duration,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, AuthError> {
+        callback::wait(&self.listener, expected_state, timeout, cancelled)
     }
 }
 
@@ -1409,6 +1379,46 @@ mod tests {
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("state=state"));
         assert!(url.contains("chat%3Aread"));
+    }
+
+    #[test]
+    fn token_response_supports_provider_scopes_and_redacts_error_bodies_and_pkce() {
+        let make = |status, body: &str| http::HttpResponse {
+            status,
+            headers: std::collections::BTreeMap::new(),
+            body: body.as_bytes().to_vec(),
+        };
+        for (scope, expected) in [
+            (
+                r#"["channel:read:stream_key","chat:read"]"#,
+                "channel:read:stream_key chat:read",
+            ),
+            (r#""youtube.readonly""#, "youtube.readonly"),
+        ] {
+            let body = format!(r#"{{"access_token":"fixture-private","scope":{scope}}}"#);
+            assert_eq!(
+                parse_token_response(make(200, &body))
+                    .unwrap()
+                    .scope
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        assert!(parse_token_response(make(
+            200,
+            r#"{"access_token":"fixture-private","scope":[123]}"#
+        ))
+        .is_err());
+        let error = parse_token_response(make(400, "fixture-private"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("400"));
+        assert!(!error.contains("fixture-private"));
+        let pkce = PkcePair {
+            verifier: "fixture-private".into(),
+            challenge: "public-challenge".into(),
+        };
+        assert!(!format!("{pkce:?}").contains("fixture-private"));
     }
 
     #[test]

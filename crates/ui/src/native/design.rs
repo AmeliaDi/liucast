@@ -628,6 +628,12 @@ mod tests {
             ),
             ("blood-inicio-1280x720", 1280, 720, initial_state()),
             ("blood-motor-1280x720", 1280, 720, base),
+            (
+                "blood-oauth-pendiente-1280x720",
+                1280,
+                720,
+                transition(base, 20, 0, 0).unwrap(),
+            ),
             ("blood-lut-editor-1280x720", 1280, 720, {
                 let mut state = base;
                 state[4] = 3;
@@ -636,7 +642,7 @@ mod tests {
         ] {
             let ui = if name == "blood-lut-editor-1280x720" {
                 render_live(&lut_editor_snapshot(), state, w, h).unwrap()
-            } else if name == "blood-motor-1280x720" {
+            } else if name == "blood-motor-1280x720" || name == "blood-oauth-pendiente-1280x720" {
                 render_live(&UiSnapshot::from_core(&UiCore::default()), state, w, h).unwrap()
             } else {
                 render(state, w, h).unwrap()
@@ -713,6 +719,18 @@ mod tests {
         assert!(!ui.hitmap.regions.is_empty());
         assert!(ui.hitmap.regions.iter().all(|r| r.hit == UiHit::Design(24)));
     }
+    #[test]
+    fn live_oauth_modal_disables_unconnected_providers_and_retains_close() {
+        let state = transition(initial_state(), 20, 0, 0).unwrap();
+        let ui = render_live(&UiSnapshot::from_core(&UiCore::default()), state, 1280, 720).unwrap();
+        assert!(!ui.hitmap.regions.is_empty());
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
+            .all(|region| region.hit == UiHit::Design(24)));
+    }
+
     #[test]
     fn live_monitors_use_independent_engine_frames_without_chrome_or_copies() {
         let mut core = UiCore::default();

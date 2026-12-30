@@ -736,3 +736,65 @@ release/dual 1080p30 en este incremento; las cifras anteriores son históricas.
 Siguiente: conexión OAuth real y almacén seguro sin secretos en la UI/ABI,
 registraciones de desarrollador documentadas y RTMPS audiovisual contra
 servidor local. Mantener EMITIR bloqueado hasta disponer de esa evidencia.
+
+## 14. Base OAuth robusta y registros documentados
+
+Incremento posterior a `24f20fd`; rama local existente, sin push. Estado e
+historial limpios al empezar; `CLAUDE.md` no existe en proyecto/padre. Se
+leyeron HANDOFF y progreso y se contrastaron los contratos OAuth con el codigo
+y documentacion oficial actual de Twitch/Google. No se abrieron `.ok`,
+imagenes ni almacenes reales; no se efectuaron logins ni emisiones externos.
+
+### Hecho y probado
+
+- Nuevo modulo pequeno `crates/auth/src/callback.rs`: receptor HTTP local
+  separado del cliente/proveedor. El receptor existente tenia lectura sin
+  limite de memoria, timeout reiniciado tras aceptar y respuestas con longitud
+  declarada distinta del cuerpo; ahora admite hasta 8 KiB de cabeceras y un
+  deadline total de hasta 300 s, cubriendo accept/read/write.
+- API cancelable con AtomicBool; conexiones silenciosas o cabeceras parciales
+  no bloquean fuera del deadline. Cancelar durante espera/lectura termina sin
+  entregar codigo. API `bind_port` permite un retorno fijo registrado; no
+  se asume que Twitch acepte un puerto aleatorio no registrado.
+- GET `/callback`, state obligatorio antes de codigo/error; rechazo de
+  duplicados, ruta/metodo incorrectos, encoding invalido y codigo vacio/control.
+  Las respuestas usan Content-Length calculado y Cache-Control no-store,
+  sin eco del codigo. Una peticion invalida termina el intento actual.
+- Debug de PKCE oculta verifier. Un fallo HTTP de token ya no imprime el
+  cuerpo potencialmente sensible, pero conserva el status de error. Se
+  conservan scopes en array (Twitch) o string (Google); tipos invalidos fallan.
+- Modal Blood de cuentas: proveedores realmente deshabilitados con `[--]`,
+  motivo visible; VOLVER/Esc sigue navegable y el fondo bloqueado. Maqueta v2
+  anterior sin motor conserva su comportamiento, no se borra la UI vieja.
+- `docs/oauth-setup.md`: registro Twitch Public + PKCE sin client secret,
+  retorno fijo propuesto, Google Desktop + PKCE/loopback, scopes minimos y
+  verificaciones pendientes. Las fuentes actuales confirman que ambos ofrecen
+  un flujo desktop publico; no se declara inviable ni se simula el login.
+
+### Evidencia y estado
+
+| Estado | Resultado |
+|---|---|
+| Hecho y probado | `verify` PASS: **649 Rust pasan, 0 fallan, 14 ignoradas**; fmt, Clippy y self-test PASS |
+| Hecho y probado | Blood check/test/lint: **11 compartidas**, 0 fallos/observaciones |
+| Hecho y probado | **18 tests auth** pasan: TCP loopback local, retorno fragmentado y longitud exacta, cancelacion, silencio/exceso de cabeceras, errores privados y scopes reales; test UI de proveedores sin hit activo |
+| Hecho y probado | `matrix` **4/4** check/Clippy; headless y exportador ejecutados |
+| Hecho sin probar | Navegador/retorno del proveedor real, cuenta autorizada, permisos, TLS OAuth externo, escritura/lectura real de llavero y ventana nativa |
+| Pendiente | Conectar intentos/cancelacion/configuracion publica a LOGIN, validacion y renovacion de tokens, persistencia atomica, stream keys y RTMPS audiovisual local |
+
+| Plataforma / arquitectura | Compilado/check | Probado | Sin probar |
+|---|---|---|---|
+| Linux x64 | Debug y Blood real; check/Clippy | Tests/loopback, self-test, headless/exportador | Login nativo real y release de este incremento |
+| Linux ARM64 | Check/Clippy; runtime Blood omitido en matrix | No | Enlace/runtime |
+| Windows x64 | Check/Clippy; DLL Blood omitida en matrix | No | Enlace/DLL/runtime |
+| Windows ARM64 | Check/Clippy; DLL Blood omitida en matrix | No | Enlace/DLL/runtime |
+
+`docs/capturas/blood-oauth-pendiente-1280x720.bmp`: **2.764.854 bytes**; modal
+con login deshabilitado, guardado sin abrir. Se preservaron las capturas previas.
+`cargo run -p xtask -- loc`: Rust **69.507**, Blood **435**, Assembly **0**;
+Blood **0,621944 %**. El porcentaje baja por la base Rust nueva: **50 % sigue
+incumplido**, sin relleno ni afirmaciones de migracion. No hay dependencias nuevas.
+
+Siguiente incremento: orquestacion nativa de un intento OAuth y configuracion
+publica de proveedores, reutilizando estos contratos y sin secretos en UI/ABI.
+No habilitar LOGIN ni EMITIR por tener solo un contrato de retorno local.
