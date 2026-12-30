@@ -27,7 +27,7 @@ use crate::color::{ColorInfo, ColorSpace};
 use crate::dither::PixelEffects;
 use crate::nv12::{nv12_layout, rgba_to_nv12, Nv12Layout};
 use crate::scale::{
-    ensure_rgba, plan_scale, scale_bicubic_into, scale_bilinear_into, scale_nearest_into,
+    ensure_rgba, plan_scale, scale_bicubic_into, scale_bilinear_with_buffer, scale_nearest_into,
     validate_frame, FitMode, ScaleFilter, VideoError,
 };
 
@@ -153,6 +153,7 @@ fn scale_into(
     source: &RawVideoFrame,
     config: &CompositeConfig,
     output: &mut RawVideoFrame,
+    scratch: &mut Vec<u16>,
 ) -> Result<(), VideoError> {
     validate_frame(source)?;
     ensure_rgba(source)?;
@@ -177,7 +178,7 @@ fn scale_into(
     match config.filter {
         ScaleFilter::Nearest => scale_nearest_into(source, &plan, &mut output.data, output.stride),
         ScaleFilter::Bilinear => {
-            scale_bilinear_into(source, &plan, &mut output.data, output.stride)
+            scale_bilinear_with_buffer(source, &plan, &mut output.data, output.stride, scratch)
         }
         ScaleFilter::Bicubic => scale_bicubic_into(source, &plan, &mut output.data, output.stride),
     }
@@ -214,6 +215,7 @@ pub struct Compositor {
     config: CompositeConfig,
     frame: RawVideoFrame,
     nv12: Vec<u8>,
+    bilinear: Vec<u16>,
 }
 
 impl Compositor {
@@ -241,6 +243,7 @@ impl Compositor {
                 data: vec![0_u8; length],
             },
             nv12: vec![0_u8; nv12_total],
+            bilinear: Vec::new(),
         })
     }
 
@@ -275,7 +278,7 @@ impl Compositor {
             }
             validate_frame(&overlay.source)?;
         }
-        scale_into(source, &self.config, &mut self.frame)?;
+        scale_into(source, &self.config, &mut self.frame, &mut self.bilinear)?;
         blend_overlays(&mut self.frame, overlays, source.format)?;
         Ok(())
     }
@@ -361,7 +364,7 @@ pub fn compose_rgba(
         timebase_den: source.timebase_den,
         data: vec![0_u8; length],
     };
-    scale_into(source, &config, &mut frame)?;
+    scale_into(source, &config, &mut frame, &mut Vec::new())?;
     blend_overlays(&mut frame, overlays, source.format)?;
     Ok(frame)
 }
@@ -448,6 +451,7 @@ mod tests {
     use super::*;
     use crate::color::ColorSpace;
     use crate::dither::{BayerSize, NoiseConfig};
+    use crate::scale::scale_bilinear_into;
     use crate::scale::{CropRect, ScalePlan};
 
     fn rgba_frame(width: u32, height: u32, format: PixelFormat) -> RawVideoFrame {

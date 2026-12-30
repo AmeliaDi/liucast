@@ -40,6 +40,25 @@ impl std::error::Error for UiError {}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiEvent {
+    StudioCut,
+    StudioFade,
+    UndoGraph,
+    RedoGraph,
+    SetGraphViewport {
+        zoom_percent: u16,
+        pan_x: i32,
+        pan_y: i32,
+    },
+    SetStudioPanels {
+        left: u16,
+        right: u16,
+        monitors: u16,
+    },
+    SetStudioSidebar {
+        scenes: u16,
+        sources: u16,
+    },
+    ShowStudioSetup(bool),
     StartRecording,
     StopRecording,
     SelectScene(SceneId),
@@ -228,6 +247,7 @@ pub enum UiCommand {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiSnapshot {
+    pub workspace: liucast_ui_core::StudioWorkspace,
     pub target_os: String,
     pub target_arch: String,
     pub scenes: Vec<Scene>,
@@ -345,6 +365,7 @@ impl UiSnapshot {
             })
             .unwrap_or(profile.video.frame_rate.numerator);
         Self {
+            workspace: snapshot.workspace,
             target_os: std::env::consts::OS.into(),
             target_arch: std::env::consts::ARCH.into(),
             scenes: profile.scenes.clone(),
@@ -506,7 +527,15 @@ impl UiModel {
             UiEvent::Quit => Ok(Some(UiCommand::Close)),
             // Editing events belong to the `UiCore` studio state, not to this
             // lightweight scene model.
-            UiEvent::SelectCanvas(_)
+            UiEvent::StudioCut
+            | UiEvent::StudioFade
+            | UiEvent::UndoGraph
+            | UiEvent::RedoGraph
+            | UiEvent::SetGraphViewport { .. }
+            | UiEvent::SetStudioPanels { .. }
+            | UiEvent::SetStudioSidebar { .. }
+            | UiEvent::ShowStudioSetup(_)
+            | UiEvent::SelectCanvas(_)
             | UiEvent::ToggleDither
             | UiEvent::ToggleNoise
             | UiEvent::ToggleMock
@@ -608,6 +637,7 @@ impl UiModel {
 
     pub fn snapshot(&self, target_os: &str, target_arch: &str) -> UiSnapshot {
         UiSnapshot {
+            workspace: liucast_ui_core::StudioWorkspace::default(),
             target_os: target_os.into(),
             target_arch: target_arch.into(),
             scenes: self.scenes.clone(),

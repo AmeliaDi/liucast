@@ -150,7 +150,7 @@ unsafe extern "system" {
 static mut INPUT_QUEUE: VecDeque<RawInput> = VecDeque::new();
 
 enum RawInput {
-    Key(usize),
+    Key(usize, Modifiers),
     Char(u32),
     PointerDown(i32, i32, Modifiers),
     PointerMove(i32, i32),
@@ -203,7 +203,14 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_KEYDOWN => {
-                push_input(RawInput::Key(w_param));
+                push_input(RawInput::Key(
+                    w_param,
+                    Modifiers {
+                        shift: GetKeyState(0x10) < 0,
+                        ctrl: GetKeyState(0x11) < 0,
+                        alt: GetKeyState(0x12) < 0,
+                    },
+                ));
                 0
             }
             WM_CHAR => {
@@ -347,10 +354,15 @@ impl Win32Backend {
         }
         while let Some(input) = pop_input() {
             match input {
-                RawInput::Key(vk) => {
-                    if let Some(key) = Key::from_win32_vk(vk) {
+                RawInput::Key(vk, mods) => {
+                    let key = if mods.ctrl && (0x41..=0x5a).contains(&vk) {
+                        char::from_u32(vk as u32).map(Key::Char)
+                    } else {
+                        Key::from_win32_vk(vk)
+                    };
+                    if let Some(key) = key {
                         liucast_log::debug!("ui::win32", "event KeyDown vk=0x{vk:x}");
-                        self.interaction.key(key, &mut self.events);
+                        self.interaction.key_with(key, mods, &mut self.events);
                     }
                 }
                 RawInput::Char(code) => {

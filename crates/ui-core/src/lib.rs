@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use liucast_control::{ControlError, StudioController, StudioProfile, TelemetrySnapshot};
 use liucast_core::{Rect, SceneId, Source, SourceKind};
@@ -55,7 +56,7 @@ pub struct PreviewSlot {
     pub seq: u64,
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u32>,
+    pub pixels: Arc<Vec<u32>>,
 }
 
 impl PreviewSlot {
@@ -70,17 +71,18 @@ impl PreviewSlot {
         self.pixels.get((y * self.width + x) as usize).copied()
     }
 
-    /// Clears the buffer but keeps the allocated capacity.
+    /// Releases this frame; snapshots may still share its immutable storage.
     pub fn clear(&mut self) {
         self.source = PreviewSource::None;
         self.seq = 0;
         self.width = 0;
         self.height = 0;
-        self.pixels.clear();
+        self.pixels = Arc::default();
     }
 }
 
-/// Dual preview state: the 16:9 program monitor and the 9:16 auxiliary view.
+/// Two independent canvas frames (16:9 and 9:16) for one studio bus.
+/// PREVIEW and PROGRAM each own a separate instance.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PreviewState {
     pub landscape: PreviewSlot,
@@ -104,11 +106,66 @@ impl PreviewState {
     }
 }
 
+/// Studio state shared by native shells. `graph` and `preview` on the main
+/// snapshot are the editable PREVIEW; these committed values belong to PROGRAM.
+/// Panel dimensions and graph viewport are expressed in logical UI pixels.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StudioWorkspace {
+    pub graph_zoom_percent: u16,
+    pub graph_pan_x: i32,
+    pub graph_pan_y: i32,
+    pub left_panel_width: u16,
+    pub right_panel_width: u16,
+    pub monitor_height: u16,
+    pub sidebar_offsets: [u16; 2],
+    pub setup_open: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub preview_dirty: bool,
+    /// False until the output pipeline supports a real timed video blend.
+    pub fade_available: bool,
+    pub program_graph: Graph,
+    pub program_node_params: BTreeMap<u64, NodeParams>,
+    pub program_preview: PreviewState,
+}
+
+impl Default for StudioWorkspace {
+    fn default() -> Self {
+        Self {
+            graph_zoom_percent: 100,
+            graph_pan_x: 0,
+            graph_pan_y: 0,
+            left_panel_width: 180,
+            right_panel_width: 220,
+            monitor_height: 160,
+            sidebar_offsets: [0, 0],
+            setup_open: false,
+            can_undo: false,
+            can_redo: false,
+            preview_dirty: false,
+            fade_available: false,
+            program_graph: Graph::preset_local_mkv_1min(),
+            program_node_params: BTreeMap::new(),
+            program_preview: PreviewState::default(),
+        }
+    }
+}
+
+/// Maximum number of reversible graph/inspector edits, excluding current state.
+pub const GRAPH_HISTORY_LIMIT: usize = 64;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct GraphHistoryEntry {
+    graph: Graph,
+    node_params: BTreeMap<u64, NodeParams>,
+}
+
 /// Upper bound on the preview bitmap side to keep snapshots cheap to clone.
 pub const PREVIEW_MAX_WIDTH: u32 = 320;
 pub const PREVIEW_MAX_HEIGHT: u32 = 320;
 
-/// Top-level studio view: the fast single-minute canvas or the node graph.
+/// Legacy view-mode identifiers retained for API compatibility.
+/// `UiCore` always selects `Nodos`; hosts must not offer a mode selector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ViewMode {
     Rapido,
@@ -1536,7 +1593,7 @@ pub struct NodeInspector {
     /// Complete row list for this node kind (legacy controls first).
     pub rows: Vec<InspectorControl>,
     pub params: NodeParams,
-    /// Honest output state (`LOCAL`, `EN VIVO`, `CONTRATO`, `NO DISP.`) for
+    /// Output capability (`LOCAL`, `LISTO`, `CONTRATO`, `NO DISP.`) for
     /// `SALIDA` nodes; `None` for non-output kinds.
     pub state_label: Option<String>,
 }
@@ -1731,6 +1788,25 @@ impl Default for ChromeState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiCoreEvent {
+    StudioCut,
+    StudioFade,
+    UndoGraph,
+    RedoGraph,
+    SetGraphViewport {
+        zoom_percent: u16,
+        pan_x: i32,
+        pan_y: i32,
+    },
+    SetStudioPanels {
+        left: u16,
+        right: u16,
+        monitors: u16,
+    },
+    SetStudioSidebar {
+        scenes: u16,
+        sources: u16,
+    },
+    ShowStudioSetup(bool),
     SelectScene(SceneId),
     SelectCanvas(CanvasId),
     AddWidget(WidgetKind),
@@ -1952,6 +2028,7 @@ impl RecordingMetrics {
 
 #[derive(Clone, Debug)]
 pub struct UiCoreSnapshot {
+    pub workspace: StudioWorkspace,
     pub active_canvas: CanvasId,
     pub recording: bool,
     pub recording_metrics: RecordingMetrics,
@@ -2053,6 +2130,10 @@ impl From<liucast_graph::GraphError> for UiCoreError {
 
 pub struct UiCore {
     controller: StudioController,
+    workspace: StudioWorkspace,
+    history_current: GraphHistoryEntry,
+    undo_graph: Vec<GraphHistoryEntry>,
+    redo_graph: Vec<GraphHistoryEntry>,
     canvas: WidgetCanvas,
     canvases: Vec<CanvasSpec>,
     active_canvas: CanvasId,
@@ -2135,6 +2216,13 @@ impl UiCore {
         );
         Ok(Self {
             controller: StudioController::new(profile),
+            workspace: StudioWorkspace::default(),
+            history_current: GraphHistoryEntry {
+                graph: Graph::preset_local_mkv_1min(),
+                node_params: BTreeMap::new(),
+            },
+            undo_graph: Vec::new(),
+            redo_graph: Vec::new(),
             canvas,
             canvases,
             active_canvas,
@@ -2172,7 +2260,7 @@ impl UiCore {
             vram_total_bytes: None,
             bytes_written: 0,
             recording_metrics: RecordingMetrics::default(),
-            view_mode: ViewMode::Rapido,
+            view_mode: ViewMode::Nodos,
             graph: Graph::preset_local_mkv_1min(),
             selected_node: None,
             graph_valid: true,
@@ -2245,7 +2333,13 @@ impl UiCore {
         } else if self.bytes_written > recording_metrics.bytes_written {
             recording_metrics.bytes_written = self.bytes_written;
         }
+        let mut workspace = self.workspace.clone();
+        workspace.can_undo = !self.undo_graph.is_empty();
+        workspace.can_redo = !self.redo_graph.is_empty();
+        workspace.preview_dirty = self.graph != workspace.program_graph
+            || self.node_params != workspace.program_node_params;
         UiCoreSnapshot {
+            workspace,
             active_canvas: self.active_canvas,
             recording: self.recording,
             recording_metrics,
@@ -2338,8 +2432,7 @@ impl UiCore {
         if slot.is_real() && seq <= slot.seq {
             return Ok(());
         }
-        let mut pixels = pixels;
-        std::mem::swap(&mut slot.pixels, &mut pixels);
+        slot.pixels = Arc::new(pixels);
         slot.source = PreviewSource::Real;
         slot.seq = seq;
         slot.width = width;
@@ -2355,6 +2448,47 @@ impl UiCore {
 
     pub fn preview(&self) -> &PreviewState {
         &self.preview
+    }
+
+    /// Publishes a live PROGRAM frame independently of editable PREVIEW.
+    /// Uses the same size, canvas and monotonic-sequence checks as PREVIEW.
+    pub fn set_program_preview_frame(
+        &mut self,
+        canvas: CanvasId,
+        seq: u64,
+        width: u32,
+        height: u32,
+        pixels: Vec<u32>,
+    ) -> Result<(), UiCoreError> {
+        if !self.canvases.iter().any(|spec| spec.id == canvas) {
+            return Err(UiCoreError::InvalidState("lienzo no encontrado".into()));
+        }
+        if width == 0 || height == 0 || width > PREVIEW_MAX_WIDTH || height > PREVIEW_MAX_HEIGHT {
+            return Err(UiCoreError::InvalidState(
+                "tamano de previa fuera de rango".into(),
+            ));
+        }
+        if pixels.len() != (width as usize) * (height as usize) {
+            return Err(UiCoreError::InvalidState(
+                "buffer de previa no coincide con el tamano".into(),
+            ));
+        }
+        let slot = self.workspace.program_preview.slot_mut(canvas);
+        if slot.is_real() && seq <= slot.seq {
+            return Ok(());
+        }
+        *slot = PreviewSlot {
+            source: PreviewSource::Real,
+            seq,
+            width,
+            height,
+            pixels: Arc::new(pixels),
+        };
+        Ok(())
+    }
+
+    pub fn clear_program_preview(&mut self, canvas: CanvasId) {
+        self.workspace.program_preview.slot_mut(canvas).clear();
     }
 
     /// Caches the last bitmap produced by a node of the graph. Unknown nodes
@@ -2397,9 +2531,10 @@ impl UiCore {
         self.left_tab = tab;
     }
 
-    pub fn set_view_mode(&mut self, mode: ViewMode) {
-        self.view_mode = mode;
-        self.status = format!("vista: modo {}", mode.label_es());
+    /// Compatibility entry point: the studio always uses the node workspace.
+    pub fn set_view_mode(&mut self, _mode: ViewMode) {
+        self.view_mode = ViewMode::Nodos;
+        self.status = "vista: modo NODOS".into();
     }
 
     /// Restores the one-click `local-mkv-1min` preset and revalidates it.
@@ -2407,9 +2542,9 @@ impl UiCore {
         self.apply_graph_preset_by_name("local-mkv-1min");
     }
 
-    /// Loads a built-in preset (`16:9-twitch`, `dual-16x9-9x16`,
-    /// `local-mkv-1min`) by name. Unknown names are rejected without touching
-    /// the current graph, and a valid swap keeps the controller streaming.
+    /// Loads a built-in preset into PREVIEW only (`16:9-twitch`,
+    /// `dual-16x9-9x16`, `local-mkv-1min`). Unknown names are rejected without
+    /// touching either graph; PROGRAM continues unchanged until CUT.
     pub fn apply_graph_preset_by_name(&mut self, name: &str) {
         let graph = match Graph::preset(name) {
             Ok(graph) => graph,
@@ -2444,7 +2579,10 @@ impl UiCore {
         self.status = format!(
             "nodo {id} {} | {} | {}",
             node.title,
-            node.availability().label_es(),
+            match node.availability() {
+                NodeAvailability::Live => "LISTO",
+                other => other.label_es(),
+            },
             node.kind.label_es()
         );
         Ok(())
@@ -2558,12 +2696,81 @@ impl UiCore {
         self.link_source = None;
     }
 
-    /// Mirrors the UI-owned graph into `StudioController` so the branch plan
-    /// and the node view never diverge.
+    /// Records PREVIEW edits only. PROGRAM is published exclusively by CUT.
     fn sync_graph_controller(&mut self) {
-        if let Err(error) = self.controller.set_graph(self.graph.clone()) {
-            self.graph_status = format!("GRAFO: {error}");
+        self.record_graph_history();
+    }
+
+    fn graph_history_entry(&self) -> GraphHistoryEntry {
+        GraphHistoryEntry {
+            graph: self.graph.clone(),
+            node_params: self.node_params.clone(),
         }
+    }
+
+    fn record_graph_history(&mut self) {
+        let current = self.graph_history_entry();
+        if current == self.history_current {
+            return;
+        }
+        if self.undo_graph.len() == GRAPH_HISTORY_LIMIT {
+            self.undo_graph.remove(0);
+        }
+        self.undo_graph
+            .push(std::mem::replace(&mut self.history_current, current));
+        self.redo_graph.clear();
+    }
+
+    fn restore_graph_history(&mut self, entry: GraphHistoryEntry) {
+        self.graph = entry.graph.clone();
+        self.node_params = entry.node_params.clone();
+        self.history_current = entry;
+        self.selected_nodes
+            .retain(|id| self.graph.node(*id).is_some());
+        self.selected_node = self
+            .selected_node
+            .filter(|id| self.graph.node(*id).is_some());
+        self.link_source = None;
+        self.marquee = None;
+        self.inspector_text_focus = false;
+        self.inspector_focus_control = None;
+        self.node_thumbnails.clear();
+        self.revalidate_graph();
+    }
+
+    pub fn undo_graph(&mut self) {
+        if let Some(entry) = self.undo_graph.pop() {
+            self.redo_graph.push(self.graph_history_entry());
+            self.restore_graph_history(entry);
+            self.status = "PREVIEW: deshacer".into();
+        }
+    }
+
+    pub fn redo_graph(&mut self) {
+        if let Some(entry) = self.redo_graph.pop() {
+            self.undo_graph.push(self.graph_history_entry());
+            self.restore_graph_history(entry);
+            self.status = "PREVIEW: rehacer".into();
+        }
+    }
+
+    /// Atomically compiles and publishes PREVIEW to PROGRAM. A rejected graph
+    /// leaves the controller, committed parameters and monitor untouched.
+    pub fn studio_cut(&mut self) -> Result<(), UiCoreError> {
+        self.revalidate_graph();
+        if !self.graph_valid {
+            self.status = "CUT rechazado: PREVIEW invalido".into();
+            return Err(UiCoreError::InvalidState(self.graph_status.clone()));
+        }
+        if let Err(error) = self.controller.set_graph(self.graph.clone()) {
+            self.status = format!("CUT rechazado: {error}");
+            return Err(error.into());
+        }
+        self.workspace.program_graph = self.graph.clone();
+        self.workspace.program_node_params = self.node_params.clone();
+        self.workspace.program_preview = self.preview.clone();
+        self.status = "CUT: PREVIEW -> PROGRAM".into();
+        Ok(())
     }
 
     /// `[B]` bypass: skips the node and routes its consumers straight to the
@@ -2847,13 +3054,8 @@ impl UiCore {
         self.status = format!("nodo {node}: {detail}");
     }
 
-    /// Persists one inspector parameter through the atomic
-    /// `StudioController::set_node_param` hot-swap so `frame_seq`, metrics and
-    /// active outputs survive the edit. When the controller rejects the
-    /// candidate (for example a graph left invalid by a cut required wire) the
-    /// edit is mirrored on the local graph so the inspector never lies, the
-    /// honest `graph_status` explains the failure and `Ok(false)` is returned.
-    /// Returns `Err` only when neither graph accepts the value (unknown node).
+    /// Persists one inspector parameter in PREVIEW and its bounded history.
+    /// Invalid wiring remains editable; no inspector edit reaches PROGRAM.
     fn commit_node_param(
         &mut self,
         node: u64,
@@ -2866,25 +3068,10 @@ impl UiCore {
         if self.graph.node(node).is_none() {
             return Err(UiCoreError::InvalidState("nodo no encontrado".into()));
         }
-        match self.controller.set_node_param(node, key, value) {
-            Ok(_) => {
-                let _ = self.graph.set_node_param(node, key, value);
-                self.revalidate_graph();
-                Ok(true)
-            }
-            Err(error) => {
-                let local = self.graph.set_node_param(node, key, value).is_ok();
-                if local {
-                    self.revalidate_graph();
-                }
-                self.graph_status = format!("GRAFO: {error}");
-                if local {
-                    Ok(false)
-                } else {
-                    Err(UiCoreError::InvalidState("nodo no encontrado".into()))
-                }
-            }
-        }
+        self.graph.set_node_param(node, key, value)?;
+        self.revalidate_graph();
+        self.record_graph_history();
+        Ok(self.graph_valid)
     }
 
     fn require_node(&mut self, node: u64) -> bool {
@@ -2896,6 +3083,9 @@ impl UiCore {
     }
 
     pub fn node_crop_delta(&mut self, node: u64, delta: i32) -> Result<(), UiCoreError> {
+        if self.graph.node(node).is_none() {
+            return Err(UiCoreError::InvalidState("nodo no encontrado".into()));
+        }
         let params = self.node_params.entry(node).or_default();
         let next = i32::from(params.crop_percent) + delta;
         params.crop_percent = u8::try_from(next.clamp(0, 100)).unwrap_or(0);
@@ -2908,6 +3098,9 @@ impl UiCore {
     }
 
     pub fn node_scale_delta(&mut self, node: u64, delta: i32) -> Result<(), UiCoreError> {
+        if self.graph.node(node).is_none() {
+            return Err(UiCoreError::InvalidState("nodo no encontrado".into()));
+        }
         let params = self.node_params.entry(node).or_default();
         let next = i32::from(params.scale_tenths) + delta;
         params.scale_tenths = u8::try_from(next.clamp(10, 40)).unwrap_or(10);
@@ -2920,6 +3113,9 @@ impl UiCore {
     }
 
     pub fn node_gain_delta(&mut self, node: u64, delta: i32) -> Result<(), UiCoreError> {
+        if self.graph.node(node).is_none() {
+            return Err(UiCoreError::InvalidState("nodo no encontrado".into()));
+        }
         let params = self.node_params.entry(node).or_default();
         let next = i32::from(params.gain_db) + delta;
         params.gain_db = i8::try_from(next.clamp(-60, 12)).unwrap_or(0);
@@ -3385,6 +3581,7 @@ impl UiCore {
                 let availability = node_availability(NodeKind::Output(kind));
                 let estado = match kind {
                     OutputNodeKind::Mkv | OutputNodeKind::Fmp4 => "LOCAL",
+                    _ if availability == NodeAvailability::Live => "LISTO",
                     _ => availability.label_es(),
                 };
                 let ingest = self
@@ -3548,22 +3745,26 @@ impl UiCore {
     }
 
     fn output_state_label(&self, kind: OutputNodeKind) -> String {
+        let availability = node_availability(NodeKind::Output(kind));
+        let node_state = match availability {
+            NodeAvailability::Live => "LISTO",
+            other => other.label_es(),
+        };
         match kind {
-            OutputNodeKind::Mkv | OutputNodeKind::Fmp4 => "LOCAL (EN VIVO)".into(),
+            OutputNodeKind::Mkv | OutputNodeKind::Fmp4 => "LOCAL (LISTO)".into(),
             _ => match Self::module_for_output(kind) {
                 Some(module) => {
                     let state = self
                         .module_state(module)
                         .map(UiModuleState::label_es)
                         .unwrap_or("NO DISP.");
-                    let node_state = node_availability(NodeKind::Output(kind)).label_es();
                     if kind == OutputNodeKind::Whip || kind == OutputNodeKind::Rtmps {
                         format!("{node_state} | {state}")
                     } else {
                         node_state.to_string()
                     }
                 }
-                None => node_availability(NodeKind::Output(kind)).label_es().into(),
+                None => node_state.into(),
             },
         }
     }
@@ -3928,7 +4129,7 @@ impl UiCore {
     pub fn request_emit(&mut self) -> Result<UiCoreCommand, UiCoreError> {
         if !self.can_emit() {
             return Err(UiCoreError::InvalidState(
-                "sin salidas EN VIVO activadas".into(),
+                "sin salidas listas activadas".into(),
             ));
         }
         self.status = "emitiendo: conectando salidas".into();
@@ -3943,8 +4144,90 @@ impl UiCore {
         Ok(UiCoreCommand::StopStreaming)
     }
 
+    /// Saves the legacy widget layout plus an optional studio geometry array:
+    /// `[left, right, monitors, zoom_percent, pan_x, pan_y]`. Old widget readers
+    /// ignore this root field; layouts without it retain default geometry.
     pub fn save_layout(&self) -> Result<String, UiCoreError> {
-        Ok(self.canvas.save_json()?)
+        let json = self.canvas.save_json()?;
+        let body = json
+            .trim_end()
+            .strip_suffix('}')
+            .ok_or_else(|| UiCoreError::InvalidState("diseno JSON invalido".into()))?;
+        let w = &self.workspace;
+        Ok(format!(
+            "{body},\"liucast_studio_workspace\":[{},{},{},{},{},{}]}}",
+            w.left_panel_width,
+            w.right_panel_width,
+            w.monitor_height,
+            w.graph_zoom_percent,
+            w.graph_pan_x,
+            w.graph_pan_y
+        ))
+    }
+
+    fn load_studio_geometry(&mut self, text: &str) -> Result<(), UiCoreError> {
+        // Locate only root keys, never a lookalike inside widget text/settings.
+        let mut depth = 0usize;
+        let mut quoted = false;
+        let mut escaped = false;
+        let mut start = None;
+        let mut geometry = None;
+        for (index, ch) in text.char_indices() {
+            if quoted {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if ch == '"' {
+                    quoted = false;
+                    if depth == 1
+                        && start.is_some_and(|s| &text[s..index] == "liucast_studio_workspace")
+                    {
+                        let rest = text[index + 1..].trim_start();
+                        if let Some(rest) = rest.strip_prefix(':') {
+                            geometry = Some(rest.trim_start());
+                        }
+                    }
+                }
+                continue;
+            }
+            match ch {
+                '"' => {
+                    quoted = true;
+                    start = Some(index + 1);
+                }
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        let Some(geometry) = geometry else {
+            return Ok(());
+        };
+        let invalid = || UiCoreError::InvalidState("geometria de studio invalida".into());
+        let array = geometry
+            .strip_prefix('[')
+            .and_then(|s| s.split_once(']').map(|(a, _)| a))
+            .ok_or_else(invalid)?;
+        let values = array
+            .split(',')
+            .map(|s| s.trim().parse::<i32>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| invalid())?;
+        if values.len() != 6 {
+            return Err(invalid());
+        }
+        self.workspace.left_panel_width = values[0].clamp(120, 320) as u16;
+        self.workspace.right_panel_width = values[1].clamp(140, 360) as u16;
+        self.workspace.monitor_height = values[2].clamp(100, 280) as u16;
+        self.workspace.graph_zoom_percent = values[3].clamp(25, 200) as u16;
+        self.workspace.graph_pan_x = values[4].clamp(-16_384, 16_384);
+        self.workspace.graph_pan_y = values[5].clamp(-16_384, 16_384);
+        Ok(())
     }
 
     /// Replaces the in-memory widget layout with a saved JSON layout and
@@ -3952,6 +4235,7 @@ impl UiCore {
     /// working on reloaded designs.
     pub fn load_layout(&mut self, text: &str) -> Result<(), UiCoreError> {
         let canvas = WidgetCanvas::load_json(self.canvases.clone(), text)?;
+        self.load_studio_geometry(text)?;
         self.next_widget_id = canvas
             .layout()
             .widgets
@@ -4251,6 +4535,36 @@ impl UiCore {
 
     pub fn apply(&mut self, event: UiCoreEvent) -> Result<Option<UiCoreCommand>, UiCoreError> {
         match event {
+            UiCoreEvent::StudioCut => self.studio_cut()?,
+            UiCoreEvent::StudioFade => {
+                self.status =
+                    "FADE NO DISPONIBLE: falta compositor de transicion real; usa CUT".into();
+                return Err(UiCoreError::InvalidState(self.status.clone()));
+            }
+            UiCoreEvent::UndoGraph => self.undo_graph(),
+            UiCoreEvent::RedoGraph => self.redo_graph(),
+            UiCoreEvent::SetGraphViewport {
+                zoom_percent,
+                pan_x,
+                pan_y,
+            } => {
+                self.workspace.graph_zoom_percent = zoom_percent.clamp(25, 200);
+                self.workspace.graph_pan_x = pan_x.clamp(-16_384, 16_384);
+                self.workspace.graph_pan_y = pan_y.clamp(-16_384, 16_384);
+            }
+            UiCoreEvent::SetStudioPanels {
+                left,
+                right,
+                monitors,
+            } => {
+                self.workspace.left_panel_width = left.clamp(120, 320);
+                self.workspace.right_panel_width = right.clamp(140, 360);
+                self.workspace.monitor_height = monitors.clamp(100, 280);
+            }
+            UiCoreEvent::SetStudioSidebar { scenes, sources } => {
+                self.workspace.sidebar_offsets = [scenes, sources];
+            }
+            UiCoreEvent::ShowStudioSetup(open) => self.workspace.setup_open = open,
             UiCoreEvent::SelectScene(id) => self.controller.select_scene(id)?,
             UiCoreEvent::SelectCanvas(id) => self.select_canvas(id)?,
             UiCoreEvent::AddWidget(kind) => {
@@ -4338,7 +4652,10 @@ impl UiCore {
             UiCoreEvent::SetViewMode(mode) => self.set_view_mode(mode),
             UiCoreEvent::ApplyGraphPreset => self.apply_graph_preset(),
             UiCoreEvent::ApplyGraphPresetByName(name) => self.apply_graph_preset_by_name(&name),
-            UiCoreEvent::SelectNode(id) => self.select_node(id)?,
+            UiCoreEvent::SelectNode(id) => {
+                self.select_node(id)?;
+                self.workspace.setup_open = false;
+            }
             UiCoreEvent::MoveNode { node, x, y } => self.move_node(node, x, y)?,
             UiCoreEvent::ToggleSubgraph(id) => self.toggle_subgraph(id)?,
             UiCoreEvent::BeginLink { node, port, out } => self.begin_link(node, port, out),
@@ -4483,6 +4800,234 @@ fn summary_from_event(event: &WidgetEvent) -> Option<RecentEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_cut_commits_graph_params_and_independent_monitors() {
+        let mut core = UiCore::default();
+        let original = core.controller().graph().clone();
+        core.apply(UiCoreEvent::NodeParamStep {
+            node: 4,
+            control: InspectorControl::Bitrate,
+            delta: 500,
+        })
+        .unwrap();
+        core.set_preview_frame(CANVAS_LANDSCAPE, 1, 1, 1, vec![0x112233])
+            .unwrap();
+        assert_eq!(core.controller().graph(), &original);
+        assert!(core.snapshot().workspace.preview_dirty);
+        assert!(core
+            .snapshot()
+            .workspace
+            .program_preview
+            .landscape
+            .pixels
+            .is_empty());
+        core.apply(UiCoreEvent::StudioCut).unwrap();
+        let cut = core.snapshot();
+        assert_eq!(core.controller().graph(), &cut.graph);
+        assert_eq!(cut.workspace.program_graph, cut.graph);
+        assert_eq!(cut.workspace.program_node_params[&4].bitrate_kbps, 6500);
+        assert!(!cut.workspace.preview_dirty);
+        assert!(
+            Arc::ptr_eq(
+                &core.preview.landscape.pixels,
+                &core.workspace.program_preview.landscape.pixels
+            ),
+            "CUT must share immutable frame storage rather than copying it"
+        );
+        core.set_preview_frame(CANVAS_LANDSCAPE, 2, 1, 1, vec![0x445566])
+            .unwrap();
+        assert_eq!(
+            core.snapshot()
+                .workspace
+                .program_preview
+                .landscape
+                .pixels
+                .as_slice(),
+            &[0x112233]
+        );
+        assert_ne!(
+            core.preview.landscape.pixels.as_ptr(),
+            core.workspace.program_preview.landscape.pixels.as_ptr()
+        );
+        assert_eq!(
+            cut.preview.landscape.pixels.as_slice(),
+            &[0x112233],
+            "publishing PREVIEW must not mutate retained snapshots"
+        );
+        core.set_program_preview_frame(CANVAS_LANDSCAPE, 3, 1, 1, vec![0x778899])
+            .unwrap();
+        assert_eq!(core.preview().landscape.pixels.as_slice(), &[0x445566]);
+        core.set_program_preview_frame(CANVAS_LANDSCAPE, 2, 1, 1, vec![0])
+            .unwrap();
+        assert_eq!(
+            core.snapshot()
+                .workspace
+                .program_preview
+                .landscape
+                .pixels
+                .as_slice(),
+            &[0x778899]
+        );
+        assert!(core
+            .set_program_preview_frame(CANVAS_LANDSCAPE, 4, 2, 1, vec![0])
+            .is_err());
+        core.clear_preview(CANVAS_LANDSCAPE);
+        assert!(core
+            .snapshot()
+            .workspace
+            .program_preview
+            .landscape
+            .is_real());
+    }
+
+    #[test]
+    fn studio_rejected_cut_and_disabled_fade_preserve_program() {
+        let mut core = UiCore::default();
+        core.set_preview_frame(CANVAS_LANDSCAPE, 1, 1, 1, vec![7])
+            .unwrap();
+        core.studio_cut().unwrap();
+        let before = core.snapshot().workspace;
+        core.disconnect_port(1, 0, true);
+        assert!(core.apply(UiCoreEvent::StudioCut).is_err());
+        assert_eq!(core.controller().graph(), &before.program_graph);
+        let after = core.snapshot().workspace;
+        assert_eq!(after.program_graph, before.program_graph);
+        assert_eq!(after.program_node_params, before.program_node_params);
+        assert_eq!(after.program_preview, before.program_preview);
+        assert!(!after.fade_available);
+        assert!(core.apply(UiCoreEvent::StudioFade).is_err());
+        assert!(core.snapshot().status.contains("FADE NO DISPONIBLE"));
+        assert_eq!(
+            core.snapshot().workspace.program_graph,
+            before.program_graph
+        );
+        core.undo_graph();
+        assert!(core.snapshot().graph_valid);
+        core.redo_graph();
+        assert!(!core.snapshot().graph_valid);
+        assert_eq!(core.controller().graph(), &before.program_graph);
+    }
+
+    #[test]
+    fn studio_history_restores_params_deletion_and_presets_without_touching_program() {
+        let mut core = UiCore::default();
+        core.node_text_char(5, 'A').unwrap();
+        core.studio_cut().unwrap();
+        let committed = core.snapshot().workspace;
+        core.node_text_char(5, 'B').unwrap();
+        core.select_node(5).unwrap();
+        core.delete_selected_nodes().unwrap();
+        core.apply(UiCoreEvent::UndoGraph).unwrap();
+        assert_eq!(core.node_params[&5].text, "AB");
+        assert_eq!(core.graph.node_param(5, "text"), Some("AB"));
+        core.apply(UiCoreEvent::UndoGraph).unwrap();
+        assert_eq!(core.node_params[&5].text, "A");
+        assert!(!core.snapshot().workspace.preview_dirty);
+        core.apply(UiCoreEvent::RedoGraph).unwrap();
+        assert_eq!(core.node_params[&5].text, "AB");
+        core.apply_graph_preset_by_name("16:9-twitch");
+        assert!(!core.snapshot().workspace.can_redo);
+        assert!(core.node_params.is_empty());
+        core.undo_graph();
+        assert_eq!(core.node_params[&5].text, "AB");
+        assert_eq!(core.controller().graph(), &committed.program_graph);
+        assert_eq!(
+            core.snapshot().workspace.program_node_params,
+            committed.program_node_params
+        );
+    }
+
+    #[test]
+    fn studio_history_is_bounded_and_ignores_non_graph_events() {
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::SelectNode(1)).unwrap();
+        core.apply(UiCoreEvent::SetGraphViewport {
+            zoom_percent: 150,
+            pan_x: 20,
+            pan_y: -10,
+        })
+        .unwrap();
+        assert!(!core.snapshot().workspace.can_undo);
+        for x in 20..(20 + GRAPH_HISTORY_LIMIT as i32 + 10) {
+            core.move_node(1, x, 24).unwrap();
+        }
+        assert_eq!(core.undo_graph.len(), GRAPH_HISTORY_LIMIT);
+        for _ in 0..GRAPH_HISTORY_LIMIT {
+            core.undo_graph();
+        }
+        assert!(!core.snapshot().workspace.can_undo);
+        assert!(core.snapshot().workspace.can_redo);
+        assert_eq!(core.graph.node(1).unwrap().x, 29);
+        assert_eq!(core.snapshot().workspace.graph_zoom_percent, 150);
+        core.move_node(1, 100, 24).unwrap();
+        assert!(!core.snapshot().workspace.can_redo);
+    }
+
+    #[test]
+    fn studio_geometry_round_trips_with_legacy_widget_layouts() {
+        let mut core = UiCore::default();
+        core.add_widget(WidgetKind::Text).unwrap();
+        core.apply(UiCoreEvent::SetStudioPanels {
+            left: 240,
+            right: 300,
+            monitors: 210,
+        })
+        .unwrap();
+        core.apply(UiCoreEvent::SetGraphViewport {
+            zoom_percent: 175,
+            pan_x: -50,
+            pan_y: 85,
+        })
+        .unwrap();
+        let saved = core.save_layout().unwrap();
+        assert!(WidgetLayout::from_json_str(&saved).is_ok());
+        let mut loaded = UiCore::default();
+        loaded.load_layout(&saved).unwrap();
+        let w = loaded.snapshot().workspace;
+        assert_eq!(
+            (w.left_panel_width, w.right_panel_width, w.monitor_height),
+            (240, 300, 210)
+        );
+        assert_eq!(
+            (w.graph_zoom_percent, w.graph_pan_x, w.graph_pan_y),
+            (175, -50, 85)
+        );
+        assert_eq!(loaded.snapshot().layout.widgets.len(), 1);
+        let mut legacy = UiCore::default();
+        legacy
+            .load_layout(&core.canvas.save_json().unwrap())
+            .unwrap();
+        assert_eq!(legacy.snapshot().workspace.left_panel_width, 180);
+        loaded
+            .apply(UiCoreEvent::SetStudioPanels {
+                left: 0,
+                right: u16::MAX,
+                monitors: 0,
+            })
+            .unwrap();
+        loaded
+            .apply(UiCoreEvent::SetGraphViewport {
+                zoom_percent: 0,
+                pan_x: i32::MIN,
+                pan_y: i32::MAX,
+            })
+            .unwrap();
+        let w = loaded.snapshot().workspace;
+        assert_eq!(
+            (w.left_panel_width, w.right_panel_width, w.monitor_height),
+            (120, 360, 100)
+        );
+        assert_eq!(
+            (w.graph_zoom_percent, w.graph_pan_x, w.graph_pan_y),
+            (25, -16_384, 16_384)
+        );
+        let before = loaded.save_layout().unwrap();
+        assert!(loaded
+            .load_layout("{\"schema_version\":1,\"widgets\":[],\"liucast_studio_workspace\":[1]}")
+            .is_err());
+        assert_eq!(loaded.save_layout().unwrap(), before);
+    }
     use liucast_widget::{ChatMessage, WidgetEventKind, WidgetPayload};
 
     #[test]
@@ -4964,7 +5509,7 @@ mod tests {
         assert!(core.snapshot().status.contains("listo"));
         let id = core.add_widget(WidgetKind::Chat).unwrap();
         assert_eq!(core.snapshot().status, format!("aniadido widget chat {id}"));
-        assert_eq!(UiModuleState::Live.label_es(), "EN VIVO");
+        assert_eq!(UiModuleState::Live.label_es(), "LISTO");
         assert_eq!(UiModuleState::Contract.label_es(), "CONTRATO");
         assert_eq!(UiModuleState::Unavailable.label_es(), "NO DISP.");
     }
@@ -4973,7 +5518,7 @@ mod tests {
     fn view_mode_graph_preset_links_and_nodes_work_offline() {
         let mut core = UiCore::default();
         let snapshot = core.snapshot();
-        assert_eq!(snapshot.view_mode, ViewMode::Rapido);
+        assert_eq!(snapshot.view_mode, ViewMode::Nodos);
         assert!(snapshot.graph_valid);
         assert_eq!(snapshot.graph.nodes.len(), 6);
         assert_eq!(snapshot.bitrate_bps, 0);
@@ -4984,7 +5529,8 @@ mod tests {
         assert_eq!(core.snapshot().view_mode, ViewMode::Nodos);
         core.apply(UiCoreEvent::SelectNode(4)).unwrap();
         assert_eq!(core.snapshot().selected_node, Some(4));
-        assert!(core.snapshot().status.contains("EN VIVO"));
+        assert!(core.snapshot().status.contains("LISTO"));
+        assert!(!core.snapshot().telemetry.streaming);
         assert!(core.apply(UiCoreEvent::SelectNode(999)).is_err());
 
         core.apply(UiCoreEvent::MoveNode {
@@ -5063,14 +5609,14 @@ mod tests {
         assert_eq!(core.snapshot().status, "MUTE nodo 6 ON");
         assert!(core.snapshot().graph_valid);
         assert!(core.snapshot().graph_status.contains("GRAFO OK"));
-        assert!(core.controller().graph().node(6).unwrap().muted);
+        assert!(!core.controller().graph().node(6).unwrap().muted);
 
         // [B] on the video filter resolves the output wires upstream.
         core.apply(UiCoreEvent::ToggleNodeBypass(3)).unwrap();
         assert!(core.snapshot().graph.node(3).unwrap().bypass);
         assert_eq!(core.snapshot().status, "BYPASS nodo 3 ON");
         assert!(core.snapshot().graph_valid);
-        assert!(core.controller().graph().node(3).unwrap().bypass);
+        assert!(!core.controller().graph().node(3).unwrap().bypass);
 
         // [S] on the MKV output clears any other solo node.
         core.apply(UiCoreEvent::ToggleNodeSolo(4)).unwrap();
@@ -5167,8 +5713,10 @@ mod tests {
         assert_eq!((one.x, one.y), (48, 48));
         let three = snapshot.graph.node(3).unwrap();
         assert_eq!((three.x, three.y), (168, 48));
-        assert_eq!(core.controller().graph().node(1).unwrap().x, 48);
-        assert_eq!(core.controller().graph().node(3).unwrap().x, 168);
+        assert_eq!(core.controller().graph().node(1).unwrap().x, 8);
+        assert_eq!(core.controller().graph().node(3).unwrap().x, 140);
+        core.apply(UiCoreEvent::StudioCut).unwrap();
+        assert_eq!(core.controller().graph(), &snapshot.graph);
 
         // Snap grid is off by default: exact coordinates are kept.
         core.apply(UiCoreEvent::MoveNode {
@@ -5340,7 +5888,7 @@ mod tests {
         core.apply(UiCoreEvent::SelectNode(4)).unwrap();
         let inspector = core.snapshot().node_inspector.unwrap();
         assert_eq!(inspector.controls, vec![InspectorControl::Ingest]);
-        assert_eq!(inspector.state_label.as_deref(), Some("LOCAL (EN VIVO)"));
+        assert_eq!(inspector.state_label.as_deref(), Some("LOCAL (LISTO)"));
         assert_eq!(inspector.params.ingest, "grabacion.mkv");
         core.apply(UiCoreEvent::ToggleNodeIngestFocus(4)).unwrap();
         assert!(core.snapshot().inspector_text_focus);
@@ -5426,7 +5974,7 @@ mod tests {
 
         core.apply(UiCoreEvent::SetViewMode(ViewMode::Rapido))
             .unwrap();
-        assert_eq!(core.snapshot().view_mode, ViewMode::Rapido);
+        assert_eq!(core.snapshot().view_mode, ViewMode::Nodos);
         core.apply(UiCoreEvent::SetViewMode(ViewMode::Nodos))
             .unwrap();
         let snapshot = core.snapshot();
@@ -5558,7 +6106,10 @@ mod tests {
         assert_eq!(snapshot.selected_node, None);
         assert!(snapshot.selected_nodes.is_empty());
         assert!(snapshot.node_inspector.is_none());
-        // The controller owns the same swapped graph (hot-swap, no restart).
+        // Preset edits remain isolated until an explicit CUT.
+        assert_ne!(core.controller().graph(), &snapshot.graph);
+        assert_eq!(core.controller().graph().nodes.len(), 6);
+        core.apply(UiCoreEvent::StudioCut).unwrap();
         assert_eq!(core.controller().graph(), &snapshot.graph);
         assert_eq!(core.controller().graph().nodes.len(), 5);
 
@@ -5567,6 +6118,8 @@ mod tests {
         let dual = core.snapshot();
         assert_eq!(dual.graph.nodes.len(), 6);
         assert!(dual.graph_status.contains("dual-16x9-9x16"));
+        assert_eq!(core.controller().graph().nodes.len(), 5);
+        core.apply(UiCoreEvent::StudioCut).unwrap();
         assert_eq!(core.controller().graph().nodes.len(), 6);
 
         // Unknown presets are rejected without touching the current graph.
@@ -5644,8 +6197,11 @@ mod tests {
         assert!(snapshot.graph_valid);
         assert!(snapshot.graph_status.starts_with("GRAFO OK"));
         assert_eq!(core.controller().frame_seq(), frames_before);
+        assert_ne!(core.controller().graph(), &snapshot.graph);
+        core.apply(UiCoreEvent::StudioCut).unwrap();
         assert_eq!(core.controller().graph(), &snapshot.graph);
-        // The hot-swapped plan still carries the same branch layout.
+        assert_eq!(core.controller().frame_seq(), frames_before);
+        // CUT keeps the same branch layout and frame sequence.
         assert_eq!(
             core.controller().graph_plan().active_order,
             steps_before.active_order
@@ -5678,6 +6234,11 @@ mod tests {
     #[test]
     fn invalid_node_param_edit_rolls_back() {
         let mut core = UiCore::default();
+        assert!(core.node_crop_delta(999, 5).is_err());
+        assert!(core.node_scale_delta(999, 5).is_err());
+        assert!(core.node_gain_delta(999, 5).is_err());
+        assert!(!core.snapshot().workspace.can_undo);
+        assert!(!core.snapshot().workspace.preview_dirty);
         core.apply(UiCoreEvent::NodeParamStep {
             node: 999,
             control: InspectorControl::Bitrate,

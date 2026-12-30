@@ -21,7 +21,9 @@ use liucast_stream::{
     Canvas, MultiStream, OutputConfig, OutputSendResult, OutputStats, PacketSink, StreamError,
     TransportKind,
 };
-use liucast_transport::{RtmpSink, RtmpSinkConfig, RtmpsSink, TransportError};
+#[cfg(target_os = "linux")]
+use liucast_transport::RtmpsSink;
+use liucast_transport::{RtmpSink, RtmpSinkConfig, TransportError};
 
 /// Filter node in the default `local-mkv-1min` graph: the color/dither/noise
 /// stage that consumes each encoded video frame.

@@ -1,5 +1,10 @@
 namespace liucast_blood_probe
 
+@export("liucast_blood_studio_layout_v1")
+pub fn studio_layout(input: [u32], mut output: [u32]) -> i32 {
+    liucast_studio.geometry(input, mut output)
+}
+
 // Imported Rust host function. Blood sends the original request here.
 pub extern service Host {
     fn emit(data: [u8]) = "liucast_host_emit"

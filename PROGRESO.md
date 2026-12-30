@@ -1,0 +1,458 @@
+# LiuCast: diagnóstico y avance del estudio
+
+Fecha: 2026-12-29. Estado: **Fase 0 terminada; continuación aprobada, Fases 1–3 parcialmente implementadas**.
+
+Las secciones 1–7 conservan la línea base histórica de Fase 0. El estado del
+worktree actual y la última validación están en la sección 8.
+
+## Alcance y documentos
+
+- Se revisaron [HANDOFF_OPT.md](HANDOFF_OPT.md), [ARCHITECTURE_SPEC.md](docs/ARCHITECTURE_SPEC.md), [la frontera Blood/Rust](docs/blood-rust-boundary.md), código, estado e historial Git.
+- **CLAUDE.md no se encontró** en el proyecto ni en la carpeta contenedora consultada. No se inventaron sus instrucciones. Este PROGRESO.md tampoco existía y se crea por petición del usuario.
+- Se aplicó la petición más reciente: diagnosticar y detenerse, sin continuar la UI ni conectar plataformas.
+- Esta fase no corrigió código de producción, no modificó/eliminó/relajó pruebas, no abrió `.ok`, no usó credenciales y no emitió a plataformas reales. No hubo commit ni push.
+- Las sondas adicionales contienen únicamente código propio Rust/Blood; no se instaló ninguna dependencia. Los programas y mediciones se conservan fuera del repositorio, en el directorio de sesión `files/phase0`.
+
+## 1. Qué compila y qué está probado
+
+**Compilar no equivale a ejecutar, ni a superar QA.** Se produjeron binarios release reales para los cuatro destinos; se comprobaron formatos y arquitecturas, no sólo `cargo check`.
+
+| Plataforma | Arquitectura | Aplicación release enlazada | Blood real | Ejecución en este diagnóstico |
+|---|---|---|---|---|
+| Linux | x64 GNU | **Probado:** ELF x64 | staticlib y llamada Rust→Blood ejecutada | Pruebas, self-test, sonda X11 y grabación sintética local; captura real y UI completa sin probar |
+| Linux | ARM64 musl | **Probado:** ELF ARM64 estático | Sí; símbolos `liucast_blood_probe` y `blood_thread_enter` presentes | **Sin probar:** no se dispone de host ARM64 ni QEMU |
+| Windows | x64 MSVC | **Probado:** PE32+ x64 | DLL real generada con `LIOCAST_BLOOD_SKIP_BUILD=0` | **Sin probar:** no se ejecutó Windows/Wine |
+| Windows | ARM64 MSVC | **Probado:** PE32+ ARM64 | DLL real generada con `LIOCAST_BLOOD_SKIP_BUILD=0` | **Sin probar:** no se dispone de Windows ARM64 |
+
+La matriz Rust también pasa `cargo check --workspace --all-targets` para Linux ARM64 **GNU**. Ese triple no se enlazó como aplicación completa; el ejecutable ARM64 release probado usa **musl**.
+
+Comandos de enlace ejecutados desde la raíz del repositorio:
+
+```bash
+cargo build --release -p liucast-app
+RUSTFLAGS='-C linker=/home/marcy/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld' cargo build --locked --release -p liucast-app --target aarch64-unknown-linux-musl
+LIOCAST_BLOOD_SKIP_BUILD=0 cargo xwin build --locked --release -p liucast-app --target x86_64-pc-windows-msvc
+LIOCAST_BLOOD_SKIP_BUILD=0 cargo xwin build --locked --release -p liucast-app --target aarch64-pc-windows-msvc
+cargo run -p xtask -- windows-dll --target x86_64-pc-windows-msvc
+cargo run -p xtask -- windows-dll --target aarch64-pc-windows-msvc
+```
+
+Los dos últimos comandos validaron las seis exportaciones requeridas de las DLL existentes. El SDK MSVC de cargo-xwin ya estaba instalado. Las DLL importan UCRT y `VCRUNTIME140.dll`: **no está probado que un Windows limpio disponga de los redistribuibles adecuados**, y el empaquetado debe comprobarlo para cada arquitectura.
+
+### Gates y pruebas actuales
+
+| Comprobación | Resultado |
+|---|---|
+| `cargo run -p xtask -- verify` | **Falla** en `cargo fmt --all -- --check`; no alcanza el resto del gate |
+| `cargo run -p xtask -- matrix` | **Falla**: check pasa en los cuatro triples; Clippy con `-D warnings` falla en los cuatro |
+| `cargo test --workspace --no-fail-fast -- --test-threads=1` | **606 pasan, 11 fallan, 12 ignoradas preexistentes**; el único target fallido es `liucast-ui --lib` |
+| UI | 46 pasan, 11 fallan, 1 ignorada preexistente |
+| UI-core | 51 pasan |
+| App, pruebas dirigidas | 47 pasan, 1 ignorada preexistente; integración de reconexión: 1 pasa |
+| Blood del proyecto | core: 3; probe: 1; probe-win: 1; pasan check/tests/lint, sin hallazgos de lint |
+| Release `self-test` | Pasa: 2 tracks, 8 bloques, 20.844 bytes |
+| Release `probe` | Pasa: round-trip real Blood devuelve `tsacuil`; detecta dos GPU AMD |
+| Release `ui --headless --mock --duration-ms 2000` | Pasa: 41 eventos/snapshots; RSS inicio/pico/final: 49.428 kB |
+
+El modo headless/mock **no demuestra fluidez de la ventana nativa ni captura real**. `matrix` omite automáticamente la construcción Blood en los triples cruzados; las construcciones reales descritas arriba se hicieron por separado.
+
+Bloqueos de Clippy:
+
+- Linux: `label` tiene demasiados argumentos y hay `unwrap` después de comprobar `snapshot.config.is_some()`, en [studio.rs](crates/ui/src/native/studio.rs).
+- Windows: importación incondicional de `RtmpsSink` aunque la implementación viva es Linux, en [control](crates/control/src/lib.rs). Este problema ya está en el código comprometido, no sólo en la nueva pantalla.
+
+Las cifras de éxito antiguas de HANDOFF son **históricas**, no describen el worktree actual.
+
+## 2. Funcionalidad: probado, sin probar y pendiente
+
+| Área | Probado | Hecho sin probar de punta a punta / pendiente |
+|---|---|---|
+| Grafo | Validación tipada/DAG, parámetros, bypass, deshacer/rehacer, persistencia y aislamiento PREVIEW/PROGRAMA: pruebas de core pasan | Ejecutar arbitrariamente todo el grafo como pipeline multimedia; el pipeline vivo conserva estructura fija |
+| Nueva pantalla | Existe renderer de estudio, monitores, viewport, minimapa, inspector y redimensionado | No aprobada; 11 regresiones de interacción/render; no constituye una maqueta final validada |
+| PREVIEW | Worker de captura independiente del grabador y sink de último frame en el código | Consentimiento portal/captura real, cierre/reapertura y rendimiento nativo sin probar en esta fase |
+| PROGRAMA | El grabador arranca con el grafo confirmado; editar PREVIEW no lo cambia | CORTAR durante grabación/emisión no está soportado; FUNDIDO está deshabilitado, no existe mezcla temporal real |
+| LUT y audio | Pruebas de filtros, LUT 1D/3D, mezcla y codec pasan; grabación sintética produce MKV | No se hizo un flujo interactivo completo con fuentes y audio físicos |
+| Grabación | Self-test y dual sintético local release ejecutados | 1080p30 dual estable, captura física prolongada, recuperación sostenida y Windows: pendientes |
+| OAuth | Código de PKCE, URLs, intercambio y almacén; pasan pruebas/contratos locales | Login real Twitch/YouTube, renovación, revocación y registro de apps: sin probar, no se simularon logins |
+| Stream keys | Preparación de salidas consulta `SystemSecretStore`; pruebas sin credenciales reales pasan | Llavero real en todos los OS/arquitecturas, bloqueo/desbloqueo y UX: sin probar |
+| RTMPS | Transporte Linux existe; pruebas del workspace pasan | La UI **conecta ingest pero no reenvía frames de vídeo**; RTMPS no vivo en Windows; sesión audiovisual completa contra servidor local pendiente |
+| Primer uso | — | Asistente de onboarding, accesibilidad, escalado del sistema y QA desde 1280×720 pendientes |
+
+Defectos de UI observados en código y fallos de pruebas:
+
+- Solapamientos entre botones/hitboxes de tarjetas compactas y filas; marquee/minimapa y zonas de arrastre requieren corrección.
+- Varias expectativas antiguas de EMITIR/telemetría no corresponden a los nuevos estados; deben revisarse **sin borrar ni debilitar garantías**, y distinguir disponibilidad de sesión activa.
+- Escenas/fuentes siguen usando pestañas heredadas; sin selección, el panel derecho muestra módulos en vez de un inspector coherente.
+- `EN VIVO` todavía puede rotular disponibilidad de un nodo sin sesión activa: no cumple la regla de estado inequívoco.
+- Tiempo y disco no ofrecen todavía todos los datos requeridos; brillo/scanlines reutilizan efectos antiguos y no son un acabado aprobado.
+- Hay clones de snapshots/framebuffers y render de capas intermedias: no se midió el coste real de la ventana de LiuCast.
+
+Las 11 pruebas fallidas están registradas en `/tmp/liucast-phase0-workspace-tests.log`: dos sobre EMITIR, tres sobre filas/pestañas, dos sobre tarjetas de módulos, dos sobre marquee y dos de render general/1280×720. No se corrigieron en Fase 0 porque la orden vigente fue diagnosticar y detenerse.
+
+## 3. Cuánto Blood hay realmente
+
+| Código propio de producción | Archivos fuente | Líneas medidas |
+|---|---:|---:|
+| Rust | 120 | 66.855 |
+| Blood | 3 | 96 |
+| Assembly en archivos propios separados | 0 | 0 |
+| Total | 123 | 66.951 |
+
+**Blood: aproximadamente 0,143388 %, no 50 %.** Las tres fuentes Blood tienen incluso sólo 148 líneas físicas contando blancos/comentarios/pruebas: no hay un núcleo Blood grande oculto en esta medición.
+
+Método reproducible: scanner propio Rust `files/phase0/loc.rs`, salida por archivo `loc.tsv`. Recorre `crates/` y `blood/`, incluyendo el renderer no seguido por Git; excluye manifests Blood, carpetas de pruebas/benches/examples/target/vendor/generated, bloques `#[cfg(test)]`, funciones `#[test]` y tests Blood, líneas vacías/comentarios. No cuenta compilador, std/toolchain ni terceros. Assembly inline/intrinsics permanece contado dentro de Rust.
+
+Es un **conteo léxico, no un parser completo de Rust/Blood**: strings raw complejos, atributos condicionales compuestos o fuentes generadas no identificadas podrían alterar el total. Sirve como línea base auditada por archivo, no como certificación exacta de cumplimiento. Antes de imponer el gate del 50 % hay que cerrar estas reglas y sus casos de prueba.
+
+Manteniendo tamaño total equivalente, habría que **sustituir al menos 33.380 líneas Rust por Blood**. No sumar relleno ni duplicar implementaciones para subir el porcentaje.
+
+## 4. Sondas pequeñas de Blood
+
+Toolchain instalado: Blood **0.0.23**, compiler `#304e45c1`, store `#ce5d0f30`; Rust/cargo **1.100.1**.
+
+### UI e interacción
+
+- Blood exporta `phase0_draw`: rellena un framebuffer propio y cambia el color según selección; `phase0_click`: hit-testing de un botón.
+- Sus tests pasan. Un host Rust ejecuta la ABI real, registra/desregistra el hilo y comprueba traps, píxeles, selección, borde excluido y ancho inválido.
+- **1.000 dibujados de 320×180: 112,88 ms** en esta sonda release. No equivale al render de LiuCast ni garantiza 1080p30.
+- Se abrió una ventana **X11 real** durante 500 ms; Rust pintó un rectángulo usando color/estado calculados por Blood. No se probó clic físico ni se implementó un toolkit completo.
+- `libphase0_ui.a`, `libphase0_ui-arm64.a` y las DLL x64/ARM64 Windows se compilaron; `llvm-readobj` confirmó arquitecturas y exports.
+- Además enlaza un host Rust/Blood **ELF ARM64 musl estático**. No se ejecutó.
+- La guía menciona `pkg/ui`, pero **no se descargó ni se demostró su shell nativa**; su mera documentación no prueba compatibilidad ni cumplimiento de dependencias sólo C.
+
+Conclusión: **UI propia híbrida Blood + shell Rust/C es viable en Linux x64 y enlazable en los otros destinos**. UI totalmente Blood, toolkit multiplataforma completo y rendimiento de producción siguen sin demostrar.
+
+### Llamadas a C y cross-compilación
+
+- Linux x64: programa Blood llama realmente a `getpid` de libc, comprobado por ejecución e importación `getpid@GLIBC_2.2.5`; dos tests pasan. También se comprobó `abs`.
+- Se añadió `getpid` porque `abs` con literales puede optimizarse: no basta como prueba de una llamada C en runtime.
+- Windows x64/ARM64: ejecutables Blood PE reales importan `_getpid` de UCRT. Enlazados, **no ejecutados**.
+- Linux ARM64: staticlib Blood y host Rust/Blood enlazan; un **ejecutable Blood autónomo con libc no enlazó** con el entorno disponible. GNU falla por `crtbeginS.o`/`libgcc`; musl por sysroot/CRT. Una segunda tentativa con el libc/CRT suministrado por el target Rust también fue rechazada por el linker del compilador Blood. El camino híbrido Rust sí funciona para enlazar: no se oculta la diferencia.
+- Windows `staticlib` fue rechazado explícitamente por Blood; el camino disponible es `cdylib`/DLL. Los comandos existentes `xtask windows-dll` pasan para ambas arquitecturas.
+
+## 5. Rendimiento medido, no prometido
+
+Prueba **local sintética** release, ~3 s: 1920×1080 + 1080×1920, objetivo 30 fps, H.264 VAAPI + AAC, 6 Mbps por carril.
+
+| Métrica | Resultado |
+|---|---:|
+| FPS efectivos | **15,62** |
+| Paquetes de vídeo | 49 por carril |
+| Drops de colas/sink registrados | 0 |
+| Deriva A/V final | −22 ms |
+| Latencia vídeo media / p95 / máxima | 22,20 / 22,81 / 132,63 ms |
+| Latencia audio media / p95 | 139,14 / 139,14 ms |
+| CPU media / máxima | 100,7 % / 160,4 % (escala multicore) |
+| GPU media / máxima | 3,8 % / 13,0 % |
+| RSS inicio / pico / final | 83.564 / 104.160 / 86.624 kB |
+
+**No cumple dual 1080p30**. Cero drops contabilizados no significa mantener 30 fps; la producción de frames puede ser lenta. Tres segundos tampoco demuestran ausencia de fuga ni estabilidad prolongada. Los ~21,7 fps de HANDOFF son históricos y no son un “antes” comparable: faltan misma duración/carga/fuentes y repetición. No hubo optimización en esta fase, por lo que no se presenta un “después” ficticio.
+
+## 6. Arquitectura modular propuesta
+
+1. **Dominio Blood**: reducer de UI, comandos/snapshots versionados, estado PREVIEW/PROGRAMA, historial, layout/persistencia, planificación/validación de grafo, inspector, onboarding y políticas de disponibilidad. Sin handles OS ni secretos.
+2. **Presentación Blood + shell Rust**: geometría, hit-testing y primitivas visuales propias; shell mínima para eventos, ventanas/DPI y render. Vídeo se presenta aparte, sin efectos de consola sobre monitores.
+3. **Runtime multimedia Rust/Assembly**: captura, buffers/pools, composición/LUT/conversión, audio, encoders hardware, reloj y sinks. Colas acotadas; último frame para monitores; ninguna dependencia de la frecuencia de UI para grabar.
+4. **Adaptadores OS Rust/ABI C**: X11/PipeWire/VAAPI/ALSA en Linux; Win32/DXGI/D3D11/WASAPI/Media Foundation en Windows. Capacidades y fallos explícitos, no defaults con forma de éxito.
+5. **Servicios de identidad/red separados**: almacén seguro del OS, OAuth real y transporte TLS/RTMPS. Sólo IDs/estado cruzan al dominio; secretos, audio y frames quedan fuera de Blood.
+6. **QA/medición**: casos dorados Blood/Rust, ABI/traps/ownership, interacciones nativas, fallos, latencias p95 y soak; compilación **y ejecución** en los cuatro destinos.
+
+Se preserva [la frontera vigente](docs/blood-rust-boundary.md): Blood fuera de captura/audio/encode/red y sin medios/secretos. Una futura extensión para primitivas visuales de UI debe versionar explícitamente la ABI, no reutilizar el transporte de frames multimedia.
+
+### Dependencias C: mínimas y justificadas, no añadidas ahora
+
+| Componente / versión observada | Licencia local | Destinos propuestos | Justificación / estado |
+|---|---|---|---|
+| X11 1.8.14 | MIT AND X11 | Linux x64/ARM64 | Ventana/eventos; sonda x64 ejecutada, ARM64 sin probar |
+| PipeWire 1.6.12 | MIT; componentes LGPL-2.1+ | Linux x64/ARM64 | Captura portal/audio del sistema; integración existe, flujo real actual sin probar |
+| libva paquete 2.24.1; API pkg-config 1.24.0 | MIT | Linux x64/ARM64 con driver compatible | Encode hardware; VAAPI x64 usado en benchmark, hardware ARM64 sin probar |
+| ALSA 1.2.16.1 | LGPL-2.1+ | Linux x64/ARM64 | Audio físico; conservar sólo si PipeWire no cubre los dispositivos necesarios |
+| D-Bus 1.16.6 | AFL-2.1 OR GPL-2.0+ | Linux x64/ARM64 | Portal/Secret Service; elegir/documentar opción de licencia y enlaces |
+| libc GNU del host 2.44+r95; musl del target Rust | LGPL-2.1+ para libc GNU; musl MIT | Linux | Runtime OS; versión musl exacta pendiente de inventario del toolchain, no se finge un pin |
+| Win32/DXGI/D3D11/WASAPI/UCRT/VC Runtime del SDK instalado | Licencias de Microsoft/redistribución OS | Windows x64/ARM64 | APIs OS/runtime, no un framework extra; inventario exacto de SDK y redistribuibles pendiente |
+| **Candidato:** OpenSSL 4.1.1 | Apache-2.0 | Windows/Linux x64/ARM64 | Sustituir TLS propio reduce riesgo y mantenimiento; sólo instalado en host, adaptación/builds cruzados sin probar |
+| **Opcional:** componentes mínimos C/ASM de FFmpeg 9.1 | Upstream configurable; **paquete local GPL-3.0-only** | Windows/Linux x64/ARM64 | Considerar sólo para sustituir codec/mux/resample con equivalencia funcional; no adoptar el paquete local |
+
+El FFmpeg instalado habilita numerosas bibliotecas, GPL y componentes no limitados a C/Assembly. **No cumple por defecto la política de dependencias mínimas sólo C**. Un candidato futuro debe compilarse con lista explícita de componentes/transitivas, licencia compatible y pruebas por destino; el uso de su ejecutable como herramienta de medición no lo convierte en dependencia de LiuCast. No se propone GTK/GStreamer ni un paquete Blood externo sin auditar.
+
+Las versiones observadas no son todavía un lockfile de producto. Antes de aceptar cualquier nueva dependencia: pin de fuente/hash, licencia/SPDX, transitivas, reproducibilidad y soporte compilado/ejecutado por plataforma. Las APIs OS existentes no deben vendérsele al usuario como “cero requisitos de sistema”.
+
+### Plan realista para el 50 % Blood
+
+1. Cerrar medición reproducible, con pruebas de exclusión de tests/generados/terceros y strings/atributos. Gate informativo primero; no afirmar cumplimiento.
+2. Versionar ABI y migrar layout/reducer/persistencia con casos dorados y fallback explícito; retirar Rust equivalente sólo tras paridad, sin borrar sus garantías de prueba.
+3. Migrar grafo/planificación/historial y presentación real. UI + UI-core + graph actuales suman **14.915 líneas**: aun sustituyéndolas todas a igual tamaño, Blood llegaría sólo a **~22,4 %**. “Reescribir la UI en Blood” no basta.
+4. Inventariar y migrar lógica de aplicación, widgets, dominio de plataformas, configuración, serializadores y parsers **fuera de hot paths**, con equivalencia y mediciones por módulo. Después de los tres módulos anteriores todavía faltarían **18.465 líneas equivalentes**.
+5. Si los módulos compatibles con la frontera no bastan, hay que elegir y demostrar una alternativa: sustituir implementaciones multimedia Rust por APIs OS/dependencias C mínimas con paridad, o revisar la frontera después de benchmarks de Blood. No mover audio/frames a Blood sólo para cumplir una cuota.
+6. Recontar tras cada sustitución real; retirar duplicados únicamente cuando la implementación nueva esté probada. Alcanzar `Blood >= Rust + Assembly` sobre producción propia bajo la metodología acordada.
+
+**No está demostrado que el 50 % sea alcanzable manteniendo simultáneamente toda la implementación y la frontera actual.** Sí está demostrado que la cifra actual está muy lejos y que la UI sola no alcanza. El plan necesita inventario de módulos migrables y prototipos/benchmarks, no relleno ni una promesa de líneas.
+
+## 7. Cambios recientes y lo que sigue
+
+Rama encontrada: `fix/qa-phase2-phase3`, HEAD `a6a051e`. Cambios comprometidos recientes verificados:
+
+- `a6a051e`: cache de probes `dlopen/dlsym` en captura.
+- `33ca7ff`: conexión de `RtmpsSink` y trust roots del sistema, Linux.
+- `47d5bef`: validación de `supported_groups` en TLS.
+- `08ee15d`: salida stdout tolerante a errores y entrada de stream key por stdin.
+- `961ea5b`: grabación falla ante drops de sink y finaliza MKV con señales.
+- `3330b7b`: LUT/key/color/filter chain; `31e1a57`: mixer y telemetría; `325792f`: paneles/inspector.
+
+Además hay cambios **sin commit anteriores a este diagnóstico** en app, record_live, UI-core y UI, y el nuevo [studio.rs](crates/ui/src/native/studio.rs) no está seguido por Git. La nueva pantalla todavía está en transición; no se atribuyen esos cambios al HEAD. No se descartaron archivos del usuario.
+
+**Siguiente paso, sólo cuando se autorice continuar:** recuperar gates y regresiones sin relajar pruebas; luego Fase 1 de maqueta navegable/screenshot/crítica y aprobación. Fase 2: flujos reales, apps/permisos OAuth, llavero y RTMPS audiovisual contra servidor exclusivamente local. Fase 3: modularización, QA de fallo y optimización comparativa release, con soak prolongado y ejecución Windows/ARM64.
+
+El diagnóstico se detiene aquí. No se hizo una nueva implementación de UI ni se solicitó autenticación real.
+
+## 8. Continuación aprobada: estudio, Blood y recuperación de QA
+
+El usuario autorizó continuar autónomamente y después pidió evitar procesar
+capturas. Esta continuación usa pruebas de interacción, comprobaciones de
+framebuffer en memoria y métricas textuales; no genera ni evalúa nuevas
+capturas de pantalla. No se abrió `.ok`, no se usaron secretos, no hubo emisión
+a plataformas reales, commit, push, instalación de dependencias ni eliminación
+de archivos del usuario. Se preservaron los cambios heredados del worktree.
+
+### Hecho y probado
+
+- Recuperadas las 11 regresiones de UI de Fase 0: hitboxes de filas/tarjetas,
+  marquee con coordenadas negativas, clipping y contratos de disponibilidad.
+  No se borraron pruebas ni se relajaron gates; las expectativas obsoletas se
+  sustituyeron por contratos de estado explícitos.
+- Pantalla única con monitores, viewport, minimapa, zoom/desplazamiento,
+  inspector, mixer y paneles persistentes: estructura e interacción probadas
+  a 1280x720 y otros tamaños, sin evaluación visual de imágenes.
+- Geometría real en [studio.blood](blood/core/studio.blood), compartida por las
+  dos sondas con workspace interno. ABI `liucast_blood_studio_layout_v1`,
+  validación de slices/versión/respuesta, registro de hilo y propagación de
+  traps. El fallback Rust se informa en UI y log; no se presenta como Blood.
+- Frames PREVIEW/PROGRAMA inmutables compartidos mediante `Arc<Vec<u32>>`:
+  CUT comparte almacenamiento, publicar otro PREVIEW no modifica PROGRAMA ni
+  snapshots anteriores. El viewport guarda sólo los rectángulos de overlays,
+  no clona el framebuffer completo para restaurarlos.
+- Brillo/scanlines de chrome ya no cambian argumentos de filtros multimedia
+  ni reinician el worker PREVIEW. Pruebas verifican que tampoco alteran los
+  píxeles de vídeo del monitor.
+- Ctrl+Z, Ctrl+Y/Ctrl+Shift+Z, Ctrl+S y Ctrl+F, con modificadores en X11/Win32
+  y respeto del foco de modal/renombrado/inspector/buscador.
+- Disponibilidad rotulada `LISTO`, no `EN VIVO`, en módulos, nodos e inspector.
+  Estado de salida distingue `INICIANDO REC`, `GRABANDO` y `EN VIVO`.
+- EMITIR no expone un control de inicio mientras falte el puente audiovisual;
+  indica `CONFIGURA SALIDA` o `PUENTE A/V PENDIENTE`. Detener una sesión activa
+  conserva su hitbox y contrato de eventos. Conectar ingest solo no equivale
+  a transmitir vídeo/audio.
+
+### Última validación
+
+| Comprobación | Resultado |
+|---|---|
+| `cargo run -p xtask -- verify` | **PASS:** fmt, Clippy, tests, self-test y Blood check/test/lint |
+| Tests Rust del gate | **619 pasan, 0 fallan, 12 ignoradas preexistentes** |
+| Blood workspace | **7 pasan**, sin hallazgos de lint; las ejecuciones posteriores reutilizan caché |
+| `cargo run -p xtask -- matrix` | **4/4 PASS**, check + Clippy, no ejecución nativa cruzada |
+| DLL Blood x64 y ARM64 | **Enlazadas**, máquina PE y siete exports requeridos verificados |
+| Release Linux x64 | Ejecutados probe real Blood, self-test y grabación sintética dual local |
+| Release UI headless/mock, 5 s | 101 eventos/snapshots; RSS inicio/pico/final **49.580 kB**; no demuestra fluidez de ventana nativa |
+
+| Plataforma | Arquitectura | Release enlazada con Blood real | Probado en ejecución | Sin probar |
+|---|---|---|---|---|
+| Linux | x64 GNU | Sí | Gates, probe, self-test, headless y dual sintético | Flujo completo con fuentes físicas y UI nativa prolongada |
+| Linux | ARM64 musl | Sí | No | Todo runtime; GNU sólo check/Clippy |
+| Windows | x64 MSVC | Sí | No | UI, captura, grabación y carga DLL en Windows limpio |
+| Windows | ARM64 MSVC | Sí | No | Todo runtime y redistribuibles UCRT/VCRUNTIME |
+
+### Medición release local: meta todavía incumplida
+
+Misma clase de carga sintética: 1920x1080 + 1080x1920, 30 fps pedidos, H.264
+VA-API + AAC, 6 Mbps por carril, 3 s. No hubo captura física ni emisión.
+
+| Métrica | Línea base Fase 0 | Repetición actual |
+|---|---:|---:|
+| FPS efectivos | 15,62 | **16,37** |
+| Vídeo por carril | 49 paquetes | 51 paquetes |
+| Drops contabilizados | 0 | 0 |
+| Deriva A/V final | -22 ms | 2 ms |
+| Latencia vídeo media / p95 | 22,20 / 22,81 ms | 21,25 / 21,79 ms |
+| CPU media / máxima | 100,7 / 160,4 % | 100,6 / 165,1 % |
+| RSS inicio / pico / final | 83.564 / 104.160 / 86.624 kB | 83.216 / 104.076 / 86.516 kB |
+
+Las mejoras de copia de UI no se ejercitan en este CLI. La diferencia de FPS
+no demuestra una optimización del encoder: ejecuciones demasiado breves y sin
+control estadístico. **No se cumple dual 1080p30** y no está demostrada ausencia
+de crecimiento de memoria sostenido. Falta benchmark de renderer y pipeline,
+optimizar la composición/codificación dual y repetir soak prolongado.
+
+### Blood medido y pendientes
+
+Conteo léxico con el mismo scanner de Fase 0: Rust **67.574 líneas**, Blood
+**120**, Assembly separado **0**; Blood **0,177268 %**. Excluye tests, generados,
+terceros y manifests; conserva las limitaciones metodológicas de la sección 3.
+Faltarían unas **33.727 líneas equivalentes sustituidas** para 50 % a tamaño
+constante. La geometría integrada no satisface esa cuota; no se añadió relleno.
+
+| Estado | Trabajo |
+|---|---|
+| Hecho sin probar en runtime destino | Atajos Win32, loader/DLL y aplicaciones release Windows/ARM64 |
+| Pendiente UI/UX | Acabado retro completo, escenas y fuentes simultáneas sin pestañas heredadas, inspector sin selección, asistente inicial, escala/accesibilidad, tiempo y disco reales |
+| Pendiente funcional | FUNDIDO real, CUT durante grabación/emisión, ejecución arbitraria del grafo, flujos con dispositivos físicos |
+| Pendiente emisión/auth | Puente audiovisual RTMPS + servidor local de prueba, OAuth registrado Twitch/YouTube y llavero real; Windows RTMPS vivo |
+| Pendiente rendimiento/arquitectura | Dual 1080p30 estable, benchmark UI, soak, ejecución nativa cuatro destinos y migración modular para 50 % Blood |
+
+Siguiente parte: completar la UX y validar fuentes/PREVIEW/GRABAR físicos sin
+capturas de evaluación; implementar y probar el puente RTMPS exclusivamente
+contra loopback antes de habilitar EMITIR. Las Fases 1–3 **no están terminadas**.
+
+## 9. Continuación: carriles paralelos y mezclador real (2026-12-30)
+
+Se conservaron los archivos y cambios anteriores. Sin capturas de evaluación,
+secretos, acceso a `.ok`, emisión externa, dependencias nuevas, commit ni push.
+Las cifras de las secciones anteriores se conservan como historia, no como
+estado actual.
+
+### Hecho y probado
+
+- `PortraitVideoWorker` separa composición/conversión/encode vertical del
+  horizontal. Mueve el frame sin clonarlo; permite un frame en proceso y uno
+  en cola. Saturación descarta el frame raw antes de codificar y contabiliza
+  `capture_skipped` vertical; no rompe dependencias H.264 de paquetes ya
+  codificados. Cierre drena, hace flush y join, también al salir por error.
+  Un fallo opcional vertical se informa sin parar el carril horizontal.
+- Prueba determinista con encoder pausado verifica saturación, orden de PTS
+  y drenaje. Se conserva la regresión de degradación ante fallo vertical.
+- `Compositor` reutiliza el intermedio bilineal y el pase vertical recorre
+  slices contiguos. Prueba contra referencia independiente con Fill/Fit/Stretch,
+  padding y reutilización preserva la aritmética/rounding bit-exactos.
+- Mute, solo y ganancia MIC/MASTER ya llegan al worker de audio antes de
+  codificar, no sólo al modelo/vúmetro. Par atómico coherente de ganancias;
+  configuración inicial aplicada antes de arrancar, actualizaciones por
+  buffer y rampa DSP del master. Regresiones de eventos UI y PCM confirman
+  audio audible y silencio al mutear.
+- SISTEMA indica `SIN LOOPBACK` y no expone controles activos: no hay captura
+  real de ese canal. No se inventan niveles ni un flujo de audio inexistente.
+- FPS vertical usa la misma duración multimedia que horizontal; la cifra
+  previa calculada por tiempo de pared no era directamente comparable.
+
+### Gates y plataformas actuales
+
+| Comprobación | Resultado |
+|---|---|
+| `cargo run -p xtask -- verify` | PASS: **623 Rust pasan, 0 fallan, 12 ignoradas preexistentes**; fmt, Clippy, self-test y Blood check/test/lint |
+| Blood | 7 pruebas compartidas pasan, ejecuciones posteriores cacheadas; cero hallazgos de lint |
+| `cargo run -p xtask -- matrix` | **4/4 PASS**; destinos cruzados son check/Clippy, no runtime |
+| Linux x64 GNU release | Compilado/enlazado y ejecutado: dual sintético 60 s y MKV inspeccionados con ffprobe |
+| Linux ARM64 musl release | Compilado/enlazado con Blood; **sin probar en ejecución** |
+| Windows x64 MSVC release | Compilado/enlazado con Blood; **sin probar en ejecución** |
+| Windows ARM64 MSVC release | Compilado/enlazado con Blood; **sin probar en ejecución** |
+
+### Rendimiento release antes/después
+
+Fuente sintética paced, 1920x1080 + 1080x1920, 30 fps solicitados, 6 Mbps por
+carril, H.264 VA-API y AAC. Sólo archivos locales, sin captura física.
+
+| Métrica | Antes: serie, 3 s | Después: paralelo + scratch, 60 s |
+|---|---:|---:|
+| FPS horizontal / vertical | 16,37 / 16,37 | **29,97 / 29,97** |
+| Paquetes vídeo por salida | 51 | **1.802** |
+| Paquetes audio por salida | — | **2.819** |
+| Skips raw / drops sink | 0 / 0 | **0 / 0** en ambas salidas |
+| Deriva A/V final | 2 ms | **-6 ms** en ambas salidas |
+| Latencia vídeo media / p95 / máxima | 21,25 / 21,79 / — ms | **20,36 / 22,45 / 105,83 ms** |
+| CPU media / máxima | 100,6 / 165,1 % | **147,9 / 176,9 %** |
+| RSS inicio / pico / final | 83.216 / 104.076 / 86.516 kB | **92.508 / 125.428 / 74.592 kB** |
+
+La comparación tiene duraciones distintas y no es un experimento estadístico.
+Una repetición intermedia de 3 s con paralelo y scratch dio 29,54 fps
+horizontal y cero skips en ambas salidas. ffprobe confirma H.264 1920x1080 y
+1080x1920, 30/1, AAC 48 kHz estéreo y los paquetes declarados en ambos MKV.
+El incremento de CPU corresponde a trabajo en paralelo, no a una reducción
+del coste total. El RSS final inferior al inicial **no prueba ausencia de
+fugas**. Se alcanza aproximadamente 30 fps en este escenario sintético de
+un minuto; no se declara cumplida la meta de captura física dual estable ni
+fluidez de UI nativa, ni un soak prolongado de memoria.
+
+### Blood y tabla de entrega
+
+Mismo scanner léxico, con sus limitaciones documentadas: Rust **67.745**,
+Blood **120**, Assembly separado **0**; Blood **0,176822 %**, no 50 %.
+Faltarían **33.813 líneas equivalentes sustituidas** a tamaño constante.
+No se añadió relleno ni se afirma cumplimiento.
+
+| Estado | Alcance |
+|---|---|
+| Hecho y probado | Workers paralelos acotados, fallo/drenaje vertical, bilineal equivalente, eventos mixer y PCM codificado, gates, dual sintético Linux x64 |
+| Hecho sin probar | Micrófono físico y cambios de ganancia desde ventana nativa; runtime Windows/ARM64 y redistribuibles en equipos limpios |
+| Pendiente | Escenas/fuentes simultáneas, acabado UI, asistente inicial, accesibilidad/escala y telemetría de disco/tiempo; FUNDIDO y CUT durante grabación, grafo arbitrario, loopback; puente A/V RTMPS local, OAuth/llavero; captura física dual y soak prolongado; migración modular al 50 % Blood |
+
+Siguiente parte: completar escenas/fuentes simultáneas y UX disponible sin
+controles decorativos; después puente RTMPS audiovisual exclusivamente local
+antes de habilitar EMITIR. El proyecto completo sigue **en curso**.
+
+## 10. UI: escenas y fuentes simultáneas; capturas para revisión humana
+
+Continuación del 2026-12-30. Leídos PROGRESO, HANDOFF, arquitectura, estado y
+diff de Git. CLAUDE.md sigue sin aparecer en el proyecto/directorio padre.
+Se preservó el worktree heredado. Sin secretos, `.ok`, emisión externa,
+dependencias nuevas, commit ni push.
+
+### Hecho y probado
+
+- Sustituidas las pestañas izquierdas por tres secciones permanentes:
+  **ESCENAS**, **FUENTES** y **AGREGAR**. Cambiar el identificador legacy de
+  pestaña ya no oculta las otras listas. No se eliminaron las acciones de
+  crear/duplicar/renombrar escenas ni ordenar/mostrar/bloquear/enlazar capas.
+- FUENTES muestra los nodos de captura del grafo PREVIEW y las capas/widgets
+  del canvas activo. Pulsar una fuente selecciona su nodo para el inspector
+  sin iniciar un arrastre ni cambiar PROGRAM. El grafo real se pasa a esta
+  lista independientemente del pase de chrome que limpia nodos para no
+  pintar fuera del viewport.
+- Paginación con botones arriba/abajo en escenas y fuentes: listas largas
+  siguen accesibles al reducir paneles. Offsets obsoletos se acotan al último
+  elemento disponible; la paginación no altera el grafo ni las escenas.
+- Pruebas verifican posiciones, anchos/altos exactos, orden sin solapamiento,
+  glifos de ESCENAS/FUENTES y hit-testing a 1280x720, 1600x900 y 1920x1080,
+  incluyendo panel estrecho y clamp de ancho. Regresión con ocho escenas y
+  diez widgets prueba navegación por clic y acceso al último elemento.
+- Las pruebas de arrastre/mock de widgets distinguen ahora el rectángulo del
+  monitor del rectángulo de selección de la lista. Ambas interacciones se
+  conservan; no se borraron ni relajaron pruebas.
+
+### Capturas guardadas, nunca abiertas ni leídas
+
+Son BMP del **framebuffer del renderer real**, no fotografías de una ventana
+del sistema. Estado local sin señal y sin grabación/emisión simuladas. La
+validación automática comprobó la escritura y tamaños de archivo mediante
+metadatos; **no hubo lectura, apertura ni evaluación visual de imágenes**.
+La revisión estética corresponde al usuario.
+
+| Archivo | Estado mostrado | Bytes |
+|---|---|---:|
+| [estudio-1280x720.bmp](docs/capturas/estudio-1280x720.bmp) | Estudio con escenas, fuentes y widgets | 2.764.854 |
+| [estudio-1600x900.bmp](docs/capturas/estudio-1600x900.bmp) | Estudio ampliado | 4.320.054 |
+| [estudio-1920x1080.bmp](docs/capturas/estudio-1920x1080.bmp) | Estudio ampliado | 6.220.854 |
+| [estudio-inspector-1280x720.bmp](docs/capturas/estudio-inspector-1280x720.bmp) | Nodo de captura seleccionado | 2.764.854 |
+| [estudio-renombrar-1280x720.bmp](docs/capturas/estudio-renombrar-1280x720.bmp) | Renombrado de segunda escena | 2.764.854 |
+
+Generación explícita, sin lectura de imágenes:
+
+```bash
+cargo test -p liucast-ui dump_ui_bmps_for_visual_review -- --ignored --exact native::tests::dump_ui_bmps_for_visual_review
+```
+
+### Validación y pendientes actuales
+
+| Estado | Resultado |
+|---|---|
+| Hecho y probado | `verify` PASS: **625 Rust pasan, 0 fallan, 12 ignoradas preexistentes**; Blood check/test/lint PASS; exportador manual PASS |
+| Compilado/check | `matrix` **4/4 PASS**, Linux/Windows x64/ARM64; los destinos cruzados no se ejecutaron ni se reenlazó su release en esta parte |
+| Hecho sin probar | Revisión visual humana de los cinco BMP, clicks/resize en ventanas nativas de Windows/ARM64 |
+| Pendiente | Acabado retro completo, asistente inicial, accesibilidad/escala y telemetría de disco/tiempo; FUNDIDO y CUT durante grabación, grafo arbitrario, loopback; puente A/V RTMPS local, OAuth/llavero; captura física dual y soak prolongado; 50 % Blood |
+
+Conteo léxico actualizado: Rust **67.869**, Blood **120**, Assembly separado
+**0**; Blood **0,176499 %**. Cuota incumplida. La medición dual de la sección 9
+es histórica del pipeline, no un benchmark de esta nueva UI.
+
+Siguiente parte: inspector coherente sin selección y asistente inicial con
+estados de disponibilidad reales, preservando acceso a configuración de
+salidas; después puente audiovisual RTMPS exclusivamente local. El proyecto
+global sigue **en curso**; esta entrega no declara finalizadas sus fases.

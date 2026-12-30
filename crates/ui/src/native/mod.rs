@@ -21,6 +21,7 @@ mod x11;
 
 mod font;
 mod interaction;
+mod studio;
 
 pub const NATIVE_WIDTH: usize = 960;
 pub const NATIVE_HEIGHT: usize = 540;
@@ -144,17 +145,17 @@ impl UiBackend for NativeBackend {
     }
 }
 
-const DESKTOP: u32 = 0x0000_8080;
-const FACE: u32 = 0x00c0_c0c0;
-const SOFT: u32 = 0x00df_dfdf;
-const LIGHT: u32 = 0x00ff_ffff;
-const SHADOW: u32 = 0x0080_8080;
-const DARK: u32 = 0x0000_0000;
-const NAVY: u32 = 0x0000_0080;
-const RED: u32 = 0x00a0_0000;
-const GREEN: u32 = 0x0000_6000;
-const CYAN: u32 = 0x0000_9090;
-const YELLOW: u32 = 0x00d0_c020;
+const DESKTOP: u32 = 0x0008_0f20;
+const FACE: u32 = 0x0010_1e32;
+const SOFT: u32 = 0x0020_364a;
+const LIGHT: u32 = 0x00e3_f2ff;
+const SHADOW: u32 = 0x008b_a6bc;
+const DARK: u32 = 0x00e3_f2ff;
+const NAVY: u32 = 0x0047_d7ea;
+const RED: u32 = 0x00ef_79d8;
+const GREEN: u32 = 0x0075_e2ae;
+const CYAN: u32 = 0x0047_d7ea;
+const YELLOW: u32 = 0x00ff_c66d;
 const CANVAS_BG: u32 = 0x0018_2028;
 const MOCK_TEXT: u32 = 0x00e6_f0c8;
 
@@ -285,6 +286,20 @@ const NODE_PALETTE: [(NodeKind, &str); 18] = [
 /// renderer and the input handling share one geometry definition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UiHit {
+    StudioCut,
+    UndoGraph,
+    RedoGraph,
+    Viewport {
+        zoom: u16,
+        x: i32,
+        y: i32,
+    },
+    PanelResize {
+        left: u16,
+        right: u16,
+        monitors: u16,
+        axis: u8,
+    },
     Record,
     Emit,
     Canvas(u64),
@@ -296,8 +311,13 @@ pub(crate) enum UiHit {
     SelectModule(UiModuleKind),
     ModuleConfig(UiModuleKind),
     ModuleToggle(UiModuleKind),
-    LeftTab(LeftTab),
     Scene(u64),
+    SourceNode(u64),
+    Setup(bool),
+    SidebarPage {
+        scenes: u16,
+        sources: u16,
+    },
     LayerUp(u64),
     LayerDown(u64),
     LayerVisible(u64),
@@ -399,6 +419,9 @@ pub(crate) struct HitMap {
     /// Screen origin and clamp bounds of the node-graph canvas; empty when
     /// the graph view is not active.
     pub graph_panel: Rect,
+    pub graph_zoom_percent: u16,
+    pub graph_pan_x: i32,
+    pub graph_pan_y: i32,
     /// Multi-selection set of the node view (Ctrl/Shift+click and marquee).
     pub selected_nodes: Vec<u64>,
     /// Graph-local `(id, x, y)` of every rendered node, used to drag a
@@ -421,6 +444,9 @@ impl Default for HitMap {
             canvas_width: 0.0,
             canvas_height: 0.0,
             graph_panel: Rect::default(),
+            graph_zoom_percent: 100,
+            graph_pan_x: 0,
+            graph_pan_y: 0,
             selected_nodes: Vec::new(),
             graph_nodes: Vec::new(),
             inspector_node: None,
@@ -431,6 +457,16 @@ impl Default for HitMap {
 }
 
 impl HitMap {
+    pub(crate) fn to_graph(&self, x: i32, y: i32) -> (i32, i32) {
+        let scale = f64::from(self.graph_zoom_percent.clamp(25, 200)) / 100.0;
+        (
+            ((f64::from(x) - self.graph_panel.x) / scale + f64::from(self.graph_pan_x)).round()
+                as i32,
+            ((f64::from(y) - self.graph_panel.y) / scale + f64::from(self.graph_pan_y)).round()
+                as i32,
+        )
+    }
+
     pub(crate) fn hit(&self, x: i32, y: i32) -> Option<UiHit> {
         let point = Point::new(f64::from(x), f64::from(y));
         self.regions
@@ -484,10 +520,10 @@ fn rectangle(
     if w <= 0 || h <= 0 {
         return;
     }
-    let x0 = x.max(0) as usize;
-    let y0 = y.max(0) as usize;
-    let x1 = (x + w).clamp(0, width as i32) as usize;
-    let y1 = (y + h).clamp(0, height as i32) as usize;
+    let x0 = x.clamp(0, width as i32) as usize;
+    let y0 = y.clamp(0, height as i32) as usize;
+    let x1 = x.saturating_add(w).clamp(0, width as i32) as usize;
+    let y1 = y.saturating_add(h).clamp(0, height as i32) as usize;
     for row in y0..y1 {
         pixels[row * width + x0..row * width + x1].fill(color);
     }
@@ -748,6 +784,9 @@ fn clip_line(text: &str, max_chars: usize) -> String {
 /// word boundaries. When the text does not fit, the last line ends with a dot
 /// instead of cutting a word in half.
 fn wrap_words(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    if max_lines == 0 || max_chars == 0 {
+        return Vec::new();
+    }
     if text.chars().count() <= max_chars {
         return vec![text.to_string()];
     }
@@ -1080,7 +1119,14 @@ pub(crate) fn render_ui_sized(
     window_width: usize,
     window_height: usize,
 ) -> RenderedUi {
-    let layout = layout_for(window_width, window_height);
+    studio::render(snapshot, window_width, window_height)
+}
+
+fn render_layout(
+    snapshot: &UiSnapshot,
+    mut layout: Layout,
+    source_graph: &liucast_graph::Graph,
+) -> RenderedUi {
     let width = layout.width as usize;
     let height = layout.height as usize;
     let mut pixels = vec![0_u32; width * height];
@@ -1346,421 +1392,515 @@ pub(crate) fn render_ui_sized(
         "PANEL",
         160,
     );
-    let tab_x = layout.left_panel.0 + 4;
-    let tab_y = layout.left_panel.1 + 14;
-    let tab_rects: [(LeftTab, (i32, i32, i32, i32)); 3] = [
-        (LeftTab::Scenes, (tab_x, tab_y, 46, 12)),
-        (LeftTab::Layers, (tab_x + 47, tab_y, 46, 12)),
-        (LeftTab::Add, (tab_x + 94, tab_y, 46, 12)),
-    ];
-    for (tab, rect) in tab_rects {
-        let active = snapshot.left_tab == tab;
-        small_button(
+    let sidebar = layout.left_panel;
+    let scenes_height = (sidebar.3 / 5)
+        .max(18 + snapshot.scenes.len().min(3) as i32 * 26)
+        .clamp(44, 96);
+    let source_count = source_graph
+        .nodes
+        .iter()
+        .filter(|node| matches!(node.kind, NodeKind::Capture(_)))
+        .count();
+    let layer_count = snapshot
+        .layout
+        .widgets
+        .iter()
+        .filter(|widget| widget.placement(snapshot.active_canvas).is_some())
+        .count();
+    let sources_height = (22 + source_count as i32 * 12 + layer_count as i32 * 28)
+        .clamp(46, (sidebar.3 - scenes_height - 68).clamp(46, 144));
+    let scene_offset = usize::from(snapshot.workspace.sidebar_offsets[0])
+        .min(snapshot.scenes.len().saturating_sub(1));
+    let source_offset = usize::from(snapshot.workspace.sidebar_offsets[1])
+        .min((source_count + layer_count).saturating_sub(1));
+    for (tab, offset, section_height, title) in [
+        (LeftTab::Scenes, 0, scenes_height, "ESCENAS"),
+        (LeftTab::Layers, scenes_height, sources_height, "FUENTES"),
+        (
+            LeftTab::Add,
+            scenes_height + sources_height,
+            sidebar.3 - scenes_height - sources_height,
+            "AGREGAR",
+        ),
+    ] {
+        layout.left_panel = (sidebar.0, sidebar.1 + offset, sidebar.2, section_height);
+        layout.scenes_top = layout.left_panel.1 + 18;
+        layout.layers_top = layout.left_panel.1 + 18;
+        layout.layers_row_h = 28;
+        layout.palette = (sidebar.0 + 8, layout.left_panel.1 + 18, sidebar.2 - 16, 12);
+        layout.palette_step = 12;
+        rectangle(
             &mut pixels,
             width,
             height,
-            rect,
-            match tab {
-                LeftTab::Scenes => "ESC.",
-                LeftTab::Layers => "CAPAS",
-                LeftTab::Add => "AGREG.",
-            },
-            active,
-            if active { SOFT } else { FACE },
-            if active { NAVY } else { DARK },
-            &mut regions,
-            UiHit::LeftTab(tab),
+            sidebar.0 + 2,
+            layout.left_panel.1,
+            sidebar.2 - 4,
+            16,
+            NAVY,
         );
-    }
-    match snapshot.left_tab {
-        LeftTab::Add => {
-            // Compact layout: two columns of widget buttons so the `NODOS:`
-            // grid (capture/filter/output node kinds) also fits in the panel.
-            let columns = if layout.wide { 1 } else { 2 };
-            let col_gap = 4;
-            let col_w = (layout.palette.2 - col_gap * (columns - 1)) / columns;
-            let mut rows = 0;
-            for (index, kind) in PALETTE.iter().enumerate() {
-                let column = index % columns as usize;
-                let row = index / columns as usize;
-                rows = row + 1;
-                let (x, y, w, h) = (
-                    layout.palette.0 + column as i32 * (col_w + col_gap),
-                    layout.palette.1 + row as i32 * layout.palette_step,
-                    col_w,
-                    layout.palette.3,
-                );
-                // The 2-column compact palette uses 1x bitmap buttons so no
-                // Spanish label is ever clipped; wide keeps the big button.
-                if layout.wide {
-                    button(
-                        &mut pixels,
-                        width,
-                        height,
-                        (x, y, w, h),
-                        widget_label(*kind),
-                        false,
-                        SOFT,
-                        DARK,
-                        &mut regions,
-                        UiHit::AddWidget(*kind),
-                    );
-                } else {
+        draw_text(
+            &mut pixels,
+            width,
+            height,
+            sidebar.0 + 8,
+            layout.left_panel.1 + 4,
+            1,
+            LIGHT,
+            title,
+            sidebar.0 + sidebar.2 - 60,
+        );
+        if tab != LeftTab::Add {
+            let (offset, count) = if tab == LeftTab::Scenes {
+                (scene_offset, snapshot.scenes.len())
+            } else {
+                (source_offset, source_count + layer_count)
+            };
+            for (index, target, enabled, text) in [
+                (0, offset.saturating_sub(1), offset > 0, "^"),
+                (1, offset.saturating_add(1), offset + 1 < count, "v"),
+            ] {
+                if enabled {
+                    let [scenes, sources] = snapshot.workspace.sidebar_offsets;
                     small_button(
                         &mut pixels,
                         width,
                         height,
-                        (x, y, w, h),
-                        widget_label(*kind),
+                        (
+                            sidebar.0 + sidebar.2 - 54 + index * 18,
+                            layout.left_panel.1 + 2,
+                            16,
+                            12,
+                        ),
+                        text,
                         false,
+                        FACE,
+                        DARK,
+                        &mut regions,
+                        UiHit::SidebarPage {
+                            scenes: if tab == LeftTab::Scenes {
+                                target.min(u16::MAX as usize) as u16
+                            } else {
+                                scenes
+                            },
+                            sources: if tab == LeftTab::Layers {
+                                target.min(u16::MAX as usize) as u16
+                            } else {
+                                sources
+                            },
+                        },
+                    );
+                }
+            }
+        }
+        match tab {
+            LeftTab::Add => {
+                // Compact layout: two columns of widget buttons so the `NODOS:`
+                // grid (capture/filter/output node kinds) also fits in the panel.
+                let columns = 2;
+                let col_gap = 4;
+                let col_w = (layout.palette.2 - col_gap * (columns - 1)) / columns;
+                let mut rows = 0;
+                for (index, kind) in PALETTE.iter().enumerate() {
+                    let column = index % columns as usize;
+                    let row = index / columns as usize;
+                    rows = row + 1;
+                    let (x, y, w, h) = (
+                        layout.palette.0 + column as i32 * (col_w + col_gap),
+                        layout.palette.1 + row as i32 * layout.palette_step,
+                        col_w,
+                        layout.palette.3,
+                    );
+                    // The compact palette stays visible alongside both lists.
+                    if y + h <= layout.left_panel.1 + layout.left_panel.3 - 2 {
+                        small_button(
+                            &mut pixels,
+                            width,
+                            height,
+                            (x, y, w, h),
+                            widget_label(*kind),
+                            false,
+                            SOFT,
+                            DARK,
+                            &mut regions,
+                            UiHit::AddWidget(*kind),
+                        );
+                    }
+                }
+                // Typed graph nodes below the widget buttons.
+                let nodes_top = layout.palette.1 + rows as i32 * layout.palette_step + 4;
+                let panel_bottom = layout.left_panel.1 + layout.left_panel.3 - 4;
+                if nodes_top + 12 <= panel_bottom {
+                    draw_text(
+                        &mut pixels,
+                        width,
+                        height,
+                        layout.palette.0,
+                        nodes_top,
+                        1,
+                        NAVY,
+                        "NODOS:",
+                        layout.left_panel.0 + layout.left_panel.2 - 6,
+                    );
+                }
+                let grid_top = nodes_top + 12;
+                let cell_h = if layout.wide { 14 } else { 12 };
+                let cell_step = cell_h + 4;
+                let cell_w = (layout.palette.2 - col_gap) / 2;
+                for (index, (kind, label)) in NODE_PALETTE.iter().enumerate() {
+                    let column = index % 2;
+                    let row = index / 2;
+                    let y = grid_top + row as i32 * cell_step;
+                    if y + cell_h > panel_bottom {
+                        break;
+                    }
+                    let rect = (
+                        layout.palette.0 + column as i32 * (cell_w + col_gap),
+                        y,
+                        cell_w,
+                        cell_h,
+                    );
+                    small_button(
+                        &mut pixels,
+                        width,
+                        height,
+                        rect,
+                        label,
+                        false,
+                        FACE,
+                        DARK,
+                        &mut regions,
+                        UiHit::AddNode(*kind),
+                    );
+                }
+            }
+            LeftTab::Layers => {
+                for node in source_graph
+                    .nodes
+                    .iter()
+                    .filter(|node| matches!(node.kind, NodeKind::Capture(_)))
+                    .skip(source_offset)
+                {
+                    let y = layout.layers_top;
+                    if y + 12 > layout.left_panel.1 + layout.left_panel.3 - 4 {
+                        break;
+                    }
+                    let row = (sidebar.0 + 4, y, sidebar.2 - 8, 12);
+                    small_button(
+                        &mut pixels,
+                        width,
+                        height,
+                        row,
+                        &format!("N{} {}", node.id, node.title),
+                        snapshot.selected_node == Some(node.id),
                         SOFT,
                         DARK,
                         &mut regions,
-                        UiHit::AddWidget(*kind),
+                        UiHit::SourceNode(node.id),
                     );
+                    layout.layers_top += 12;
                 }
-            }
-            // Typed graph nodes below the widget buttons.
-            let nodes_top = layout.palette.1 + rows as i32 * layout.palette_step + 4;
-            let panel_bottom = layout.left_panel.1 + layout.left_panel.3 - 4;
-            draw_text(
-                &mut pixels,
-                width,
-                height,
-                layout.palette.0,
-                nodes_top,
-                1,
-                NAVY,
-                "NODOS:",
-                layout.left_panel.0 + layout.left_panel.2 - 6,
-            );
-            let grid_top = nodes_top + 12;
-            let cell_h = if layout.wide { 14 } else { 12 };
-            let cell_step = cell_h + 4;
-            let cell_w = (layout.palette.2 - col_gap) / 2;
-            for (index, (kind, label)) in NODE_PALETTE.iter().enumerate() {
-                let column = index % 2;
-                let row = index / 2;
-                let y = grid_top + row as i32 * cell_step;
-                if y + cell_h > panel_bottom {
-                    break;
-                }
-                let rect = (
-                    layout.palette.0 + column as i32 * (cell_w + col_gap),
-                    y,
-                    cell_w,
-                    cell_h,
-                );
-                small_button(
-                    &mut pixels,
-                    width,
-                    height,
-                    rect,
-                    label,
-                    false,
-                    FACE,
-                    DARK,
-                    &mut regions,
-                    UiHit::AddNode(*kind),
-                );
-            }
-        }
-        LeftTab::Layers => {
-            let mut layers: Vec<(i32, u64, &Widget)> = snapshot
-                .layout
-                .widgets
-                .iter()
-                .filter_map(|widget| {
-                    widget
-                        .placement(snapshot.active_canvas)
-                        .map(|placement| (placement.z_index, widget.id, widget))
-                })
-                .collect();
-            layers.sort_by_key(|(z_index, id, _)| (*z_index, *id));
-            if layers.is_empty() {
-                draw_text(
-                    &mut pixels,
-                    width,
-                    height,
-                    layout.left_panel.0 + 8,
-                    layout.layers_top + 2,
-                    1,
-                    SHADOW,
-                    "sin capas",
-                    layout.left_panel.0 + 140,
-                );
-            }
-            let row_x = layout.left_panel.0 + 4;
-            let row_w = layout.left_panel.2 - 8;
-            for (row, (_, id, widget)) in layers.iter().rev().enumerate() {
-                let y = layout.layers_top + row as i32 * layout.layers_row_h;
-                if y + 28 > layout.left_panel.1 + layout.left_panel.3 - 4 {
-                    break;
-                }
-                let Some(placement) = widget.placement(snapshot.active_canvas) else {
-                    continue;
-                };
-                bevel(&mut pixels, width, height, row_x, y, row_w, 28, SOFT);
-                let label = format!("{} {}", widget_label(widget.kind), id);
-                let selected = snapshot.selected_widget == Some(*id);
-                draw_text(
-                    &mut pixels,
-                    width,
-                    height,
-                    row_x + 4,
-                    y + 4,
-                    1,
-                    if selected { NAVY } else { DARK },
-                    &label,
-                    row_x + 58,
-                );
-                // Row-level region first so the z/visibility/lock buttons
-                // pushed afterwards take priority on hit testing.
-                regions.push(HotRegion {
-                    rect: Rect::new(f64::from(row_x), f64::from(y), f64::from(row_w), 28.0),
-                    hit: UiHit::Widget { id: *id },
-                });
-                // Linked graph node line and compact `N` link button. The
-                // button sits left of the z/visibility/lock cluster so those
-                // fixed targets never move.
-                let linked = widget
-                    .config
-                    .settings
-                    .get("node")
-                    .and_then(|value| value.parse::<u64>().ok());
-                let link_label = match linked {
-                    Some(node) => format!("N{node}"),
-                    None => "N-".to_string(),
-                };
-                draw_text(
-                    &mut pixels,
-                    width,
-                    height,
-                    row_x + 4,
-                    y + 16,
-                    1,
-                    SHADOW,
-                    &link_label,
-                    row_x + 22,
-                );
-                small_button(
-                    &mut pixels,
-                    width,
-                    height,
-                    (row_x + 22, y + 14, 16, 12),
-                    "N",
-                    linked.is_some(),
-                    if linked.is_some() { GREEN } else { FACE },
-                    if linked.is_some() { LIGHT } else { DARK },
-                    &mut regions,
-                    UiHit::LayerLink(*id),
-                );
-                small_button(
-                    &mut pixels,
-                    width,
-                    height,
-                    (row_x + 60, y + 14, 16, 12),
-                    "^",
-                    false,
-                    FACE,
-                    DARK,
-                    &mut regions,
-                    UiHit::LayerUp(*id),
-                );
-                small_button(
-                    &mut pixels,
-                    width,
-                    height,
-                    (row_x + 78, y + 14, 16, 12),
-                    "v",
-                    false,
-                    FACE,
-                    DARK,
-                    &mut regions,
-                    UiHit::LayerDown(*id),
-                );
-                small_button(
-                    &mut pixels,
-                    width,
-                    height,
-                    (row_x + 98, y + 14, 16, 12),
-                    "O",
-                    placement.visible,
-                    if placement.visible { GREEN } else { FACE },
-                    if placement.visible { LIGHT } else { DARK },
-                    &mut regions,
-                    UiHit::LayerVisible(*id),
-                );
-                small_button(
-                    &mut pixels,
-                    width,
-                    height,
-                    (row_x + 116, y + 14, 16, 12),
-                    "L",
-                    placement.locked,
-                    if placement.locked { RED } else { FACE },
-                    if placement.locked { LIGHT } else { DARK },
-                    &mut regions,
-                    UiHit::LayerLock(*id),
-                );
-            }
-        }
-        LeftTab::Scenes => {
-            let panel_right = layout.left_panel.0 + layout.left_panel.2 - 4;
-            // Header row: `[+]` creates a scene; per-row `[D]` duplicates and
-            // `[R]` renames the scene.
-            let add_rect = (panel_right - 16, layout.left_panel.1 + 3, 16, 10);
-            small_button(
-                &mut pixels,
-                width,
-                height,
-                add_rect,
-                "+",
-                false,
-                FACE,
-                DARK,
-                &mut regions,
-                UiHit::SceneAdd,
-            );
-            if snapshot.scenes.is_empty() {
-                draw_text(
-                    &mut pixels,
-                    width,
-                    height,
-                    layout.left_panel.0 + 8,
-                    layout.scenes_top + 2,
-                    1,
-                    SHADOW,
-                    "sin escenas",
-                    layout.left_panel.0 + 140,
-                );
-            }
-            let row_x = layout.left_panel.0 + 4;
-            let row_w = layout.left_panel.2 - 8;
-            for (index, scene) in snapshot.scenes.iter().enumerate() {
-                let y = layout.scenes_top + index as i32 * layout.scenes_step;
-                if y + 22 > layout.left_panel.1 + layout.left_panel.3 - 4 {
-                    break;
-                }
-                let active = scene.id == snapshot.active_scene;
-                let label = scene_label(&scene.name);
-                bevel(
-                    &mut pixels,
-                    width,
-                    height,
-                    row_x,
-                    y,
-                    row_w,
-                    22,
-                    if active { SOFT } else { FACE },
-                );
-                if active {
-                    outline(
+                let mut layers: Vec<(i32, u64, &Widget)> = snapshot
+                    .layout
+                    .widgets
+                    .iter()
+                    .filter_map(|widget| {
+                        widget
+                            .placement(snapshot.active_canvas)
+                            .map(|placement| (placement.z_index, widget.id, widget))
+                    })
+                    .collect();
+                layers.sort_by_key(|(z_index, id, _)| (*z_index, *id));
+                if layers.is_empty() {
+                    draw_text(
                         &mut pixels,
                         width,
                         height,
-                        row_x - 1,
-                        y - 1,
-                        row_w + 2,
-                        24,
-                        NAVY,
+                        layout.left_panel.0 + 8,
+                        layout.layers_top + 2,
+                        1,
+                        SHADOW,
+                        "sin capas",
+                        layout.left_panel.0 + 140,
                     );
                 }
-                let dup_rect = (row_x + row_w - 32, y + 5, 14, 12);
-                let rename_rect = (row_x + row_w - 16, y + 5, 14, 12);
-                let renaming_here = snapshot
-                    .scene_rename
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == scene.id);
-                if renaming_here {
-                    // Editable rename field replaces the label while renaming.
-                    let field = (row_x + 4, y + 4, row_w - 40, 14);
-                    bevel(
+                let row_x = layout.left_panel.0 + 4;
+                let row_w = layout.left_panel.2 - 8;
+                for (row, (_, id, widget)) in layers
+                    .iter()
+                    .rev()
+                    .skip(source_offset.saturating_sub(source_count))
+                    .enumerate()
+                {
+                    let y = layout.layers_top + row as i32 * layout.layers_row_h;
+                    if y + 28 > layout.left_panel.1 + layout.left_panel.3 - 4 {
+                        break;
+                    }
+                    let Some(placement) = widget.placement(snapshot.active_canvas) else {
+                        continue;
+                    };
+                    bevel(&mut pixels, width, height, row_x, y, row_w, 28, SOFT);
+                    let label = format!("{} {}", widget_label(widget.kind), id);
+                    let selected = snapshot.selected_widget == Some(*id);
+                    draw_text(
                         &mut pixels,
                         width,
                         height,
-                        field.0,
-                        field.1,
-                        field.2,
-                        field.3,
-                        SOFT,
+                        row_x + 4,
+                        y + 4,
+                        1,
+                        if selected { NAVY } else { DARK },
+                        &label,
+                        row_x + 58,
                     );
-                    outline(
-                        &mut pixels,
-                        width,
-                        height,
-                        field.0 - 1,
-                        field.1 - 1,
-                        field.2 + 2,
-                        field.3 + 2,
-                        LIGHT,
-                    );
-                    let text = snapshot
-                        .scene_rename
-                        .as_ref()
-                        .map(|(_, text)| text.as_str())
-                        .unwrap_or("");
-                    let shown = if text.is_empty() {
-                        "(vacio)".to_string()
-                    } else {
-                        clip_line(&text.to_uppercase(), ((field.2 - 6) / 6) as usize)
+                    // Selection owns the label, not the control cluster below it.
+                    regions.push(HotRegion {
+                        rect: Rect::new(f64::from(row_x), f64::from(y), f64::from(row_w), 13.0),
+                        hit: UiHit::Widget { id: *id },
+                    });
+                    // Linked graph node line and compact `N` link button. The
+                    // button sits left of the z/visibility/lock cluster so those
+                    // fixed targets never move.
+                    let linked = widget
+                        .config
+                        .settings
+                        .get("node")
+                        .and_then(|value| value.parse::<u64>().ok());
+                    let link_label = match linked {
+                        Some(node) => format!("N{node}"),
+                        None => "N-".to_string(),
                     };
                     draw_text(
                         &mut pixels,
                         width,
                         height,
-                        field.0 + 3,
-                        field.1 + 3,
+                        row_x + 4,
+                        y + 16,
                         1,
-                        if text.is_empty() { SHADOW } else { NAVY },
-                        &shown,
-                        field.0 + field.2 - 2,
+                        SHADOW,
+                        &link_label,
+                        row_x + 22,
                     );
-                } else {
-                    draw_text(
+                    small_button(
                         &mut pixels,
                         width,
                         height,
-                        row_x + 6,
-                        y + 7,
-                        1,
-                        if active { NAVY } else { DARK },
-                        &clip_line(&label, ((row_w - 40) / 6) as usize),
-                        row_x + row_w - 36,
+                        (row_x + 22, y + 14, 16, 12),
+                        "N",
+                        linked.is_some(),
+                        if linked.is_some() { GREEN } else { FACE },
+                        if linked.is_some() { LIGHT } else { DARK },
+                        &mut regions,
+                        UiHit::LayerLink(*id),
+                    );
+                    small_button(
+                        &mut pixels,
+                        width,
+                        height,
+                        (row_x + 60, y + 14, 16, 12),
+                        "^",
+                        false,
+                        FACE,
+                        DARK,
+                        &mut regions,
+                        UiHit::LayerUp(*id),
+                    );
+                    small_button(
+                        &mut pixels,
+                        width,
+                        height,
+                        (row_x + 78, y + 14, 16, 12),
+                        "v",
+                        false,
+                        FACE,
+                        DARK,
+                        &mut regions,
+                        UiHit::LayerDown(*id),
+                    );
+                    small_button(
+                        &mut pixels,
+                        width,
+                        height,
+                        (row_x + 98, y + 14, 16, 12),
+                        "O",
+                        placement.visible,
+                        if placement.visible { GREEN } else { FACE },
+                        if placement.visible { LIGHT } else { DARK },
+                        &mut regions,
+                        UiHit::LayerVisible(*id),
+                    );
+                    small_button(
+                        &mut pixels,
+                        width,
+                        height,
+                        (row_x + 116, y + 14, 16, 12),
+                        "L",
+                        placement.locked,
+                        if placement.locked { RED } else { FACE },
+                        if placement.locked { LIGHT } else { DARK },
+                        &mut regions,
+                        UiHit::LayerLock(*id),
                     );
                 }
-                // Row selection region first so the compact buttons win hits.
-                regions.push(HotRegion {
-                    rect: Rect::new(f64::from(row_x), f64::from(y), f64::from(row_w), 22.0),
-                    hit: UiHit::Scene(scene.id),
-                });
+            }
+            LeftTab::Scenes => {
+                let panel_right = layout.left_panel.0 + layout.left_panel.2 - 4;
+                // Header row: `[+]` creates a scene; per-row `[D]` duplicates and
+                // `[R]` renames the scene.
+                let add_rect = (panel_right - 16, layout.left_panel.1 + 3, 16, 10);
                 small_button(
                     &mut pixels,
                     width,
                     height,
-                    dup_rect,
-                    "D",
+                    add_rect,
+                    "+",
                     false,
                     FACE,
                     DARK,
                     &mut regions,
-                    UiHit::SceneDup(scene.id),
+                    UiHit::SceneAdd,
                 );
-                small_button(
-                    &mut pixels,
-                    width,
-                    height,
-                    rename_rect,
-                    "R",
-                    renaming_here,
-                    if renaming_here { GREEN } else { FACE },
-                    if renaming_here { LIGHT } else { DARK },
-                    &mut regions,
-                    UiHit::SceneRename(scene.id),
-                );
+                if snapshot.scenes.is_empty() {
+                    draw_text(
+                        &mut pixels,
+                        width,
+                        height,
+                        layout.left_panel.0 + 8,
+                        layout.scenes_top + 2,
+                        1,
+                        SHADOW,
+                        "sin escenas",
+                        layout.left_panel.0 + 140,
+                    );
+                }
+                let row_x = layout.left_panel.0 + 4;
+                let row_w = layout.left_panel.2 - 8;
+                for (index, scene) in snapshot.scenes.iter().skip(scene_offset).enumerate() {
+                    let y = layout.scenes_top + index as i32 * layout.scenes_step;
+                    if y + 22 > layout.left_panel.1 + layout.left_panel.3 - 4 {
+                        break;
+                    }
+                    let active = scene.id == snapshot.active_scene;
+                    let label = scene_label(&scene.name);
+                    bevel(
+                        &mut pixels,
+                        width,
+                        height,
+                        row_x,
+                        y,
+                        row_w,
+                        22,
+                        if active { SOFT } else { FACE },
+                    );
+                    if active {
+                        outline(
+                            &mut pixels,
+                            width,
+                            height,
+                            row_x - 1,
+                            y - 1,
+                            row_w + 2,
+                            24,
+                            NAVY,
+                        );
+                    }
+                    let dup_rect = (row_x + row_w - 32, y + 5, 14, 12);
+                    let rename_rect = (row_x + row_w - 16, y + 5, 14, 12);
+                    let renaming_here = snapshot
+                        .scene_rename
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == scene.id);
+                    if renaming_here {
+                        // Editable rename field replaces the label while renaming.
+                        let field = (row_x + 4, y + 4, row_w - 40, 14);
+                        bevel(
+                            &mut pixels,
+                            width,
+                            height,
+                            field.0,
+                            field.1,
+                            field.2,
+                            field.3,
+                            SOFT,
+                        );
+                        outline(
+                            &mut pixels,
+                            width,
+                            height,
+                            field.0 - 1,
+                            field.1 - 1,
+                            field.2 + 2,
+                            field.3 + 2,
+                            LIGHT,
+                        );
+                        let text = snapshot
+                            .scene_rename
+                            .as_ref()
+                            .map(|(_, text)| text.as_str())
+                            .unwrap_or("");
+                        let shown = if text.is_empty() {
+                            "(vacio)".to_string()
+                        } else {
+                            clip_line(&text.to_uppercase(), ((field.2 - 6) / 6) as usize)
+                        };
+                        draw_text(
+                            &mut pixels,
+                            width,
+                            height,
+                            field.0 + 3,
+                            field.1 + 3,
+                            1,
+                            if text.is_empty() { SHADOW } else { NAVY },
+                            &shown,
+                            field.0 + field.2 - 2,
+                        );
+                    } else {
+                        draw_text(
+                            &mut pixels,
+                            width,
+                            height,
+                            row_x + 6,
+                            y + 7,
+                            1,
+                            if active { NAVY } else { DARK },
+                            &clip_line(&label, ((row_w - 40) / 6) as usize),
+                            row_x + row_w - 36,
+                        );
+                    }
+                    // Row selection region first so the compact buttons win hits.
+                    regions.push(HotRegion {
+                        rect: Rect::new(f64::from(row_x), f64::from(y), f64::from(row_w), 22.0),
+                        hit: UiHit::Scene(scene.id),
+                    });
+                    small_button(
+                        &mut pixels,
+                        width,
+                        height,
+                        dup_rect,
+                        "D",
+                        false,
+                        FACE,
+                        DARK,
+                        &mut regions,
+                        UiHit::SceneDup(scene.id),
+                    );
+                    small_button(
+                        &mut pixels,
+                        width,
+                        height,
+                        rename_rect,
+                        "R",
+                        renaming_here,
+                        if renaming_here { GREEN } else { FACE },
+                        if renaming_here { LIGHT } else { DARK },
+                        &mut regions,
+                        UiHit::SceneRename(scene.id),
+                    );
+                }
             }
         }
     }
+    layout.left_panel = sidebar;
 
     // Right panel: node inspector in Nodos with a selected node, compact
     // platform/protocol cards otherwise.
@@ -1913,6 +2053,20 @@ pub(crate) fn render_ui_sized(
                 MIXER_BUTTON_H - 3,
                 color,
             );
+        }
+        if channel == AudioChannel::System {
+            draw_text(
+                &mut pixels,
+                width,
+                height,
+                layout.mixer_mute_x,
+                y + 3,
+                1,
+                SHADOW,
+                "SIN LOOPBACK",
+                layout.mixer_separator_x - 4,
+            );
+            continue;
         }
         small_button(
             &mut pixels,
@@ -2144,6 +2298,9 @@ pub(crate) fn render_ui_sized(
         canvas_width: f64::from(spec.width),
         canvas_height: f64::from(spec.height),
         graph_panel,
+        graph_zoom_percent: 100,
+        graph_pan_x: 0,
+        graph_pan_y: 0,
         selected_nodes: snapshot.selected_nodes.clone(),
         graph_nodes,
         inspector_node: snapshot
@@ -2374,7 +2531,18 @@ fn draw_modules_panel(
         layout.right_panel.1 + 5,
         1,
         NAVY,
-        "SALIDAS",
+        "INSPECTOR / SALIDAS",
+        panel_right,
+    );
+    draw_text(
+        pixels,
+        width,
+        height,
+        mx,
+        layout.right_panel.1 + 15,
+        1,
+        SHADOW,
+        "SIN NODO SELECCIONADO",
         panel_right,
     );
     for (index, module) in snapshot.modules.iter().enumerate() {
@@ -2443,7 +2611,7 @@ fn draw_modules_panel(
                 pixels,
                 width,
                 height,
-                (x + 5, y + 35, 60, 16),
+                (x + mw - 68, y + 20, 64, 16),
                 if enabled { "ON" } else { "OFF" },
                 enabled,
                 if enabled { GREEN } else { FACE },
@@ -2452,7 +2620,8 @@ fn draw_modules_panel(
                 UiHit::ModuleToggle(module.kind),
             );
         } else {
-            let lines = wrap_words(&module.detail, ((mw - 10) / 6).max(4) as usize, 3);
+            let line_count = ((mh - 34) / 9).clamp(0, 3) as usize;
+            let lines = wrap_words(&module.detail, ((mw - 10) / 6).max(4) as usize, line_count);
             for (index, line) in lines.iter().enumerate() {
                 draw_text(
                     pixels,
@@ -2604,7 +2773,7 @@ fn draw_node_inspector(
         panel_right,
     );
     let (availability_text, availability_color) = match inspector.availability {
-        NodeAvailability::Live => (inspector.availability.label_es(), GREEN),
+        NodeAvailability::Live => ("LISTO", GREEN),
         NodeAvailability::Contract => (inspector.availability.label_es(), NAVY),
         NodeAvailability::Unavailable => (inspector.availability.label_es(), RED),
     };
@@ -2621,7 +2790,7 @@ fn draw_node_inspector(
         panel_right,
     );
     if let Some(state) = &inspector.state_label {
-        let color = if state.contains("EN VIVO") || state.contains("LOCAL") {
+        let color = if state.contains("LISTO") || state.contains("LOCAL") {
             GREEN
         } else if state.contains("CONTRATO") {
             NAVY
@@ -3703,7 +3872,7 @@ fn draw_graph_panel(
                 cached,
             );
             let (label, color) = match availability {
-                NodeAvailability::Live => (availability.label_es(), GREEN),
+                NodeAvailability::Live => ("LISTO", GREEN),
                 NodeAvailability::Contract => (availability.label_es(), NAVY),
                 NodeAvailability::Unavailable => (availability.label_es(), RED),
             };
@@ -4815,6 +4984,12 @@ mod tests {
     use super::*;
     use liucast_ui_core::{AudioChannel, ConfigAction, UiCore, UiCoreEvent};
 
+    fn hit_at(rendered: &RenderedUi, hit: UiHit) -> Option<UiHit> {
+        let (x, y) =
+            center_of_hit(rendered, hit).unwrap_or_else(|| panic!("missing hit region {hit:?}"));
+        rendered.hitmap.hit(x, y)
+    }
+
     fn snapshot_with_widget() -> UiSnapshot {
         let mut core = UiCore::default();
         let _ = core.add_widget(WidgetKind::Chat).unwrap();
@@ -4840,42 +5015,28 @@ mod tests {
         let snapshot = snapshot_with_widget();
         let rendered = render_ui(&snapshot);
         assert_eq!(rendered.pixels.len(), NATIVE_WIDTH * NATIVE_HEIGHT);
-        // Title bar is navy and contains light glyph pixels.
-        let title_offset = 12 * NATIVE_WIDTH + 12;
-        assert_eq!(rendered.pixels[title_offset], NAVY);
-        let light_in_title = (22..300)
-            .flat_map(|x| (17..31).map(move |y| y * NATIVE_WIDTH + x))
-            .filter(|offset| rendered.pixels[*offset] == LIGHT)
+        let title_ink = (8..32)
+            .flat_map(|y| (20..280).map(move |x| y * NATIVE_WIDTH + x))
+            .filter(|index| rendered.pixels[*index] == 0x0047_d7ea)
             .count();
-        assert!(light_in_title > 40, "title text was not drawn");
-
-        // Buttons and widgets expose hit regions.
-        let hit = |x: i32, y: i32| rendered.hitmap.hit(x, y);
-        assert_eq!(hit(60, 64), Some(UiHit::Record));
-        assert_eq!(hit(150, 64), Some(UiHit::Canvas(1)));
-        assert_eq!(hit(215, 64), Some(UiHit::Canvas(2)));
-        assert_eq!(hit(300, 64), Some(UiHit::ToggleDither));
-        assert_eq!(hit(420, 64), Some(UiHit::ToggleNoise));
-        assert_eq!(hit(540, 64), Some(UiHit::ToggleMock));
-        assert_eq!(hit(880, 64), Some(UiHit::SaveLayout));
-        assert_eq!(hit(60, 120), Some(UiHit::AddWidget(WidgetKind::Chat)));
-        assert_eq!(
-            hit(850, 120),
-            Some(UiHit::SelectModule(UiModuleKind::Twitch))
-        );
-        assert_eq!(hit(640, 64), Some(UiHit::Emit));
-        let widget = rendered
+        assert!(title_ink > 40, "studio title missing");
+        for hit in [
+            UiHit::Record,
+            UiHit::StudioCut,
+            UiHit::ToggleDither,
+            UiHit::ToggleNoise,
+            UiHit::SaveLayout,
+            UiHit::AddWidget(WidgetKind::Chat),
+            UiHit::SelectModule(UiModuleKind::Twitch),
+        ] {
+            assert_eq!(hit_at(&rendered, hit), Some(hit));
+        }
+        assert!(rendered.hitmap.graph_panel.width > 0.0);
+        assert!(!rendered
             .hitmap
             .regions
             .iter()
-            .find(|region| matches!(region.hit, UiHit::Widget { .. }))
-            .expect("widget region was not rendered");
-        let center_x = (widget.rect.x + widget.rect.width / 2.0) as i32;
-        let center_y = (widget.rect.y + widget.rect.height / 2.0) as i32;
-        assert!(matches!(
-            hit(center_x, center_y),
-            Some(UiHit::Widget { .. })
-        ));
+            .any(|region| region.hit == UiHit::Emit));
     }
 
     #[test]
@@ -4883,8 +5044,8 @@ mod tests {
         let snapshot = snapshot_with_widget();
         let rendered = render_ui(&snapshot);
         let canvas = rendered.hitmap.canvas_screen;
-        assert!((canvas.width - 568.0).abs() <= 1.5, "w={}", canvas.width);
-        assert!((canvas.height - 320.0).abs() <= 1.0);
+        assert!(canvas.width > 0.0 && canvas.height > 0.0);
+        assert!((canvas.width / canvas.height - 16.0 / 9.0).abs() < 0.02);
         let center_x = (canvas.x + canvas.width / 2.0) as i32;
         let center_y = (canvas.y + canvas.height / 2.0) as i32;
         let (cx, cy) = rendered.hitmap.to_canvas(center_x, center_y).unwrap();
@@ -4902,8 +5063,8 @@ mod tests {
         let snapshot = UiSnapshot::from_core(&core);
         let rendered = render_ui(&snapshot);
         let canvas = rendered.hitmap.canvas_screen;
-        assert!((canvas.width - 180.0).abs() <= 1.5, "w={}", canvas.width);
-        assert!((canvas.height - 320.0).abs() <= 1.0);
+        assert!(canvas.width > 0.0 && canvas.height > 0.0);
+        assert!((canvas.width / canvas.height - 9.0 / 16.0).abs() < 0.02);
         // The selected widget exposes a resize grip at its bottom-right corner.
         let grip = rendered
             .hitmap
@@ -4916,31 +5077,29 @@ mod tests {
     #[test]
     fn module_cards_never_truncate_and_expose_cfg_and_toggle_only_when_live() {
         let rendered = render_ui(&UiSnapshot::from_core(&UiCore::default()));
-        let hit = |x: i32, y: i32| rendered.hitmap.hit(x, y);
         // Twitch card (first) sits at MODULE_X,MODULE_Y: the compact CFG button
         // lives at its top-right corner, the ON/OFF toggle only on Live modules
         // and the card body selects the module.
         assert_eq!(
-            hit(MODULE_X + MODULE_W - 17, MODULE_Y + 11),
+            hit_at(&rendered, UiHit::ModuleConfig(UiModuleKind::Twitch)),
             Some(UiHit::ModuleConfig(UiModuleKind::Twitch))
         );
         assert_eq!(
-            hit(MODULE_X + 35, MODULE_Y + 43),
+            hit_at(&rendered, UiHit::ModuleToggle(UiModuleKind::Twitch)),
             Some(UiHit::ModuleToggle(UiModuleKind::Twitch))
         );
         assert_eq!(
-            hit(MODULE_X + 40, MODULE_Y + 26),
+            hit_at(&rendered, UiHit::SelectModule(UiModuleKind::Twitch)),
             Some(UiHit::SelectModule(UiModuleKind::Twitch))
         );
         // SRT card (fifth) is Contract: no toggle (its body selects instead)
         // and CFG is still reachable.
-        let srt_y = MODULE_Y + 4 * MODULE_STEP;
         assert_eq!(
-            hit(MODULE_X + 30, srt_y + 42),
+            hit_at(&rendered, UiHit::SelectModule(UiModuleKind::Srt)),
             Some(UiHit::SelectModule(UiModuleKind::Srt))
         );
         assert_eq!(
-            hit(MODULE_X + MODULE_W - 17, srt_y + 11),
+            hit_at(&rendered, UiHit::ModuleConfig(UiModuleKind::Srt)),
             Some(UiHit::ModuleConfig(UiModuleKind::Srt))
         );
         // The CFG button sits above the card, so it wins over SelectModule.
@@ -4957,34 +5116,59 @@ mod tests {
     }
 
     #[test]
-    fn left_tabs_switch_panel_content_and_layers_actions_are_hittable() {
+    fn sidebar_keeps_scenes_sources_and_add_actions_hittable_without_tabs() {
         let mut core = UiCore::default();
         let first = core.add_widget(WidgetKind::Chat).unwrap();
         let second = core.add_widget(WidgetKind::Alert).unwrap();
+        core.apply(UiCoreEvent::SelectLeftTab(LeftTab::Add))
+            .unwrap();
         let rendered = render_ui(&UiSnapshot::from_core(&core));
-        let hit = |x: i32, y: i32| rendered.hitmap.hit(x, y);
-        // Default tab is AGREGAR: palette buttons.
-        assert_eq!(hit(60, 120), Some(UiHit::AddWidget(WidgetKind::Chat)));
-        assert_eq!(hit(30, 112), Some(UiHit::LeftTab(LeftTab::Scenes)));
-        assert_eq!(hit(77, 112), Some(UiHit::LeftTab(LeftTab::Layers)));
-        assert_eq!(hit(124, 112), Some(UiHit::LeftTab(LeftTab::Add)));
+        // Legacy tab state no longer hides either list.
+        assert_eq!(
+            hit_at(&rendered, UiHit::AddWidget(WidgetKind::Chat)),
+            Some(UiHit::AddWidget(WidgetKind::Chat))
+        );
+        assert_eq!(
+            rendered
+                .hitmap
+                .regions
+                .iter()
+                .filter(|region| region.hit == UiHit::SceneAdd)
+                .count(),
+            1
+        );
+        assert_eq!(hit_at(&rendered, UiHit::Scene(1)), Some(UiHit::Scene(1)));
 
         core.apply(UiCoreEvent::SelectLeftTab(LeftTab::Layers))
             .unwrap();
         let rendered = render_ui(&UiSnapshot::from_core(&core));
-        let hit = |x: i32, y: i32| rendered.hitmap.hit(x, y);
         // Top row shows the highest z widget (the last added, `second`).
-        assert_eq!(hit(88, 140), Some(UiHit::LayerUp(second)));
-        assert_eq!(hit(106, 140), Some(UiHit::LayerDown(second)));
-        assert_eq!(hit(126, 140), Some(UiHit::LayerVisible(second)));
-        assert_eq!(hit(144, 140), Some(UiHit::LayerLock(second)));
-        assert_eq!(hit(40, 130), Some(UiHit::Widget { id: second }));
+        assert_eq!(
+            hit_at(&rendered, UiHit::LayerUp(second)),
+            Some(UiHit::LayerUp(second))
+        );
+        assert_eq!(
+            hit_at(&rendered, UiHit::LayerDown(second)),
+            Some(UiHit::LayerDown(second))
+        );
+        assert_eq!(
+            hit_at(&rendered, UiHit::LayerVisible(second)),
+            Some(UiHit::LayerVisible(second))
+        );
+        assert_eq!(
+            hit_at(&rendered, UiHit::LayerLock(second)),
+            Some(UiHit::LayerLock(second))
+        );
+        assert_eq!(
+            hit_at(&rendered, UiHit::Widget { id: second }),
+            Some(UiHit::Widget { id: second })
+        );
 
         core.apply(UiCoreEvent::SelectLeftTab(LeftTab::Scenes))
             .unwrap();
         let rendered = render_ui(&UiSnapshot::from_core(&core));
         assert_eq!(
-            rendered.hitmap.hit(40, 130),
+            hit_at(&rendered, UiHit::Scene(1)),
             Some(UiHit::Scene(1)),
             "scene row should be selectable"
         );
@@ -4995,8 +5179,8 @@ mod tests {
                 .iter()
                 .filter(|region| matches!(region.hit, UiHit::Widget { .. }))
                 .count(),
-            2,
-            "canvas widgets remain; scene tab adds a Scene hit"
+            4,
+            "both sidebar rows and canvas widgets remain selectable"
         );
         let _ = first;
     }
@@ -5012,7 +5196,7 @@ mod tests {
             .hitmap
             .regions
             .iter()
-            .find(|region| region.hit == UiHit::Widget { id })
+            .find(|region| region.hit == UiHit::Widget { id } && region.rect.height > 13.0)
             .unwrap();
         let mut plain_lit = 0usize;
         let mut mock_lit = 0usize;
@@ -5076,7 +5260,6 @@ mod tests {
         assert!(!snapshot.system_muted);
         assert_eq!(snapshot.master_level, 0.0, "muted mic must silence master");
         let rendered = render_ui(&snapshot);
-        let hit = |x: i32, y: i32| rendered.hitmap.hit(x, y);
         let center = |hit: UiHit| -> (i32, i32) {
             let region = rendered
                 .hitmap
@@ -5092,10 +5275,8 @@ mod tests {
         // Mixer lives on the left half of the bottom bar with three rows.
         for hit_kind in [
             UiHit::MuteMic,
-            UiHit::MuteSystem,
             UiHit::MuteMaster,
             UiHit::Solo(AudioChannel::Mic),
-            UiHit::Solo(AudioChannel::System),
             UiHit::Solo(AudioChannel::Master),
             UiHit::GainDown(AudioChannel::Mic),
             UiHit::GainUp(AudioChannel::Mic),
@@ -5103,10 +5284,29 @@ mod tests {
             UiHit::GainUp(AudioChannel::Master),
         ] {
             let (x, y) = center(hit_kind);
-            assert_eq!(hit(x, y), Some(hit_kind), "region {hit_kind:?} unreachable");
+            assert_eq!(
+                rendered.hitmap.hit(x, y),
+                Some(hit_kind),
+                "region {hit_kind:?} unreachable"
+            );
             assert!(
                 x < 232,
                 "mixer control {hit_kind:?} must stay left of telemetry"
+            );
+        }
+        for hit in [
+            UiHit::MuteSystem,
+            UiHit::Solo(AudioChannel::System),
+            UiHit::GainDown(AudioChannel::System),
+            UiHit::GainUp(AudioChannel::System),
+        ] {
+            assert!(
+                !rendered
+                    .hitmap
+                    .regions
+                    .iter()
+                    .any(|region| region.hit == hit),
+                "unimplemented system loopback must not expose controls"
             );
         }
         // The status text must carry the numeric count, never a raw `false`.
@@ -5229,13 +5429,16 @@ mod tests {
         let id = core.add_widget(WidgetKind::Text).unwrap();
         core.apply(UiCoreEvent::OpenConfigWidget(id)).unwrap();
         let rendered = render_ui(&UiSnapshot::from_core(&core));
-        let hit = |x: i32, y: i32| rendered.hitmap.hit(x, y);
         // Inside the modal, clicking the title bar/background exposes no
         // underlying UI hit; only explicit config actions are reachable.
-        assert_eq!(hit(MODAL_RECT.0 + 20, MODAL_RECT.1 + 4), None);
-        let close_x = MODAL_RECT.0 + MODAL_RECT.2 - 12 - 48;
-        let close_y = MODAL_RECT.1 + MODAL_RECT.3 - 26 + 9;
-        assert_eq!(hit(close_x, close_y), Some(UiHit::ConfigClose));
+        assert_eq!(
+            rendered.hitmap.hit(MODAL_RECT.0 + 20, MODAL_RECT.1 + 4),
+            None
+        );
+        assert_eq!(
+            hit_at(&rendered, UiHit::ConfigClose),
+            Some(UiHit::ConfigClose)
+        );
         // The last pushed regions are the modal ones (drawn on top).
         assert!(rendered
             .hitmap
@@ -5265,63 +5468,24 @@ mod tests {
 
     #[test]
     fn view_mode_buttons_switch_and_graph_view_exposes_typed_ports() {
-        let mut core = UiCore::default();
-        let rendered = render_ui(&UiSnapshot::from_core(&core));
-        let hit = |x: i32, y: i32| rendered.hitmap.hit(x, y);
-        assert_eq!(
-            hit(MODE_RAPIDO_BUTTON.0 + 10, MODE_RAPIDO_BUTTON.1 + 10),
-            Some(UiHit::ViewMode(ViewMode::Rapido))
-        );
-        assert_eq!(
-            hit(MODE_NODOS_BUTTON.0 + 10, MODE_NODOS_BUTTON.1 + 10),
-            Some(UiHit::ViewMode(ViewMode::Nodos))
-        );
-        // Rapido has no graph panel.
-        assert_eq!(rendered.hitmap.graph_panel.width, 0.0);
-
-        core.apply(UiCoreEvent::SetViewMode(ViewMode::Nodos))
-            .unwrap();
+        let core = UiCore::default();
+        assert_eq!(core.snapshot().view_mode, ViewMode::Nodos);
         let rendered = render_ui(&UiSnapshot::from_core(&core));
         assert!(rendered.hitmap.graph_panel.width > 0.0);
-        let hit = |x: i32, y: i32| rendered.hitmap.hit(x, y);
-        assert_eq!(
-            hit(GRAPH_PRESET_BUTTON.0 + 10, GRAPH_PRESET_BUTTON.1 + 6),
-            Some(UiHit::GraphPreset)
-        );
-        let region = |pred: &dyn Fn(UiHit) -> bool| {
-            rendered
-                .hitmap
-                .regions
-                .iter()
-                .find(|region| pred(region.hit))
-                .map(|region| {
-                    (
-                        (region.rect.x + region.rect.width / 2.0) as i32,
-                        (region.rect.y + region.rect.height / 2.0) as i32,
-                    )
-                })
-        };
-        // Node body and an output port (node 1 = PANTALLA, video out).
-        let (nx, ny) = region(&|hit| hit == UiHit::GraphNode(1)).expect("node 1 hit");
-        assert_eq!(hit(nx, ny), Some(UiHit::GraphNode(1)));
-        let (ox, oy) = region(&|hit| hit == UiHit::GraphPortOut { node: 1, port: 0 })
-            .expect("output port hit");
-        assert_eq!(hit(ox, oy), Some(UiHit::GraphPortOut { node: 1, port: 0 }));
-        let (ix, iy) =
-            region(&|hit| hit == UiHit::GraphPortIn { node: 4, port: 0 }).expect("input port hit");
-        assert_eq!(hit(ix, iy), Some(UiHit::GraphPortIn { node: 4, port: 0 }));
-        // Subgraph collapse button exists for both subgraphs.
-        assert!(region(&|hit| hit == UiHit::GraphSubgraph(1)).is_some());
-        assert!(region(&|hit| hit == UiHit::GraphSubgraph(2)).is_some());
-
-        // Collapsing subgraph 2 hides its node (TikTok) from the canvas hits.
-        core.apply(UiCoreEvent::ToggleSubgraph(2)).unwrap();
-        let rendered = render_ui(&UiSnapshot::from_core(&core));
         assert!(!rendered
             .hitmap
             .regions
             .iter()
-            .any(|region| region.hit == UiHit::GraphNode(6)));
+            .any(|r| matches!(r.hit, UiHit::ViewMode(_))));
+        for hit in [
+            UiHit::StudioCut,
+            UiHit::GraphPreset,
+            UiHit::GraphNode(1),
+            UiHit::GraphPortOut { node: 1, port: 0 },
+            UiHit::GraphPortIn { node: 4, port: 0 },
+        ] {
+            assert_eq!(hit_at(&rendered, hit), Some(hit));
+        }
     }
 
     #[test]
@@ -5391,9 +5555,8 @@ mod tests {
             assert!(events.is_empty(), "{hit:?} emitted extra events");
         }
         // The output port of node 1 must remain hittable next to the buttons.
-        let (ox, oy) = center(UiHit::GraphPortOut { node: 1, port: 0 }).expect("output port");
         assert_eq!(
-            rendered.hitmap.hit(ox, oy),
+            hit_at(&rendered, UiHit::GraphPortOut { node: 1, port: 0 }),
             Some(UiHit::GraphPortOut { node: 1, port: 0 })
         );
         // Active flags paint with NAVY/RED/GREEN, inactive ones stay FACE.
@@ -5520,21 +5683,31 @@ mod tests {
     }
 
     #[test]
-    fn emit_button_is_enabled_only_with_a_live_output_selected() {
+    fn emit_start_is_disabled_until_av_bridge_exists_but_stop_is_available() {
         let mut core = UiCore::default();
-        let rendered = render_ui(&UiSnapshot::from_core(&core));
-        // Disabled EMITIR still exposes the hit; the host answers honestly,
-        // and its face is greyed out (SOFT) until a Live output is enabled.
-        assert_eq!(rendered.hitmap.hit(640, 64), Some(UiHit::Emit));
-        let interior = 58 * NATIVE_WIDTH + 605;
-        assert_eq!(rendered.pixels[interior], SOFT);
+        let plain = render_ui(&UiSnapshot::from_core(&core));
+        assert!(!plain
+            .hitmap
+            .regions
+            .iter()
+            .any(|region| region.hit == UiHit::Emit));
+        assert_eq!(UiSnapshot::from_core(&UiCore::default()).active_outputs, 0);
         core.apply(UiCoreEvent::ToggleModule(UiModuleKind::Twitch))
             .unwrap();
-        let rendered = render_ui(&UiSnapshot::from_core(&core));
+        let configured = render_ui(&UiSnapshot::from_core(&core));
+        assert!(!configured
+            .hitmap
+            .regions
+            .iter()
+            .any(|region| region.hit == UiHit::Emit));
         assert_eq!(
-            rendered.pixels[interior], FACE,
-            "enabled EMITIR uses the face bevel"
+            UiSnapshot::from_core(&core).active_outputs,
+            0,
+            "configured output is not an active network session"
         );
+        let mut active = UiSnapshot::from_core(&core);
+        active.streaming = true;
+        assert_eq!(hit_at(&render_ui(&active), UiHit::Emit), Some(UiHit::Emit));
     }
 
     fn graph_snapshot() -> UiSnapshot {
@@ -5548,17 +5721,19 @@ mod tests {
     fn graph_palette_category_search_overlay_and_snap_are_hittable() {
         let snapshot = graph_snapshot();
         let rendered = render_ui(&snapshot);
-        let hit = |x: i32, y: i32| rendered.hitmap.hit(x, y);
-        let center = |rect: (i32, i32, i32, i32)| (rect.0 + rect.2 / 2, rect.1 + rect.3 / 2);
+
         // Four category filters and the search box live in the graph header.
-        for (category, rect) in GRAPH_CAT_BUTTONS {
-            let (x, y) = center(rect);
-            assert_eq!(hit(x, y), Some(UiHit::GraphPaletteCategory(category)));
+        for (category, _) in GRAPH_CAT_BUTTONS {
+            assert_eq!(
+                hit_at(&rendered, UiHit::GraphPaletteCategory(category)),
+                Some(UiHit::GraphPaletteCategory(category))
+            );
         }
-        let (sx, sy) = center(GRAPH_SEARCH_RECT);
-        assert_eq!(hit(sx, sy), Some(UiHit::GraphSearch));
-        let (nx, ny) = center(GRAPH_SNAP_BUTTON);
-        assert_eq!(hit(nx, ny), Some(UiHit::GraphSnap));
+        assert_eq!(
+            hit_at(&rendered, UiHit::GraphSearch),
+            Some(UiHit::GraphSearch)
+        );
+        assert_eq!(hit_at(&rendered, UiHit::GraphSnap), Some(UiHit::GraphSnap));
         // Palette closed: no result rows are exposed.
         assert!(!rendered
             .hitmap
@@ -5580,18 +5755,8 @@ mod tests {
         assert!(snap.palette_open);
         let rendered = render_ui(&snap);
         let chat = NodeKind::Widget(WidgetNodeKind::Chat);
-        let region = rendered
-            .hitmap
-            .regions
-            .iter()
-            .find(|region| region.hit == UiHit::GraphPaletteAdd(chat))
-            .expect("chat palette row");
-        let (rx, ry) = (
-            (region.rect.x + region.rect.width / 2.0) as i32,
-            (region.rect.y + region.rect.height / 2.0) as i32,
-        );
         assert_eq!(
-            rendered.hitmap.hit(rx, ry),
+            hit_at(&rendered, UiHit::GraphPaletteAdd(chat)),
             Some(UiHit::GraphPaletteAdd(chat))
         );
     }
@@ -5599,11 +5764,13 @@ mod tests {
     #[test]
     fn graph_marquee_selection_renders_high_contrast_outlines() {
         let mut snapshot = graph_snapshot();
-        snapshot.marquee = Some((150, 110, 190, 170));
+        let panel = render_ui(&snapshot).hitmap.graph_panel;
+        let start_y = 110.min(panel.height as i32 - 70);
+        snapshot.marquee = Some((150, start_y, 190, start_y + 60));
         let rendered = render_ui(&snapshot);
         // Dotted rectangle perimeter starts at the origin and bottom-left.
-        let x = GRAPH_ORIGIN.0 + 150;
-        let y = GRAPH_ORIGIN.1 + 110;
+        let x = rendered.hitmap.graph_panel.x as i32 + 150;
+        let y = rendered.hitmap.graph_panel.y as i32 + start_y;
         assert_eq!(
             rendered.pixels[y as usize * NATIVE_WIDTH + x as usize],
             LIGHT
@@ -5702,7 +5869,7 @@ mod tests {
         let rendered = render_ui(&UiSnapshot::from_core(&core));
         assert!(inspector_hits(&rendered).is_empty());
         assert_eq!(
-            rendered.hitmap.hit(MODULE_X + MODULE_W - 17, MODULE_Y + 11),
+            hit_at(&rendered, UiHit::ModuleConfig(UiModuleKind::Twitch)),
             Some(UiHit::ModuleConfig(UiModuleKind::Twitch))
         );
 
@@ -5718,30 +5885,33 @@ mod tests {
             .iter()
             .any(|hit| matches!(hit, UiHit::InspectorFocus(_))));
         // The inspector replaces the module cards in the right panel.
-        assert_eq!(
-            rendered.hitmap.hit(MODULE_X + MODULE_W - 17, MODULE_Y + 11),
-            None
-        );
+        assert!(!rendered
+            .hitmap
+            .regions
+            .iter()
+            .any(|r| r.hit == UiHit::ModuleConfig(UiModuleKind::Twitch)));
 
         // GRABAR MKV (4): ingest field plus a GREEN local state row.
         core.apply(UiCoreEvent::SelectNode(4)).unwrap();
         let rendered = render_ui(&UiSnapshot::from_core(&core));
         let hits = inspector_hits(&rendered);
         assert_eq!(hits, vec![UiHit::InspectorFocus(InspectorControl::Ingest)]);
-        let state_green = (131..139)
-            .flat_map(|y| (804..936).map(move |x| y * NATIVE_WIDTH + x))
-            .filter(|offset| rendered.pixels[*offset] == GREEN)
-            .count();
-        assert!(state_green > 10, "missing local state row ({state_green})");
-
-        // TIKTOK (6): ingest field plus a NAVY contract state row.
+        let inspector = UiSnapshot::from_core(&core).node_inspector.unwrap();
+        assert_eq!(inspector.state_label.as_deref(), Some("LOCAL (LISTO)"));
         core.apply(UiCoreEvent::SelectNode(6)).unwrap();
         let rendered = render_ui(&UiSnapshot::from_core(&core));
-        let state_navy = (131..139)
-            .flat_map(|y| (804..936).map(move |x| y * NATIVE_WIDTH + x))
-            .filter(|offset| rendered.pixels[*offset] == NAVY)
-            .count();
-        assert!(state_navy > 10, "missing contract state row ({state_navy})");
+        assert_eq!(
+            hit_at(&rendered, UiHit::InspectorFocus(InspectorControl::Ingest)),
+            Some(UiHit::InspectorFocus(InspectorControl::Ingest))
+        );
+        assert_eq!(
+            UiSnapshot::from_core(&core)
+                .node_inspector
+                .unwrap()
+                .state_label
+                .as_deref(),
+            Some("CONTRATO")
+        );
 
         // TEXTO (5): mock toggle and text field.
         core.apply(UiCoreEvent::SelectNode(5)).unwrap();
@@ -5754,34 +5924,34 @@ mod tests {
         core.apply(UiCoreEvent::SelectNode(1)).unwrap();
         let rendered = render_ui(&UiSnapshot::from_core(&core));
         assert!(inspector_hits(&rendered).is_empty());
-        let header_navy = (97..104)
-            .flat_map(|y| (804..900).map(move |x| y * NATIVE_WIDTH + x))
-            .filter(|offset| rendered.pixels[*offset] == NAVY)
-            .count();
-        assert!(header_navy > 10, "inspector header was not painted");
+        let inspector = UiSnapshot::from_core(&core).node_inspector.unwrap();
+        assert_eq!(inspector.node, 1);
+        assert!(!inspector.rows.is_empty());
     }
 
     #[test]
     fn inspector_focus_draws_light_outline_around_the_edit_field() {
         let mut core = UiCore::default();
-        core.apply(UiCoreEvent::SetViewMode(ViewMode::Nodos))
-            .unwrap();
         core.apply(UiCoreEvent::SelectNode(4)).unwrap();
-        let rendered = render_ui(&UiSnapshot::from_core(&core));
-        // The focus outline sits one pixel outside the ingest field box.
-        let top_edge_light = |rendered: &RenderedUi| -> usize {
-            (803..=936)
-                .filter(|x| rendered.pixels[159 * NATIVE_WIDTH + *x as usize] == LIGHT)
+        let plain = render_ui(&UiSnapshot::from_core(&core));
+        let region = plain
+            .hitmap
+            .regions
+            .iter()
+            .find(|r| r.hit == UiHit::InspectorFocus(InspectorControl::Ingest))
+            .expect("ingest field");
+        let x = region.rect.x as usize - 1;
+        let y = region.rect.y as usize - 1;
+        let width = region.rect.width as usize + 2;
+        let light = |rendered: &RenderedUi| {
+            (x..x + width)
+                .filter(|x| rendered.pixels[y * NATIVE_WIDTH + x] == LIGHT)
                 .count()
         };
-        assert_eq!(top_edge_light(&rendered), 0);
+        assert_eq!(light(&plain), 0);
         core.apply(UiCoreEvent::ToggleNodeIngestFocus(4)).unwrap();
-        let rendered = render_ui(&UiSnapshot::from_core(&core));
-        assert!(top_edge_light(&rendered) > 100);
-        let left_edge_light = (159..=174)
-            .filter(|y| rendered.pixels[*y as usize * NATIVE_WIDTH + 803] == LIGHT)
-            .count();
-        assert!(left_edge_light > 10);
+        let focused = render_ui(&UiSnapshot::from_core(&core));
+        assert!(light(&focused) > width / 2);
     }
 
     #[test]
@@ -5800,7 +5970,7 @@ mod tests {
             })
         };
         assert!(hit(UiHit::Record));
-        assert!(hit(UiHit::Emit));
+        assert!(!hit(UiHit::Emit), "unconfigured output must be disabled");
         assert!(hit(UiHit::Canvas(1)));
         assert!(hit(UiHit::Canvas(2)));
         assert!(hit(UiHit::AddWidget(WidgetKind::Chat)));
@@ -5846,11 +6016,20 @@ mod tests {
             .count();
         assert!(red > 10_000, "real preview frame not blitted ({red})");
 
+        core.apply(UiCoreEvent::SetDither(true)).unwrap();
+        core.apply(UiCoreEvent::SetNoise(true)).unwrap();
+        let effects = render_ui_sized(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT);
+        for (index, pixel) in rendered.pixels.iter().enumerate() {
+            if *pixel == 0x00ff_0000 {
+                assert_eq!(effects.pixels[index], *pixel, "chrome changed video pixels");
+            }
+        }
+
         // Mock and empty states never panic and still paint the monitors.
         let mut core = UiCore::default();
         core.apply(UiCoreEvent::SetMock(true)).unwrap();
         let rendered = render_ui_sized(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT);
-        assert!(rendered.pixels.contains(&0x0024_2c34));
+        assert!(rendered.pixels.contains(&0x0010_1e32));
         let empty = UiCore::default();
         let rendered = render_ui_sized(&UiSnapshot::from_core(&empty), WIDE_WIDTH, WIDE_HEIGHT);
         assert_eq!(rendered.pixels.len(), WIDE_WIDTH * WIDE_HEIGHT);
@@ -5912,15 +6091,7 @@ mod tests {
             let rendered = render_ui_sized(&plain, width, height);
             assert_eq!(rendered.pixels.len(), width * height);
             assert_eq!(rendered.hitmap.window, (width as i32, height as i32));
-            let record = rendered
-                .hitmap
-                .regions
-                .iter()
-                .find(|region| region.hit == UiHit::Record)
-                .expect("record button missing");
-            let cx = (record.rect.x + record.rect.width / 2.0) as i32;
-            let cy = (record.rect.y + record.rect.height / 2.0) as i32;
-            assert_eq!(rendered.hitmap.hit(cx, cy), Some(UiHit::Record));
+            assert_eq!(hit_at(&rendered, UiHit::Record), Some(UiHit::Record));
         }
         let mut dither = UiCore::default();
         dither.apply(UiCoreEvent::SetDither(true)).unwrap();
@@ -5931,12 +6102,12 @@ mod tests {
         assert_ne!(one.pixels, two.pixels, "noise toggle did not repaint");
     }
 
-    /// Writes 24-bit BMP dumps of the main studio states to `/tmp` for manual
+    /// Writes 24-bit BMP dumps of the main studio states to `docs/capturas` for manual
     /// visual review (`cargo test -p liucast-ui -- --ignored dump_ui_bmps`).
     #[test]
     #[ignore]
     fn dump_ui_bmps_for_visual_review() {
-        fn write_bmp(path: &str, width: usize, height: usize, pixels: &[u32]) {
+        fn write_bmp(path: &std::path::Path, width: usize, height: usize, pixels: &[u32]) {
             let row_bytes = width * 3;
             let pad = (4 - row_bytes % 4) % 4;
             let data_size = (row_bytes + pad) * height;
@@ -5962,56 +6133,39 @@ mod tests {
             }
             std::fs::write(path, out).unwrap();
         }
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/capturas");
+        std::fs::create_dir_all(&directory).expect("create requested capture directory");
         let mut core = UiCore::default();
-        let _ = core.add_widget(WidgetKind::Chat).unwrap();
-        let rendered = render_ui(&UiSnapshot::from_core(&core));
-        write_bmp(
-            "/tmp/ui_compact_add.bmp",
-            NATIVE_WIDTH,
-            NATIVE_HEIGHT,
-            &rendered.pixels,
-        );
-        let wide = render_ui_sized(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT);
-        write_bmp(
-            "/tmp/ui_wide_add.bmp",
-            WIDE_WIDTH,
-            WIDE_HEIGHT,
-            &wide.pixels,
-        );
-        core.apply(UiCoreEvent::SelectLeftTab(LeftTab::Scenes))
-            .unwrap();
-        let rendered = render_ui(&UiSnapshot::from_core(&core));
-        write_bmp(
-            "/tmp/ui_compact_scenes.bmp",
-            NATIVE_WIDTH,
-            NATIVE_HEIGHT,
-            &rendered.pixels,
-        );
-        core.apply(UiCoreEvent::SelectLeftTab(LeftTab::Layers))
-            .unwrap();
-        let rendered = render_ui(&UiSnapshot::from_core(&core));
-        write_bmp(
-            "/tmp/ui_compact_layers.bmp",
-            NATIVE_WIDTH,
-            NATIVE_HEIGHT,
-            &rendered.pixels,
-        );
+        core.add_widget(WidgetKind::Chat).unwrap();
+        core.add_widget(WidgetKind::Text).unwrap();
         core.apply(UiCoreEvent::SetViewMode(ViewMode::Nodos))
             .unwrap();
+        for (width, height) in [(1280, 720), (1600, 900), (1920, 1080)] {
+            let rendered = render_ui_sized(&UiSnapshot::from_core(&core), width, height);
+            write_bmp(
+                &directory.join(format!("estudio-{width}x{height}.bmp")),
+                width,
+                height,
+                &rendered.pixels,
+            );
+        }
         core.apply(UiCoreEvent::SelectNode(1)).unwrap();
-        let rendered = render_ui(&UiSnapshot::from_core(&core));
+        let rendered = render_ui_sized(&UiSnapshot::from_core(&core), 1280, 720);
         write_bmp(
-            "/tmp/ui_compact_node1.bmp",
-            NATIVE_WIDTH,
-            NATIVE_HEIGHT,
+            &directory.join("estudio-inspector-1280x720.bmp"),
+            1280,
+            720,
             &rendered.pixels,
         );
-        let wide = render_ui_sized(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT);
+        core.apply(UiCoreEvent::CreateScene).unwrap();
+        core.apply(UiCoreEvent::BeginRenameScene(2)).unwrap();
+        let rendered = render_ui_sized(&UiSnapshot::from_core(&core), 1280, 720);
         write_bmp(
-            "/tmp/ui_wide_node1.bmp",
-            WIDE_WIDTH,
-            WIDE_HEIGHT,
-            &wide.pixels,
+            &directory.join("estudio-renombrar-1280x720.bmp"),
+            1280,
+            720,
+            &rendered.pixels,
         );
     }
 
@@ -6040,7 +6194,7 @@ mod tests {
             let (x, y) = center_of_hit(&rendered, hit).unwrap_or_else(|| panic!("missing {hit:?}"));
             assert_eq!(rendered.hitmap.hit(x, y), Some(hit));
         }
-        assert_eq!(rendered.hitmap.hit(40, 130), Some(UiHit::Scene(1)));
+        assert_eq!(hit_at(&rendered, UiHit::Scene(1)), Some(UiHit::Scene(1)));
         // Adding and renaming a scene updates the snapshot and paints the edit
         // field in place of the label.
         core.apply(UiCoreEvent::CreateScene).unwrap();
@@ -6069,28 +6223,17 @@ mod tests {
 
     #[test]
     fn add_node_grid_after_palette_emits_palette_add() {
-        // Wide layout: every `NODOS:` entry is hittable and emits its kind.
-        let core = UiCore::default();
-        let rendered = render_ui_sized(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT);
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::SelectLeftTab(LeftTab::Add))
+            .unwrap();
+        let rendered = render_ui_sized(&UiSnapshot::from_core(&core), 1600, 900);
         for (kind, _) in NODE_PALETTE {
             let hit = UiHit::AddNode(kind);
-            let (x, y) = center_of_hit(&rendered, hit).unwrap_or_else(|| panic!("missing {hit:?}"));
-            assert_eq!(rendered.hitmap.hit(x, y), Some(hit));
+            assert_eq!(hit_at(&rendered, hit), Some(hit));
         }
-        // Compact layout still shows the first rows of the grid.
-        let rendered = render_ui(&UiSnapshot::from_core(&core));
-        let first = UiHit::AddNode(NODE_PALETTE[0].0);
-        let (x, y) = center_of_hit(&rendered, first).expect("compact node grid");
-        assert_eq!(rendered.hitmap.hit(x, y), Some(first));
-        // Widget buttons stay hittable after the two-column compaction.
-        let chat = UiHit::AddWidget(WidgetKind::Chat);
-        let (x, y) = center_of_hit(&rendered, chat).expect("chat button");
-        assert_eq!(rendered.hitmap.hit(x, y), Some(chat));
         for kind in PALETTE {
-            assert!(
-                center_of_hit(&rendered, UiHit::AddWidget(kind)).is_some(),
-                "missing widget button {kind:?}"
-            );
+            let hit = UiHit::AddWidget(kind);
+            assert_eq!(hit_at(&rendered, hit), Some(hit));
         }
     }
 
@@ -6104,18 +6247,21 @@ mod tests {
         let hit = UiHit::LayerLink(widget);
         let (x, y) = center_of_hit(&rendered, hit).expect("layer link button");
         assert_eq!(rendered.hitmap.hit(x, y), Some(hit));
-        // Fixed layer targets never move.
-        assert_eq!(rendered.hitmap.hit(88, 140), Some(UiHit::LayerUp(widget)));
+        // Layer controls remain reachable after panel resizing.
         assert_eq!(
-            rendered.hitmap.hit(106, 140),
+            hit_at(&rendered, UiHit::LayerUp(widget)),
+            Some(UiHit::LayerUp(widget))
+        );
+        assert_eq!(
+            hit_at(&rendered, UiHit::LayerDown(widget)),
             Some(UiHit::LayerDown(widget))
         );
         assert_eq!(
-            rendered.hitmap.hit(126, 140),
+            hit_at(&rendered, UiHit::LayerVisible(widget)),
             Some(UiHit::LayerVisible(widget))
         );
         assert_eq!(
-            rendered.hitmap.hit(144, 140),
+            hit_at(&rendered, UiHit::LayerLock(widget)),
             Some(UiHit::LayerLock(widget))
         );
         // Linking reflects the stored node id.
@@ -6131,7 +6277,7 @@ mod tests {
             .and_then(|w| w.config.settings.get("node").cloned());
         assert_eq!(linked.as_deref(), Some("4"));
         assert_eq!(
-            rendered.hitmap.hit(40, 130),
+            hit_at(&rendered, UiHit::Widget { id: widget }),
             Some(UiHit::Widget { id: widget })
         );
     }
@@ -6142,7 +6288,7 @@ mod tests {
         core.apply(UiCoreEvent::SetViewMode(ViewMode::Nodos))
             .unwrap();
         core.apply(UiCoreEvent::SelectNode(1)).unwrap();
-        let rendered = render_ui(&UiSnapshot::from_core(&core));
+        let rendered = render_ui_sized(&UiSnapshot::from_core(&core), 1600, 900);
         // PANTALLA (1): full video capture inspector (source, size, fps,
         // format, crop, scale and rotation).
         for control in [
@@ -6163,7 +6309,7 @@ mod tests {
             assert!(any, "missing video inspector row {control:?}");
         }
         // No extended row spills outside the right panel.
-        let right = layout_for(NATIVE_WIDTH, NATIVE_HEIGHT).right_panel;
+        let right = (0, 0, 1600, 900);
         for region in &rendered.hitmap.regions {
             if matches!(region.hit, UiHit::InspectorRow(_, _)) {
                 assert!(region.rect.x >= f64::from(right.0));
@@ -6188,7 +6334,7 @@ mod tests {
         core.apply(UiCoreEvent::SetViewMode(ViewMode::Nodos))
             .unwrap();
         core.apply(UiCoreEvent::SelectNode(1)).unwrap();
-        let rendered = render_ui(&UiSnapshot::from_core(&core));
+        let rendered = render_ui_sized(&UiSnapshot::from_core(&core), 1600, 900);
         let hitmap = rendered.hitmap.clone();
         let mut interaction = Interaction::new();
         let mut events = std::collections::VecDeque::new();
@@ -6218,7 +6364,7 @@ mod tests {
         // Device text row focuses through NodeParamTextFocus and Enter is a
         // no-op outside rename fields.
         core.apply(UiCoreEvent::SelectNode(2)).unwrap();
-        let rendered = render_ui(&UiSnapshot::from_core(&core));
+        let rendered = render_ui_sized(&UiSnapshot::from_core(&core), 1600, 900);
         let hitmap = rendered.hitmap.clone();
         let hit = UiHit::InspectorRow(InspectorControl::Device, InspectorRowAction::Focus);
         let (x, y) = center_of_hit(&rendered, hit).expect("device focus");

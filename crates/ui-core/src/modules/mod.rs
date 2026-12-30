@@ -51,7 +51,7 @@ impl UiModuleState {
     /// Short Spanish label shown in the studio UI.
     pub const fn label_es(self) -> &'static str {
         match self {
-            Self::Live => "EN VIVO",
+            Self::Live => "LISTO",
             Self::Contract => "CONTRATO",
             Self::Unavailable => "NO DISP.",
         }

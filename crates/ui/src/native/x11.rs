@@ -437,7 +437,16 @@ impl X11Backend {
                         let keysym = (self.api.lookup_keysym)(&event, 0);
                         if let Some(key) = Key::from_x11_keysym(keysym) {
                             liucast_log::debug!("ui::x11", "event KeyPress keysym=0x{keysym:x}");
-                            self.interaction.key(key, &mut self.events);
+                            let state = event.input.state;
+                            self.interaction.key_with(
+                                key,
+                                Modifiers {
+                                    shift: state & 1 != 0,
+                                    ctrl: state & 4 != 0,
+                                    alt: state & 8 != 0,
+                                },
+                                &mut self.events,
+                            );
                         } else {
                             liucast_log::trace!(
                                 "ui::x11",

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -79,6 +79,8 @@ struct RecordLiveOptions {
     mute_nodes: Vec<u64>,
     solo_nodes: Vec<u64>,
     graph: Option<PathBuf>,
+    /// Owned PROGRAM graph supplied by the UI, without an intermediate file.
+    program_graph: Option<Graph>,
     // --- Video filters (LUT / chroma-luma key / color-dither-noise) -------
     /// `--lut PATH`: `.cube` LUT applied to 4-byte frames (validated at parse).
     lut: Option<PathBuf>,
@@ -147,6 +149,7 @@ impl Default for RecordLiveOptions {
             mute_nodes: Vec::new(),
             solo_nodes: Vec::new(),
             graph: None,
+            program_graph: None,
             lut: None,
             lut_intensity: None,
             lut_space_in: None,
@@ -656,8 +659,8 @@ const PREVIEW_LANDSCAPE_WIDTH: u32 = 160;
 const PREVIEW_LANDSCAPE_HEIGHT: u32 = 90;
 const PREVIEW_PORTRAIT_WIDTH: u32 = 90;
 const PREVIEW_PORTRAIT_HEIGHT: u32 = 160;
-/// Minimum interval between two preview frames per canvas (500 ms).
-const PREVIEW_INTERVAL_NS: u64 = 500_000_000;
+/// Minimum interval between two preview frames per canvas (100 ms / 10 Hz).
+const PREVIEW_INTERVAL_NS: u64 = 100_000_000;
 /// Graph nodes of the `local-mkv-1min` preset whose thumbnails follow the
 /// live pipeline: the screen capture (`PANTALLA`) and the microphone
 /// (`MIC ALSA`).
@@ -770,6 +773,7 @@ pub(crate) struct PreviewSink {
     // separately and publish its peak here; until a HAL exposes it, the UI
     // reports an honest `0.0`.
     system_peak_bits: AtomicU32,
+    audio_mix_bits: AtomicU64,
     /// Frames successfully encoded by the main (16:9) video lane.
     frames_encoded: AtomicU64,
     /// Last sampled live recording metrics (1 Hz). Zeroed until the pipeline
@@ -790,10 +794,32 @@ impl PreviewSink {
             audio_last_ns: AtomicU64::new(0),
             mic_peak_bits: AtomicU32::new(0),
             system_peak_bits: AtomicU32::new(0),
+            audio_mix_bits: AtomicU64::new(
+                (u64::from(1.0_f32.to_bits()) << 32) | u64::from(1.0_f32.to_bits()),
+            ),
             frames_encoded: AtomicU64::new(0),
             live_metrics: Mutex::new(RecordingMetrics::default()),
             encoder: std::sync::OnceLock::new(),
         }
+    }
+
+    pub(crate) fn set_audio_mix(&self, mic: f32, master: f32) -> Result<(), String> {
+        if !mic.is_finite() || !master.is_finite() || mic < 0.0 || mic > 4.0 || master < 0.0 {
+            return Err("invalid microphone/master gain".into());
+        }
+        self.audio_mix_bits.store(
+            (u64::from(mic.to_bits()) << 32) | u64::from(master.to_bits()),
+            Ordering::Relaxed,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn audio_mix(&self) -> (f32, f32) {
+        let bits = self.audio_mix_bits.load(Ordering::Relaxed);
+        (
+            f32::from_bits((bits >> 32) as u32),
+            f32::from_bits(bits as u32),
+        )
     }
 
     /// Records one successfully encoded main-lane frame for the live FPS
@@ -1154,6 +1180,7 @@ fn downscale_frame_to_rgb(
     true
 }
 
+#[derive(Clone)]
 struct WorkerShared {
     stream: Arc<Mutex<MultiStream>>,
     portrait_stream: Option<Arc<Mutex<MultiStream>>>,
@@ -1203,14 +1230,15 @@ fn broadcast_all(shared: &WorkerShared, packet: &EncodedPacket) -> Result<(), St
 /// `Live` because the portrait lane writes a local MKV: the TikTok node models
 /// that 9:16 lane even though live TikTok ingest is contract-only.
 fn pipeline_graph(options: &RecordLiveOptions) -> Result<Graph, String> {
-    let mut graph = match &options.graph {
-        Some(path) => {
+    let mut graph = match (&options.program_graph, &options.graph) {
+        (Some(graph), _) => graph.clone(),
+        (None, Some(path)) => {
             let text = std::fs::read_to_string(path)
                 .map_err(|error| format!("--graph {}: {error}", path.display()))?;
             Graph::from_lcg(&text)
                 .map_err(|error| format!("--graph {}: {error}", path.display()))?
         }
-        None => Graph::preset_local_mkv_1min(),
+        (None, None) => Graph::preset_local_mkv_1min(),
     };
     for id in &options.bypass_nodes {
         graph
@@ -1728,10 +1756,8 @@ fn encode_first_portrait_frame(
 /// Independent 9:16 encode lane: composes the captured frame into the portrait
 /// canvas, converts it to NV12 and encodes it on its own VA-API session.
 ///
-/// TODO(opt-hw): the portrait crop/scale/bilinear resize and NV12 conversion
-/// currently run on the CPU in this thread before every encode; move it to a
-/// dedicated worker with a frame pool and a GPU/DMA-BUF zero-copy path so the
-/// capture thread shares one upload between both outputs.
+/// TODO(opt-hw): reuse a GPU/DMA-BUF upload between outputs; composition still
+/// runs on the CPU, but its worker never blocks landscape capture/encoding.
 struct PortraitVideoLane {
     session: Box<dyn EncoderSession>,
     compositor: Compositor,
@@ -1818,15 +1844,87 @@ impl PortraitVideoLane {
     }
 }
 
+struct PortraitVideoWorker {
+    sender: Option<mpsc::SyncSender<(RawVideoFrame, i64, Instant)>>,
+    join: Option<JoinHandle<Result<(), String>>>,
+    shared: WorkerShared,
+    metrics: Arc<Mutex<PipelineMetrics>>,
+}
+
+impl PortraitVideoWorker {
+    fn start(mut lane: PortraitVideoLane, shared: &WorkerShared) -> Result<Self, String> {
+        let (sender, receiver) = mpsc::sync_channel::<(RawVideoFrame, i64, Instant)>(1);
+        let worker_shared = shared.clone();
+        let metrics = Arc::clone(&lane.metrics);
+        let join = thread::Builder::new()
+            .name("liucast-portrait-video".into())
+            .spawn(move || {
+                while let Ok((frame, pts, captured)) = receiver.recv() {
+                    lane.encode(&frame, pts, captured, &worker_shared)?;
+                }
+                lane.flush(&worker_shared)
+            })
+            .map_err(|error| format!("spawn portrait worker: {error}"))?;
+        Ok(Self {
+            sender: Some(sender),
+            join: Some(join),
+            shared: shared.clone(),
+            metrics,
+        })
+    }
+
+    fn submit(&mut self, frame: RawVideoFrame, pts: i64, captured: Instant) {
+        let Some(sender) = &self.sender else { return };
+        match sender.try_send((frame, pts, captured)) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                if let Ok(mut metrics) = self.metrics.lock() {
+                    metrics.capture_skipped += 1;
+                    if metrics.capture_skipped == 1 {
+                        liucast_log::warn!(
+                            "app::record_live",
+                            "portrait raw queue full; skipping portrait frame, landscape continues"
+                        );
+                    }
+                }
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => self.finish(),
+        }
+    }
+
+    fn finish(&mut self) {
+        self.sender.take();
+        let Some(join) = self.join.take() else { return };
+        match join.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => self.shared.portrait_error(error),
+            Err(_) => self.shared.portrait_error("portrait worker panicked"),
+        }
+    }
+}
+
+impl Drop for PortraitVideoWorker {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 fn video_worker(
     mut source: Box<dyn liucast_capture::VideoCaptureSource>,
     mut session: Box<dyn EncoderSession>,
-    mut portrait: Option<PortraitVideoLane>,
+    portrait: Option<PortraitVideoLane>,
     initial_due_ns: Option<i64>,
     shared: WorkerShared,
     fps: u32,
     mut chain: Option<FilterChain>,
 ) -> Result<(), String> {
+    let mut portrait = portrait.and_then(|lane| match PortraitVideoWorker::start(lane, &shared) {
+        Ok(worker) => Some(worker),
+        Err(error) => {
+            shared.portrait_error(error);
+            None
+        }
+    });
     let period_ns = 1_000_000_000_u64 / u64::from(fps.max(1));
     let mut next_due_ns: Option<i64> = initial_due_ns;
     let mut last_pts_ns: Option<i64> = None;
@@ -1937,12 +2035,8 @@ fn video_worker(
                 for packet in packets {
                     broadcast(&shared.stream, &packet)?;
                 }
-                if let Some(lane) = portrait.as_mut() {
-                    if let Err(error) = lane.encode(&frame, pts_ns, capture_instant, &shared) {
-                        // Optional 9:16 lane: drop it and keep recording 16:9.
-                        shared.portrait_error(error);
-                        portrait = None;
-                    }
+                if let Some(worker) = portrait.as_mut() {
+                    worker.submit(frame, pts_ns, capture_instant);
                 }
                 encoded_frames += 1;
                 shared.preview.record_encoded_frame();
@@ -1963,10 +2057,8 @@ fn video_worker(
             broadcast(&shared.stream, &packet)?;
         }
     }
-    if let Some(lane) = portrait.as_mut() {
-        if let Err(error) = lane.flush(&shared) {
-            shared.portrait_error(error);
-        }
+    if let Some(worker) = portrait.as_mut() {
+        worker.finish();
     }
     Ok(())
 }
@@ -2056,6 +2148,15 @@ fn audio_worker(
         let pts_offset =
             (emitted_frames as u128 * 1_000_000_000 / u128::from(sample_rate.max(1))) as i64;
         let pts_ns = pts_base.saturating_add(pts_offset);
+        let (mic_gain, master_gain) = shared.preview.audio_mix();
+        pipeline
+            .set_volume(1, mic_gain)
+            .map_err(|error| format!("audio mixer gain: {error}"))?;
+        let channels = pipeline.channels();
+        pipeline
+            .dsp_mut()
+            .gain_mut()
+            .set_all_gains(channels, master_gain);
         pipeline
             .process_into(due as usize, &mut mixed, pts_ns)
             .map_err(|error| format!("audio pipeline process: {error}"))?;
@@ -2455,6 +2556,134 @@ pub(crate) fn install_signal_handlers_for_ui() {
     install_stop_signal_handlers();
 }
 
+/// Capture-only session: no audio, encoder, muxer or recording metrics. Opening
+/// the portal and reading frames stay off the UI thread; one latest frame per
+/// canvas is retained by `PreviewSink`, irrespective of UI drain speed.
+pub(crate) struct LivePreviewHandle {
+    cancel: Arc<AtomicBool>,
+    sink: Arc<PreviewSink>,
+    join: Option<JoinHandle<Result<(), String>>>,
+}
+
+impl LivePreviewHandle {
+    pub(crate) fn start(
+        kind: CaptureBackendKind,
+        target: Option<String>,
+        graph: Graph,
+        arguments: &[String],
+    ) -> Result<Self, String> {
+        let options = parse_record_live_options(arguments)?;
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .map_err(|error| format!("preview graph: {error}"))?;
+        let chain = FilterChain::build(&options, &graph, &plan.active_order, true)?;
+        if !matches!(
+            kind,
+            CaptureBackendKind::WaylandPortal
+                | CaptureBackendKind::PipeWire
+                | CaptureBackendKind::DrmKms
+        ) {
+            return Err("preview requires a real Linux video source".into());
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(PreviewSink::new());
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_sink = Arc::clone(&sink);
+        let join = thread::Builder::new()
+            .name("liucast-live-preview".into())
+            .spawn(move || {
+                if worker_cancel.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let mut settings = VideoCaptureSettings::new(0, 0, 30);
+                settings.source = target;
+                let source = CaptureRegistry::platform()
+                    .open_video(kind, &settings)
+                    .map_err(|error| format!("open {kind:?} preview: {error}"))?;
+                capture_preview(source, &worker_cancel, &worker_sink, Some(chain))
+            })
+            .map_err(|error| format!("spawn preview thread: {error}"))?;
+        Ok(Self {
+            cancel,
+            sink,
+            join: Some(join),
+        })
+    }
+
+    pub(crate) fn sink(&self) -> Arc<PreviewSink> {
+        Arc::clone(&self.sink)
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn try_finish(&mut self) -> Option<Result<(), String>> {
+        if !self.join.as_ref()?.is_finished() {
+            return None;
+        }
+        Some(
+            self.join
+                .take()?
+                .join()
+                .unwrap_or_else(|_| Err("preview thread panicked".into())),
+        )
+    }
+}
+
+impl Drop for LivePreviewHandle {
+    fn drop(&mut self) {
+        // Portal permission and backend reads may block: dropping never joins.
+        self.cancel();
+    }
+}
+
+fn capture_preview(
+    mut source: Box<dyn VideoCaptureSource>,
+    cancel: &AtomicBool,
+    sink: &PreviewSink,
+    mut chain: Option<FilterChain>,
+) -> Result<(), String> {
+    let origin = Instant::now();
+    let mut last_frame = origin;
+    while !cancel.load(Ordering::Acquire) {
+        match source.next_frame() {
+            Ok(mut frame) => {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                last_frame = Instant::now();
+                if let Some(filters) = chain.as_mut() {
+                    filters.rgb_filters_supported = frame.format.is_4byte();
+                    filters.apply(&mut frame)?;
+                    if filters.key_active() {
+                        frame = filters.flatten_keyed(&frame)?;
+                    }
+                    if filters.encoder_effects() != PixelEffects::NONE && frame.format.is_4byte() {
+                        liucast_video::lut::apply_effects_plane_frame(
+                            &mut frame,
+                            filters.encoder_effects(),
+                        );
+                    }
+                }
+                sink.publish_frame(
+                    CANVAS_LANDSCAPE,
+                    &frame,
+                    origin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                );
+                // Some backends return immediately. Bound polling independently
+                // of encoder pacing, without inventing a frame on timeouts.
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(CaptureError::Timeout) if last_frame.elapsed() < Duration::from_secs(10) => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(format!("preview capture stopped: {error}")),
+        }
+    }
+    Ok(())
+}
+
 /// Background recording session started from the native UI. `start` validates
 /// the CLI-style options and spawns the capture/encode pipeline; the UI keeps
 /// polling `try_finish` until the session ends or calls `stop` to finalize the
@@ -2467,11 +2696,26 @@ pub(crate) struct RecordLiveHandle {
 }
 
 impl RecordLiveHandle {
-    pub(crate) fn start(arguments: &[String]) -> Result<Self, String> {
-        let options = parse_record_live_options(arguments)?;
+    #[cfg(test)]
+    fn start(arguments: &[String]) -> Result<Self, String> {
+        Self::start_options(parse_record_live_options(arguments)?, (1.0, 1.0))
+    }
+
+    pub(crate) fn start_program(
+        arguments: &[String],
+        graph: Graph,
+        audio_mix: (f32, f32),
+    ) -> Result<Self, String> {
+        let mut options = parse_record_live_options(arguments)?;
+        options.program_graph = Some(graph);
+        Self::start_options(options, audio_mix)
+    }
+
+    fn start_options(options: RecordLiveOptions, audio_mix: (f32, f32)) -> Result<Self, String> {
         let output = options.output.clone().unwrap_or_else(temporary_output_path);
         let cancel = Arc::new(AtomicBool::new(false));
         let preview = Arc::new(PreviewSink::new());
+        preview.set_audio_mix(audio_mix.0, audio_mix.1)?;
         let thread_cancel = Arc::clone(&cancel);
         let thread_output = output.clone();
         let thread_preview = Arc::clone(&preview);
@@ -3729,8 +3973,20 @@ fn run_pipeline_with_preview(
         portrait_stats.as_ref().and_then(|stats| stats.first()),
     ) {
         let dual_drop = &dual_stats.drop_reasons;
+        let dual_capture_skipped = portrait_metrics
+            .as_ref()
+            .ok_or_else(|| "portrait metrics missing".to_string())?
+            .lock()
+            .map_err(|_| "portrait metrics mutex poisoned".to_string())?
+            .capture_skipped;
+        let dual_duration_secs = dual.last_video_ms.max(dual.last_audio_ms) as f64 / 1000.0;
+        let dual_fps_effective = if dual_duration_secs > 0.0 {
+            dual.video_blocks as f64 / dual_duration_secs
+        } else {
+            0.0
+        };
         outln!(
-            "dual-live: ok (output={} {}x{}@{} bitrate={}kbps mkv_bytes={} duration={:?} video_packets={} audio_packets={} keyframes={} av_first_offset_ms={} av_last_offset_ms={} av_drift_ms={} packets_sent={} drop_reasons={{queue_full={},awaiting_keyframe={},sink_failed={},output_closed={},total={}}} resyncs={} reconnects={})",
+            "dual-live: ok (output={} {}x{}@{} bitrate={}kbps mkv_bytes={} duration={:?} video_packets={} audio_packets={} keyframes={} capture_skipped={} av_first_offset_ms={} av_last_offset_ms={} av_drift_ms={} packets_sent={} drop_reasons={{queue_full={},awaiting_keyframe={},sink_failed={},output_closed={},total={}}} resyncs={} reconnects={} fps_effective={:.2})",
             dual_path.display(),
             options.dual_width,
             options.dual_height,
@@ -3741,6 +3997,7 @@ fn run_pipeline_with_preview(
             dual.video_blocks,
             dual.audio_blocks,
             dual.keyframes,
+            dual_capture_skipped,
             dual.av_first_offset_ms(),
             dual.av_last_offset_ms(),
             dual.av_drift_ms(),
@@ -3751,7 +4008,8 @@ fn run_pipeline_with_preview(
             dual_drop.output_closed,
             dual_drop.total(),
             dual_stats.resyncs,
-            dual_stats.reconnects
+            dual_stats.reconnects,
+            dual_fps_effective
         );
         outln!("dual-mkv: {}", dual_path.display());
         message.push_str(&format!(
@@ -3941,6 +4199,83 @@ mod tests {
         }
     }
 
+    struct StoppingAudioSink {
+        packets: Arc<Mutex<Vec<EncodedPacket>>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl PacketSink for StoppingAudioSink {
+        fn send(&mut self, packet: &EncodedPacket) -> Result<(), SinkError> {
+            let mut packets = self.packets.lock().unwrap();
+            packets.push(packet.clone());
+            if packets.len() >= 8 {
+                self.stop.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn microphone_mix_reaches_encoded_pcm_and_muting_produces_silence() {
+        for gain in [1.0, 0.0] {
+            let params = AudioParameters::new(AudioCodec::PcmS16Le, 48_000, 2);
+            let session = SoftwareBackend
+                .open(&EncoderSettings::new(None, Some(params)))
+                .unwrap();
+            let source = CaptureRegistry::platform()
+                .open_audio(
+                    CaptureBackendKind::Synthetic,
+                    &AudioCaptureSettings::new(48_000, 2),
+                )
+                .unwrap();
+            let mut pipeline = AudioPipeline::new(AudioPipelineConfig::default()).unwrap();
+            pipeline.add_source(1, 1.0, false).unwrap();
+            let packets = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut config = OutputConfig::new(1, "pcm", Canvas::new(64, 36, 30));
+            config.transport = TransportKind::File;
+            config.audio_codec = Codec::Audio(AudioCodec::PcmS16Le);
+            let stream = Arc::new(Mutex::new(
+                MultiStream::start(vec![(
+                    config,
+                    Box::new(StoppingAudioSink {
+                        packets: Arc::clone(&packets),
+                        stop: Arc::clone(&stop),
+                    }),
+                )])
+                .unwrap(),
+            ));
+            let preview = Arc::new(PreviewSink::new());
+            preview.set_audio_mix(gain, 1.0).unwrap();
+            assert!(preview.set_audio_mix(f32::NAN, 1.0).is_err());
+            assert_eq!(preview.audio_mix(), (gain, 1.0));
+            let error = Arc::new(Mutex::new(None));
+            let shared = WorkerShared {
+                stream: Arc::clone(&stream),
+                portrait_stream: None,
+                metrics: Arc::new(Mutex::new(PipelineMetrics::default())),
+                stop,
+                error_slot: Arc::clone(&error),
+                portrait_error: Arc::new(Mutex::new(None)),
+                preview,
+                origin: Instant::now(),
+            };
+            audio_worker(source, pipeline, session, None, shared, 48_000, 2).unwrap();
+            Arc::try_unwrap(stream)
+                .ok()
+                .unwrap()
+                .into_inner()
+                .unwrap()
+                .stop();
+            let packets = packets.lock().unwrap();
+            assert!(packets.len() >= 8);
+            let nonzero = packets
+                .iter()
+                .any(|packet| packet.data.iter().any(|byte| *byte != 0));
+            assert_eq!(nonzero, gain != 0.0, "mixer did not reach PCM encoder");
+            assert!(error.lock().unwrap().is_none());
+        }
+    }
     #[test]
     fn audio_worker_aac_lc_with_flush_produces_valid_mkv() {
         let sample_rate = 48_000;
@@ -4189,6 +4524,113 @@ mod tests {
     struct StubVideo {
         origin: Instant,
         frames: u64,
+    }
+
+    struct PausedPortraitSession {
+        started: mpsc::SyncSender<()>,
+        release: mpsc::Receiver<()>,
+        timestamps: Arc<Mutex<Vec<i64>>>,
+    }
+
+    impl EncoderSession for PausedPortraitSession {
+        fn backend(&self) -> EncoderBackendKind {
+            EncoderBackendKind::Vaapi
+        }
+
+        fn encode_video(
+            &mut self,
+            frame: &EncoderVideoFrame,
+        ) -> Result<Vec<EncodedPacket>, EncoderError> {
+            let first = self.timestamps.lock().unwrap().is_empty();
+            if first {
+                self.started.send(()).unwrap();
+                self.release
+                    .recv_timeout(Duration::from_secs(2))
+                    .map_err(|error| EncoderError::Backend(error.to_string()))?;
+            }
+            self.timestamps.lock().unwrap().push(frame.pts);
+            Ok(Vec::new())
+        }
+
+        fn encode_audio(
+            &mut self,
+            _audio: &EncoderAudioBuffer,
+        ) -> Result<Vec<EncodedPacket>, EncoderError> {
+            Err(EncoderError::Backend("portrait audio unused".into()))
+        }
+
+        fn flush(&mut self) -> Result<Vec<EncodedPacket>, EncoderError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn portrait_worker_is_bounded_nonblocking_and_drains_in_timestamp_order() {
+        let mut config = OutputConfig::new(1, "test", Canvas::new(64, 36, 30));
+        config.transport = TransportKind::File;
+        let packets = Arc::new(Mutex::new(Vec::new()));
+        let stream = Arc::new(Mutex::new(
+            MultiStream::start(vec![(config, Box::new(CollectAudioSink(packets)))]).unwrap(),
+        ));
+        let shared = WorkerShared {
+            stream: Arc::clone(&stream),
+            portrait_stream: Some(stream),
+            metrics: Arc::new(Mutex::new(PipelineMetrics::default())),
+            stop: Arc::new(AtomicBool::new(false)),
+            error_slot: Arc::new(Mutex::new(None)),
+            portrait_error: Arc::new(Mutex::new(None)),
+            preview: Arc::new(PreviewSink::new()),
+            origin: Instant::now(),
+        };
+        let timestamps = Arc::new(Mutex::new(Vec::new()));
+        let (started, ready) = mpsc::sync_channel(1);
+        let (release, gate) = mpsc::sync_channel(1);
+        let metrics = Arc::new(Mutex::new(PipelineMetrics::default()));
+        let lane = PortraitVideoLane {
+            session: Box::new(PausedPortraitSession {
+                started,
+                release: gate,
+                timestamps: Arc::clone(&timestamps),
+            }),
+            compositor: Compositor::new(CompositeConfig {
+                width: 64,
+                height: 36,
+                ..CompositeConfig::default()
+            })
+            .unwrap(),
+            nv12: vec![0; 64 * 36 * 3 / 2],
+            metrics: Arc::clone(&metrics),
+            width: 64,
+            height: 36,
+        };
+        let mut worker = PortraitVideoWorker::start(lane, &shared).unwrap();
+        worker.submit(
+            preview_frame(64, 36, PixelFormat::Rgba8, [128; 4]),
+            0,
+            shared.origin,
+        );
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.submit(
+            preview_frame(64, 36, PixelFormat::Rgba8, [128; 4]),
+            33_000_000,
+            shared.origin,
+        );
+        worker.submit(
+            preview_frame(64, 36, PixelFormat::Rgba8, [128; 4]),
+            66_000_000,
+            shared.origin,
+        );
+        assert_eq!(metrics.lock().unwrap().capture_skipped, 1);
+        assert!(
+            timestamps.lock().unwrap().is_empty(),
+            "encoder must still be paused"
+        );
+        release.send(()).unwrap();
+        worker.finish();
+        assert_eq!(*timestamps.lock().unwrap(), vec![0, 33_000_000]);
+        assert!(shared.portrait_error.lock().unwrap().is_none());
+        assert!(shared.error_slot.lock().unwrap().is_none());
+        assert!(!shared.stop.load(Ordering::Acquire));
     }
 
     impl VideoCaptureSource for StubVideo {

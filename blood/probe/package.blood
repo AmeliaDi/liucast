@@ -1,13 +1,14 @@
 Package {
     name: "liucast_blood_probe"
     version: "0.2.0"
-    toolchain: "0.0.23"
     caps: []
+    deps: [Dep { name: "liucast_blood_core", source: .Path { path: "../core" }, caps: [] }]
     ffi: Ffi {
         symbols: [
             "liucast_host_emit"
             "liucast_blood_probe"
             "liucast_blood_probe_pure"
+            "liucast_blood_studio_layout_v1"
         ]
     }
 }

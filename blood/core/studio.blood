@@ -1,0 +1,45 @@
+namespace liucast_studio
+
+priv fn clamp(value: u32, low: u32, high: u32) -> u32 {
+    if value < low { low } else if value > high { high } else { value }
+}
+
+// Versioned command: version, window width/height, left/right/monitor sizes.
+// Reply: version, effective left/right/monitor sizes, content top.
+pub fn geometry(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 6 || output.len() < 5 { return 1 }
+    if input[0] != 1 || input[1] == 0 || input[2] == 0 { return 2 }
+    let width = clamp(input[1], 960, 3840)
+    let height = clamp(input[2], 540, 2160)
+    output[0] = 1
+    output[1] = clamp(input[3], 148, width / 4)
+    output[2] = clamp(input[4], 180, width / 4)
+    output[3] = clamp(input[5], 130, height / 3)
+    output[4] = 56 + output[3]
+    0
+}
+
+test "studio layout clamps panels and preserves version" {
+    let input: [u32] = [1, 1280, 720, 180, 220, 160]
+    let output = Vec.filled<u32>(5, 0)
+    assert geometry(input, mut output) == 0
+    assert output[0] == 1 && output[1] == 180 && output[2] == 220
+    assert output[3] == 160 && output[4] == 216
+    let small: [u32] = [1, 640, 360, 0, 99999, 99999]
+    assert geometry(small, mut output) == 0
+    assert output[1] == 148 && output[2] == 240 && output[3] == 180
+    let large: [u32] = [1, 99999, 99999, 99999, 0, 0]
+    assert geometry(large, mut output) == 0
+    assert output[1] == 960 && output[2] == 180 && output[3] == 130
+}
+
+test "studio layout rejects malformed commands without partial output" {
+    let output = Vec.filled<u32>(5, 99)
+    let invalid: [u32] = [2, 1280, 720, 180, 220, 160]
+    assert geometry(invalid, mut output) == 2
+    assert output[0] == 99 && output[4] == 99
+    let zero: [u32] = [1, 0, 720, 180, 220, 160]
+    assert geometry(zero, mut output) == 2
+    let short: [u32] = [1, 1280]
+    assert geometry(short, mut output) == 1
+}

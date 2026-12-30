@@ -295,9 +295,8 @@ pub fn scale_nearest_into(
     }
 }
 
-// TODO(opt-hw): bilinear is the scalar separable reference. The horizontal
-// pass allocates one `Vec<u16>` intermediate per call; a frame-pooled buffer
-// plus SSE4.1/AVX2 (x86_64) and NEON (aarch64) row kernels should follow the
+// TODO(opt-hw): bilinear is the scalar separable reference. Explicit
+// SSE4.1/AVX2 (x86_64) and NEON (aarch64) row kernels should follow the
 // same bit-exact formula: `(a*(256-f) + b*f + 32768) >> 16` per channel, Q8
 // weights from `AxisTable` phases. Keep this portable version as the oracle
 // for the bit-for-bit equivalence tests.
@@ -306,6 +305,16 @@ pub fn scale_bilinear_into(
     plan: &ScalePlan,
     output: &mut [u8],
     output_stride: usize,
+) {
+    scale_bilinear_with_buffer(frame, plan, output, output_stride, &mut Vec::new());
+}
+
+pub(crate) fn scale_bilinear_with_buffer(
+    frame: &RawVideoFrame,
+    plan: &ScalePlan,
+    output: &mut [u8],
+    output_stride: usize,
+    intermediate: &mut Vec<u16>,
 ) {
     let dest = &plan.dest;
     let crop = &plan.crop;
@@ -320,7 +329,7 @@ pub fn scale_bilinear_into(
     let crop_x = crop.x as usize;
     let crop_y = crop.y as usize;
     // Horizontal intermediate: 4 channels, values scaled by 256 (Q8).
-    let mut intermediate = vec![0_u16; dest_w * 4 * crop_h];
+    intermediate.resize(dest_w * 4 * crop_h, 0);
     for row in 0..crop_h {
         let source_row = crop_y + row;
         for (index, (base, phase)) in x_table.base.iter().zip(x_table.phase.iter()).enumerate() {
@@ -342,14 +351,15 @@ pub fn scale_bilinear_into(
         let frac = u32::from(y_table.phase[y]) >> 8;
         let row_a = base_y * dest_w * 4;
         let row_b = next_y * dest_w * 4;
-        for x in 0..dest_w {
-            let out = (y + dest.y as usize) * output_stride + (x + dest.x as usize) * 4;
-            for channel in 0..4 {
-                let a = u32::from(intermediate[row_a + x * 4 + channel]);
-                let b = u32::from(intermediate[row_b + x * 4 + channel]);
-                let value = (a * (256 - frac) + b * frac + 32_768) >> 16;
-                output[out + channel] = value.clamp(0, 255) as u8;
-            }
+        let out = (y + dest.y as usize) * output_stride + dest.x as usize * 4;
+        let row_len = dest_w * 4;
+        for ((a, b), target) in intermediate[row_a..row_a + row_len]
+            .iter()
+            .zip(&intermediate[row_b..row_b + row_len])
+            .zip(&mut output[out..out + row_len])
+        {
+            let value = (u32::from(*a) * (256 - frac) + u32::from(*b) * frac + 32_768) >> 16;
+            *target = value.clamp(0, 255) as u8;
         }
     }
 }
@@ -663,6 +673,58 @@ mod tests {
         // Centre sampling of a single output pixel lands midway between pixels.
         assert_eq!(scaled.data[0], 128);
         assert_eq!(scaled.data[3], 255);
+    }
+
+    #[test]
+    fn buffered_bilinear_matches_four_tap_reference_and_reuses_scratch() {
+        let frame = gradient_frame(17, 11);
+        let mut scratch = Vec::new();
+        for mode in [FitMode::Fill, FitMode::Fit, FitMode::Stretch] {
+            let plan = plan_scale(17, 11, 9, 21, mode).unwrap();
+            let stride = 9 * 4 + 8;
+            let mut actual = vec![77; stride * 21];
+            let mut expected = actual.clone();
+            scale_bilinear_with_buffer(&frame, &plan, &mut actual, stride, &mut scratch);
+            for y in 0..plan.dest.height as usize {
+                let (by, py) =
+                    map_coordinate(y, plan.dest.height as usize, plan.crop.height as usize);
+                let ny = (by + 1).min(plan.crop.height as usize - 1);
+                let fy = py >> 8;
+                for x in 0..plan.dest.width as usize {
+                    let (bx, px) =
+                        map_coordinate(x, plan.dest.width as usize, plan.crop.width as usize);
+                    let nx = (bx + 1).min(plan.crop.width as usize - 1);
+                    let fx = px >> 8;
+                    let sample = |sx, sy| {
+                        src_pixel(&frame, sx + plan.crop.x as usize, sy + plan.crop.y as usize)
+                    };
+                    let (a, b, c, d) = (
+                        sample(bx, by),
+                        sample(nx, by),
+                        sample(bx, ny),
+                        sample(nx, ny),
+                    );
+                    let out = (y + plan.dest.y as usize) * stride + (x + plan.dest.x as usize) * 4;
+                    for channel in 0..4 {
+                        let top = u32::from(a[channel]) * (256 - fx) + u32::from(b[channel]) * fx;
+                        let bottom =
+                            u32::from(c[channel]) * (256 - fx) + u32::from(d[channel]) * fx;
+                        expected[out + channel] =
+                            ((top * (256 - fy) + bottom * fy + 32_768) >> 16) as u8;
+                    }
+                }
+            }
+            assert_eq!(actual, expected, "mode {mode:?} changed pixels or padding");
+            let storage = scratch.as_ptr();
+            scratch.fill(0);
+            scale_bilinear_with_buffer(&frame, &plan, &mut actual, stride, &mut scratch);
+            assert_eq!(actual, expected);
+            assert_eq!(
+                scratch.as_ptr(),
+                storage,
+                "steady-state scratch reallocated"
+            );
+        }
     }
 
     #[test]

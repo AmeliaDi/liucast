@@ -1,5 +1,10 @@
 namespace liucast_blood_probe_win
 
+@export("liucast_blood_studio_layout_v1")
+pub fn studio_layout(input: [u32], mut output: [u32]) -> i32 {
+    liucast_studio.geometry(input, mut output)
+}
+
 priv fn reverse_into(input: [u8], mut output: [u8]) -> i32 {
     if input.len() > output.len() {
         return 1

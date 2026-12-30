@@ -25,13 +25,24 @@ debe obligar a reescribir el dominio.
 
 ## Paquetes Blood
 
-- `blood/probe`: prueba de transporte/FFI en ambos sentidos, callbacks, hilos y
-  traps. Es el único paquete que se enlaza actualmente con Rust.
+- `blood/probe`: transporte/FFI, callbacks, hilos, traps y exportación de
+  geometría del estudio; se enlaza con Rust en Linux.
 - `blood/probe-win`: variante Windows sin callbacks importados (solo
   `liucast_blood_probe_pure`), usada para la DLL `cdylib`.
-- `blood/core`: reglas puras de layout y presentación con pruebas y lint. No se
-  invoca desde Rust todavía; su incorporación al runtime exigirá una ABI de
-  negocio versionada y casos dorados compartidos.
+- `blood/core`: reglas puras de layout y presentación con pruebas y lint;
+  ambas sondas comparten su geometría mediante una dependencia interna.
+- `blood/workspace.blood`: raíz común y versión de toolchain 0.0.23.
+
+### Geometría del estudio, ABI v1
+
+`liucast_blood_studio_layout_v1` recibe slices de `u32`: entrada
+`[1, ancho, alto, izquierda, derecha, monitores]`, salida
+`[1, izquierda, derecha, monitores, inicio_contenido]`. Devuelve 0 al completar,
+1 para tamaños incorrectos y 2 para versión o dimensiones inválidas; valida
+antes de escribir. Los buffers pertenecen a Rust y sólo duran la llamada.
+`studio_geometry` registra el hilo, comprueba traps y valida la respuesta.
+El renderer usa estas reglas reales; si Blood no está disponible, muestra y
+registra explícitamente el fallback Rust. No se trasladan frames ni audio.
 
 ## Sonda actual
 
@@ -76,7 +87,7 @@ y `.../ucrt/<arch>`) para que `blood build --target windows-*` resuelva
 `cargo-xwin` (`XWIN_CACHE_DIR`, `XDG_CACHE_HOME`, `~/.cache/cargo-xwin` o
 `LOCALAPPDATA`). El comando compila la DLL, la localiza en
 `target/<triple>/<profile>/liucast_blood_probe.dll` (el `build.rs` la copia junto
-al `.exe`) y verifica con un parser PE interno que la máquina y las seis
+al `.exe`) y verifica con un parser PE interno que la máquina y las siete
 exportaciones requeridas estén presentes; si no hay librerías MSVC, falla con
 un mensaje explícito en lugar de simular la DLL.
 
@@ -94,8 +105,8 @@ toolchain tiene SHA-256
 
 No debe afirmarse que la DLL de Windows o la biblioteca de Linux/ARM64 se han
 validado en ejecución si solo se ejecutó `cargo check`. La entrada `probe` es la
-única que se enlaza actualmente; las funciones puras de `blood/core` tienen
-pruebas propias pero aún no forman parte de la ABI de negocio.
+entrada de transporte Linux; la geometría compartida de `blood/core` ya forma
+parte de la ABI de negocio v1 en Linux y Windows.
 
 ## Evolución prevista
 

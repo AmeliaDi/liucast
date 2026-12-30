@@ -41,22 +41,32 @@ thread_local! {
     static BLOOD_THREAD: BloodThreadGuard = BloodThreadGuard::new();
 }
 
-struct BloodThreadGuard;
+struct BloodThreadGuard {
+    registration: Result<(), BloodError>,
+}
 
 impl BloodThreadGuard {
     fn new() -> Self {
-        if let Ok(runtime) = global_runtime() {
+        let registration = global_runtime().and_then(|runtime| {
             let status = runtime.thread_enter();
             if !THREAD_GUARD_LOGGED.swap(true, Ordering::Relaxed) {
                 liucast_log::debug!("blood::ffi", "blood_thread_enter status={status}");
             }
-        }
-        Self
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(BloodError::BloodStatus(status))
+            }
+        });
+        Self { registration }
     }
 }
 
 impl Drop for BloodThreadGuard {
     fn drop(&mut self) {
+        if self.registration.is_err() {
+            return;
+        }
         if let Ok(runtime) = global_runtime() {
             runtime.thread_leave();
             liucast_log::trace!("blood::ffi", "blood_thread_leave");
@@ -181,7 +191,7 @@ impl BloodRuntime {
         input: &[u8],
         capacity: usize,
     ) -> Result<Vec<u8>, BloodError> {
-        BLOOD_THREAD.with(|_| {});
+        BLOOD_THREAD.with(|thread| thread.registration.clone())?;
         liucast_log::trace!(
             "blood::ffi",
             "probe_with_capacity entry input_len={} output_len={} input_ptr={} output_ptr={}",
@@ -244,6 +254,7 @@ impl BloodRuntime {
                 "Blood runtime was not built".into(),
             ))
         }
+
         #[cfg(all(not(blood_stub), target_os = "windows"))]
         {
             // SAFETY: pointers come from live slices or are null with length 0.
@@ -255,6 +266,52 @@ impl BloodRuntime {
             // commands; batch commands before considering custom assembly stubs.
             // SAFETY: pointers come from live slices or are null with length 0.
             Ok(unsafe { liucast_blood_probe(input, input_len, output, output_len) })
+        }
+    }
+
+    fn studio_layout(&self, input: &[u32], output: &mut [u32]) -> Result<(), BloodError> {
+        BLOOD_THREAD.with(|thread| thread.registration.clone())?;
+        #[cfg(blood_stub)]
+        {
+            let _ = (input, output);
+            Err(BloodError::Unavailable(
+                "Blood runtime was not built".into(),
+            ))
+        }
+        #[cfg(all(not(blood_stub), target_os = "windows"))]
+        // SAFETY: exclusive output and immutable input slices remain live for this call.
+        let status = unsafe {
+            (self.library.studio_layout)(
+                input.as_ptr(),
+                input.len(),
+                output.as_mut_ptr(),
+                output.len(),
+            )
+        };
+        #[cfg(all(not(blood_stub), not(target_os = "windows")))]
+        // SAFETY: generated Blood ABI uses u32 pointer/length pairs for these slices.
+        let status = unsafe {
+            liucast_blood_studio_layout_v1(
+                input.as_ptr(),
+                input.len(),
+                output.as_mut_ptr(),
+                output.len(),
+            )
+        };
+        #[cfg(not(blood_stub))]
+        {
+            let code = self.trap_code();
+            if code != 0 {
+                return Err(BloodError::BloodTrap {
+                    code,
+                    message: self.trap_message(),
+                });
+            }
+            match status {
+                0 => Ok(()),
+                1 => Err(BloodError::OutputTooSmall),
+                status => Err(BloodError::BloodStatus(status)),
+            }
         }
     }
 
@@ -345,6 +402,12 @@ unsafe extern "C" {
     ) -> i32;
 
     fn blood_thread_enter() -> i32;
+    fn liucast_blood_studio_layout_v1(
+        input: *const u32,
+        input_len: usize,
+        output: *mut u32,
+        output_len: usize,
+    ) -> i32;
     fn blood_thread_leave();
     fn blood_last_trap_code() -> i32;
     fn blood_last_trap_msg() -> *const c_char;
@@ -376,6 +439,52 @@ pub fn roundtrip_with_capacity(input: &[u8], capacity: usize) -> Result<Vec<u8>,
     global_runtime()?.probe_with_capacity(input, capacity)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StudioGeometry {
+    pub left_width: u16,
+    pub right_width: u16,
+    pub monitor_height: u16,
+    pub top: i32,
+}
+
+pub fn studio_geometry(
+    width: u32,
+    height: u32,
+    left: u16,
+    right: u16,
+    monitors: u16,
+) -> Result<StudioGeometry, BloodError> {
+    let input = [
+        1,
+        width,
+        height,
+        u32::from(left),
+        u32::from(right),
+        u32::from(monitors),
+    ];
+    let mut output = [0; 5];
+    global_runtime()?.studio_layout(&input, &mut output)?;
+    if output[0] != 1
+        || output[1] < 148
+        || output[1] > 960
+        || output[2] < 180
+        || output[2] > 960
+        || output[3] < 130
+        || output[3] > 720
+        || output[4] != 56 + output[3]
+    {
+        return Err(BloodError::Unavailable(
+            "invalid studio layout ABI reply".into(),
+        ));
+    }
+    Ok(StudioGeometry {
+        left_width: output[1] as u16,
+        right_width: output[2] as u16,
+        monitor_height: output[3] as u16,
+        top: output[4] as i32,
+    })
+}
+
 #[cfg(all(not(blood_stub), target_os = "windows"))]
 mod windows {
     use super::*;
@@ -383,6 +492,7 @@ mod windows {
     use std::os::windows::ffi::OsStrExt;
 
     type ProbeFn = unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> i32;
+    type StudioLayoutFn = unsafe extern "C" fn(*const u32, usize, *mut u32, usize) -> i32;
     type TrapCodeFn = unsafe extern "C" fn() -> i32;
     type TrapMessageFn = unsafe extern "C" fn() -> *const c_char;
     type ThreadEnterFn = unsafe extern "C" fn() -> i32;
@@ -401,6 +511,7 @@ mod windows {
     pub(super) struct WindowsLibrary {
         module: *mut c_void,
         pub(super) probe: ProbeFn,
+        pub(super) studio_layout: StudioLayoutFn,
         pub(super) trap_code: TrapCodeFn,
         pub(super) trap_message: TrapMessageFn,
         pub(super) thread_enter: ThreadEnterFn,
@@ -444,14 +555,24 @@ mod windows {
                 }};
             }
 
-            Ok(Self {
-                module,
-                probe: symbol!("liucast_blood_probe_pure", ProbeFn),
-                trap_code: symbol!("blood_last_trap_code", TrapCodeFn),
-                trap_message: symbol!("blood_last_trap_msg", TrapMessageFn),
-                thread_enter: symbol!("blood_thread_enter", ThreadEnterFn),
-                thread_leave: symbol!("blood_thread_leave", ThreadLeaveFn),
-            })
+            let loaded = (|| {
+                Ok(Self {
+                    module,
+                    probe: symbol!("liucast_blood_probe_pure", ProbeFn),
+                    studio_layout: symbol!("liucast_blood_studio_layout_v1", StudioLayoutFn),
+                    trap_code: symbol!("blood_last_trap_code", TrapCodeFn),
+                    trap_message: symbol!("blood_last_trap_msg", TrapMessageFn),
+                    thread_enter: symbol!("blood_thread_enter", ThreadEnterFn),
+                    thread_leave: symbol!("blood_thread_leave", ThreadLeaveFn),
+                })
+            })();
+            if loaded.is_err() {
+                // SAFETY: symbol resolution failed before ownership was transferred.
+                unsafe {
+                    FreeLibrary(module);
+                }
+            }
+            loaded
         }
     }
 
@@ -481,5 +602,45 @@ mod tests {
         let response = roundtrip(b"portable").expect("runtime round trip");
         let expected: Vec<u8> = b"portable".iter().rev().copied().collect();
         assert_eq!(response, expected);
+    }
+
+    #[test]
+    fn studio_geometry_uses_real_blood_and_rejects_invalid_commands() {
+        if cfg!(blood_stub) {
+            assert!(studio_geometry(1280, 720, 180, 220, 160).is_err());
+            return;
+        }
+        for (width, height, left, right, monitors) in [
+            (1280, 720, 180, 220, 160),
+            (640, 360, 0, u16::MAX, u16::MAX),
+            (3840, 2160, u16::MAX, 0, 0),
+            (960, 540, 240, 240, 180),
+        ] {
+            let geometry = studio_geometry(width, height, left, right, monitors).unwrap();
+            let width = width.clamp(960, 3840) as u16;
+            let height = height.clamp(540, 2160) as u16;
+            assert_eq!(
+                geometry,
+                StudioGeometry {
+                    left_width: left.clamp(148, width / 4),
+                    right_width: right.clamp(180, width / 4),
+                    monitor_height: monitors.clamp(130, height / 3),
+                    top: 56 + i32::from(monitors.clamp(130, height / 3))
+                }
+            );
+        }
+        assert_eq!(
+            studio_geometry(0, 720, 180, 220, 160),
+            Err(BloodError::BloodStatus(2))
+        );
+        let runtime = global_runtime().unwrap();
+        assert_eq!(
+            runtime.studio_layout(&[1, 1280], &mut [99; 5]),
+            Err(BloodError::OutputTooSmall)
+        );
+        assert_eq!(
+            runtime.studio_layout(&[2, 1280, 720, 180, 220, 160], &mut [99; 5]),
+            Err(BloodError::BloodStatus(2))
+        );
     }
 }

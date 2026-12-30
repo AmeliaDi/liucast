@@ -13,6 +13,10 @@ fn main() {
     println!("cargo:rerun-if-changed=../../blood/probe/package.blood");
     println!("cargo:rerun-if-changed=../../blood/probe-win/probe.blood");
     println!("cargo:rerun-if-changed=../../blood/probe-win/package.blood");
+    println!("cargo:rerun-if-changed=../../blood/core/core.blood");
+    println!("cargo:rerun-if-changed=../../blood/core/studio.blood");
+    println!("cargo:rerun-if-changed=../../blood/core/package.blood");
+    println!("cargo:rerun-if-changed=../../blood/workspace.blood");
 
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));

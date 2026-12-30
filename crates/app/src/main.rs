@@ -33,7 +33,7 @@ use liucast_secrets::{SecretStore, SystemSecretStore};
 use liucast_stream::OutputConfig;
 use liucast_ui::{NativeBackend, NativeBackendKind, UiBackend, UiEvent, UiSnapshot};
 #[cfg(target_os = "linux")]
-use liucast_ui_core::{AudioChannel, ChromeState};
+use liucast_ui_core::AudioChannel;
 use liucast_ui_core::{OutputDraft, UiCore, UiCoreCommand, UiCoreEvent, UiModuleKind};
 use liucast_widget::{
     Anchor, CanvasSpec, EventSource, EventTopic, MockConnector, NormalizedRect, Widget,
@@ -2451,13 +2451,13 @@ fn ui_recordings_dir() -> PathBuf {
     env::temp_dir()
 }
 
-/// Translates the UI graph filters and chrome toggles into `record-live`
+/// Translates only graph filters into `record-live`; UI effects never alter video
 /// arguments. Loose (unwired) filter nodes added from the palette still count
 /// as configured while not bypassed/muted, so the quick recording path applies
 /// what the inspector shows; the recorder ignores filters that do not apply
 /// to its capture format and logs it honestly.
 #[cfg(target_os = "linux")]
-fn recording_filter_arguments(graph: &Graph, chrome: ChromeState) -> Vec<String> {
+fn recording_filter_arguments(graph: &Graph) -> Vec<String> {
     use liucast_graph::{FilterKind, NodeKind};
     let mut args: Vec<String> = Vec::new();
     let mut push = |flag: &str, value: &str| {
@@ -2592,25 +2592,25 @@ fn recording_filter_arguments(graph: &Graph, chrome: ChromeState) -> Vec<String>
                         _ => "4x4",
                     },
                 );
-                // The node's own noise toggle wins; the chrome toggle only
-                // overrides when the graph has no explicit value.
+                push(
+                    "--dither",
+                    match node.param("dither") {
+                        Some("true") | Some("1") | Some("on") | Some("ON") => "si",
+                        _ => "no",
+                    },
+                );
                 match node.param("noise") {
                     Some("true") | Some("1") | Some("on") | Some("ON") => push("--noise", "si"),
                     Some(_) => push("--noise", "no"),
-                    None => push("--noise", if chrome.noise_enabled { "si" } else { "no" }),
+                    None => push("--noise", "no"),
                 }
             }
             FilterKind::AudioMix => {}
         }
     }
-    // Chrome toggles drive the fused dither/noise even without a filter node.
     if !color_node {
-        push("--dither", if chrome.dither_enabled { "si" } else { "no" });
-    } else if !chrome.dither_enabled {
         push("--dither", "no");
-    }
-    if !color_node && chrome.noise_enabled {
-        push("--noise", "si");
+        push("--noise", "no");
     }
     args
 }
@@ -2626,11 +2626,100 @@ struct UiRecording {
     cancel_requested: bool,
     preview: Option<Arc<record_live::PreviewSink>>,
     last_preview_poll: Option<Instant>,
+    live_preview: Option<record_live::LivePreviewHandle>,
+    preview_source: Option<(u64, CaptureBackendKind, Option<String>)>,
+    preview_attempted: bool,
+    preview_graph: Option<Graph>,
+    retiring_previews: Vec<record_live::LivePreviewHandle>,
+}
+
+#[cfg(target_os = "linux")]
+fn ui_preview_source(graph: &Graph) -> Option<(u64, CaptureBackendKind, Option<String>)> {
+    use liucast_graph::{CaptureNodeKind, NodeKind};
+    let active = graph
+        .compile_with_availability(|_| liucast_graph::NodeAvailability::Live)
+        .ok()?
+        .active_order;
+    graph.nodes.iter().find_map(|node| {
+        if node.bypass || node.muted {
+            return None;
+        }
+        let kind = match node.kind {
+            NodeKind::Capture(CaptureNodeKind::WaylandPortal) => CaptureBackendKind::WaylandPortal,
+            NodeKind::Capture(CaptureNodeKind::PipeWire) => CaptureBackendKind::PipeWire,
+            NodeKind::Capture(CaptureNodeKind::DrmKms) => CaptureBackendKind::DrmKms,
+            _ => return None,
+        };
+        if !active.contains(&node.id) {
+            return None;
+        }
+        let target = node
+            .param("source")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Some((node.id, kind, target))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn preview_media_graph(graph: &Graph) -> Graph {
+    let mut media = graph.clone();
+    for node in &mut media.nodes {
+        node.x = 0;
+        node.y = 0;
+    }
+    for subgraph in &mut media.subgraphs {
+        subgraph.collapsed = false;
+    }
+    media
 }
 
 #[cfg(target_os = "linux")]
 impl UiRecording {
+    fn audio_mix(core: &UiCore) -> (f32, f32) {
+        let state = core.snapshot();
+        let any_solo = state.mic_solo || state.system_solo;
+        let audible = !state.master_muted
+            && !state.mic_muted
+            && (state.master_solo || !any_solo || state.mic_solo);
+        let mic = if audible {
+            10.0_f32.powf(f32::from(state.mic_gain_db) / 20.0)
+        } else {
+            0.0
+        };
+        let master = if state.master_muted {
+            0.0
+        } else {
+            10.0_f32.powf(f32::from(state.master_gain_db) / 20.0)
+        };
+        (mic, master)
+    }
+
+    fn update_audio_mix(&mut self, core: &mut UiCore) {
+        if let Some(preview) = &self.preview {
+            let (mic, master) = Self::audio_mix(core);
+            if let Err(error) = preview.set_audio_mix(mic, master) {
+                liucast_log::error!("app::ui", "mixer update failed: {error}");
+                core.set_status(format!("mezclador: {error}"));
+            }
+        }
+    }
+
+    fn cut_available(&self, _core: &UiCore) -> bool {
+        self.handle.is_none()
+    }
+
     fn start(&mut self, core: &mut UiCore) -> bool {
+        if self.handle.is_some() {
+            return false;
+        }
+        if ui_preview_source(&core.snapshot().workspace.program_graph).is_none() {
+            core.report_recording_end(
+                "PROGRAM sin fuente de captura real activa; conecta y pulsa CUT",
+            );
+            return false;
+        }
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs())
@@ -2649,9 +2738,32 @@ impl UiRecording {
             "--video-source".to_string(),
             "auto".to_string(),
         ];
-        arguments.extend(recording_filter_arguments(&snapshot.graph, snapshot.chrome));
+        arguments.extend(recording_filter_arguments(
+            &snapshot.workspace.program_graph,
+        ));
+        if let Some((_, kind, target)) = ui_preview_source(&snapshot.workspace.program_graph) {
+            arguments[11] = match kind {
+                CaptureBackendKind::WaylandPortal => "portal",
+                CaptureBackendKind::PipeWire => "pipewire",
+                CaptureBackendKind::DrmKms => "drm",
+                _ => "auto",
+            }
+            .into();
+            if let Some(target) = target {
+                arguments.extend(["--pipewire-target".into(), target]);
+            }
+        }
+        if let Some(output) = snapshot.workspace.program_graph.node(4) {
+            if let Some(bitrate) = output.param("bitrate_kbps") {
+                arguments[9] = bitrate.into();
+            }
+        }
         liucast_log::info!("app::ui", "recording arguments: {}", arguments.join(" "));
-        match record_live::RecordLiveHandle::start(&arguments) {
+        match record_live::RecordLiveHandle::start_program(
+            &arguments,
+            snapshot.workspace.program_graph,
+            Self::audio_mix(core),
+        ) {
             Ok(handle) => {
                 liucast_log::info!(
                     "app::ui",
@@ -2663,6 +2775,8 @@ impl UiRecording {
                     handle.output().display()
                 ));
                 self.preview = Some(handle.preview());
+                core.clear_program_preview(liucast_ui_core::CANVAS_LANDSCAPE);
+                core.clear_program_preview(liucast_ui_core::CANVAS_PORTRAIT);
                 self.last_preview_poll = None;
                 self.handle = Some(handle);
                 self.started = Some(Instant::now());
@@ -2695,8 +2809,86 @@ impl UiRecording {
         }
     }
 
-    /// Progresses the recorder; returns true when the UI should repaint.
+    /// Capture-only PREVIEW runs independently of the recorder. Restart on an
+    /// edited source/filter configuration; never auto-retry denied permission.
+    fn poll_live_preview(&mut self, core: &mut UiCore) -> bool {
+        let snapshot = core.snapshot();
+        let source = if snapshot.mock_enabled {
+            None
+        } else {
+            ui_preview_source(&snapshot.graph)
+        };
+        let media_graph = preview_media_graph(&snapshot.graph);
+        let changed_config =
+            self.preview_source != source || self.preview_graph.as_ref() != Some(&media_graph);
+        let mut changed = false;
+        self.retiring_previews
+            .retain_mut(|handle| handle.try_finish().is_none());
+        if changed_config {
+            if let Some(handle) = self.live_preview.take() {
+                handle.cancel();
+                self.retiring_previews.push(handle);
+            }
+            self.preview_source = source.clone();
+            self.preview_graph = Some(media_graph);
+            self.preview_attempted = false;
+            core.clear_preview(liucast_ui_core::CANVAS_LANDSCAPE);
+            core.clear_preview(liucast_ui_core::CANVAS_PORTRAIT);
+            changed = true;
+        }
+        // At most one capture worker (including a cancelled portal request)
+        // is outstanding; frequent graph edits cannot accumulate threads.
+        if !self.preview_attempted && self.retiring_previews.is_empty() {
+            self.preview_attempted = true;
+            if let Some((_, kind, target)) = source {
+                let arguments = recording_filter_arguments(&snapshot.graph);
+                match record_live::LivePreviewHandle::start(
+                    kind,
+                    target,
+                    snapshot.graph,
+                    &arguments,
+                ) {
+                    Ok(handle) => self.live_preview = Some(handle),
+                    Err(error) => core.set_status(format!("PREVIEW NO DISPONIBLE: {error}")),
+                }
+                changed = true;
+            }
+        }
+        let finished = self
+            .live_preview
+            .as_mut()
+            .and_then(|handle| handle.try_finish());
+        if let Some(result) = finished {
+            self.live_preview = None;
+            if let Err(error) = result {
+                core.clear_preview(liucast_ui_core::CANVAS_LANDSCAPE);
+                core.set_status(format!("PREVIEW NO DISPONIBLE: {error}"));
+            }
+            return true;
+        }
+        if let Some(handle) = &self.live_preview {
+            let update = handle.sink().take_latest();
+            let node = self.preview_source.as_ref().map(|source| source.0);
+            for (canvas, seq, width, height, pixels) in update.frames {
+                if core
+                    .set_preview_frame(canvas, seq, width, height, pixels)
+                    .is_ok()
+                {
+                    changed = true;
+                }
+            }
+            for (_, thumbnail) in update.thumbnails {
+                if let Some(node) = node {
+                    changed |= core.set_node_thumbnail(node, thumbnail);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Progresses both buses; returns true when the UI should repaint.
     fn poll(&mut self, core: &mut UiCore) -> bool {
+        let mut changed = self.poll_live_preview(core);
         let finished = self.handle.as_mut().and_then(|handle| handle.try_finish());
         if let Some(result) = finished {
             let output_path = self
@@ -2706,8 +2898,7 @@ impl UiRecording {
             self.handle = None;
             self.cancel_requested = false;
             self.preview = None;
-            core.clear_preview(liucast_ui_core::CANVAS_LANDSCAPE);
-            core.clear_preview(liucast_ui_core::CANVAS_PORTRAIT);
+            // Preserve the last PROGRAM frame; standalone PREVIEW keeps running.
             core.clear_recording_metrics();
             if let Some(path) = output_path {
                 if let Ok(metadata) = std::fs::metadata(&path) {
@@ -2728,12 +2919,11 @@ impl UiRecording {
             return true;
         }
         let Some(handle) = &self.handle else {
-            return false;
+            return changed;
         };
         if self.cancel_requested {
-            return false;
+            return changed;
         }
-        let mut changed = false;
         // Live preview: drain throttled pipeline frames into the studio
         // monitors. Polled at ~10 Hz so snapshots stay cheap while recording.
         if self
@@ -2745,7 +2935,9 @@ impl UiRecording {
             if let Some(sink) = &self.preview {
                 let update = sink.take_latest();
                 for (canvas, seq, width, height, pixels) in update.frames {
-                    if let Err(error) = core.set_preview_frame(canvas, seq, width, height, pixels) {
+                    if let Err(error) =
+                        core.set_program_preview_frame(canvas, seq, width, height, pixels)
+                    {
                         liucast_log::debug!(
                             "app::ui",
                             "preview frame rejected canvas={canvas}: {error}"
@@ -2754,11 +2946,7 @@ impl UiRecording {
                         changed = true;
                     }
                 }
-                for (node, thumbnail) in update.thumbnails {
-                    if core.set_node_thumbnail(node, thumbnail) {
-                        changed = true;
-                    }
-                }
+                // Recorder thumbnails belong to PROGRAM, not the editable nodes.
                 // Live audio meters: the microphone peak comes from the audio
                 // worker; the system bus stays 0.0 until a dedicated capture
                 // source exists (never faked).
@@ -2804,6 +2992,9 @@ impl UiRecording {
     }
 
     fn shutdown(&mut self) {
+        if let Some(handle) = self.live_preview.take() {
+            handle.cancel();
+        }
         if let Some(handle) = &self.handle {
             liucast_log::info!("app::ui", "ui shutdown: cancelling active recording");
             handle.cancel();
@@ -2843,12 +3034,18 @@ impl UiRecording {
         Self
     }
 
+    fn cut_available(&self, _core: &UiCore) -> bool {
+        true
+    }
+
     fn start(&mut self, core: &mut UiCore) -> bool {
         core.report_recording_end("grabacion local solo disponible en Linux en esta version");
         false
     }
 
     fn request_stop(&mut self, _core: &mut UiCore) {}
+
+    fn update_audio_mix(&mut self, _core: &mut UiCore) {}
 
     fn poll(&mut self, _core: &mut UiCore) -> bool {
         false
@@ -2888,7 +3085,10 @@ fn save_ui_layout(core: &mut UiCore, path: &PathBuf) {
                 }
             }
             match std::fs::write(path, text) {
-                Ok(()) => core.set_status(format!("diseno guardado: {}", path.display())),
+                Ok(()) => {
+                    apply_core_event(core, UiCoreEvent::ShowStudioSetup(false));
+                    core.set_status(format!("diseno guardado: {}", path.display()));
+                }
                 Err(error) => {
                     core.set_status(format!("no se pudo guardar {}: {error}", path.display()))
                 }
@@ -2921,31 +3121,36 @@ fn load_ui_layout(core: &mut UiCore, path: &PathBuf) {
                     "saved layout {} invalid, using demo layout: {error}",
                     path.display()
                 );
+                if let Err(fallback) = load_demo_layout(core) {
+                    liucast_log::error!("app::ui", "initial layout failed: {fallback}");
+                }
                 core.set_status(format!(
-                    "layout guardado invalido, uso diseno demo: {error}"
+                    "layout guardado invalido: {error}; revisa el inicio"
                 ));
-                load_demo_layout(core);
             }
         },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(error) = load_demo_layout(core) {
+                liucast_log::error!("app::ui", "initial layout failed: {error}");
+                core.set_status(format!("no se pudo crear el diseno inicial: {error}"));
+            }
+        }
         Err(error) => {
-            liucast_log::info!(
-                "app::ui",
-                "layout {} not readable ({error}), using demo layout",
-                path.display()
-            );
-            load_demo_layout(core);
+            liucast_log::warn!("app::ui", "layout {} not readable: {error}", path.display());
+            apply_core_event(core, UiCoreEvent::ShowStudioSetup(true));
+            core.set_status(format!("no se pudo leer el diseno: {error}"));
         }
     }
 }
 
-fn load_demo_layout(core: &mut UiCore) {
-    if let Ok(canvas) = WidgetCanvas::new(demo_layout(), demo_canvases()) {
-        if let Ok(text) = canvas.save_json() {
-            if let Ok(()) = core.load_layout(&text) {
-                core.set_status("listo: pulsa GRABAR o F5 (demo de 3 widgets)");
-            }
-        }
-    }
+fn load_demo_layout(core: &mut UiCore) -> Result<(), String> {
+    let canvas =
+        WidgetCanvas::new(demo_layout(), demo_canvases()).map_err(|error| error.to_string())?;
+    let text = canvas.save_json().map_err(|error| error.to_string())?;
+    core.load_layout(&text).map_err(|error| error.to_string())?;
+    apply_core_event(core, UiCoreEvent::ShowStudioSetup(true));
+    core.set_status("INICIO: configura una fuente real y pulsa CORTAR antes de GRABAR");
+    Ok(())
 }
 
 fn platform_kind_for_module(kind: UiModuleKind) -> Option<PlatformKind> {
@@ -2967,7 +3172,7 @@ fn prepare_ui_outputs(
 ) -> Result<Vec<(OutputConfig, String)>, String> {
     let snapshot = core.snapshot();
     if snapshot.enabled_modules.is_empty() {
-        return Err("sin salidas EN VIVO activadas".into());
+        return Err("sin salidas listas activadas".into());
     }
     let credentials = PlatformCredentialStore::new(store);
     let registry = PlatformRegistry::new();
@@ -3119,6 +3324,46 @@ fn apply_ui_event(
 ) {
     match event {
         UiEvent::Quit => *quit = true,
+        UiEvent::StudioCut => {
+            if recording.cut_available(core) {
+                apply_core_event(core, UiCoreEvent::StudioCut);
+            } else {
+                core.set_status("CUT NO DISPONIBLE durante grabacion: detiene el encoder antes de cambiar PROGRAM");
+            }
+        }
+        UiEvent::StudioFade => apply_core_event(core, UiCoreEvent::StudioFade),
+        UiEvent::UndoGraph => apply_core_event(core, UiCoreEvent::UndoGraph),
+        UiEvent::RedoGraph => apply_core_event(core, UiCoreEvent::RedoGraph),
+        UiEvent::SetGraphViewport {
+            zoom_percent,
+            pan_x,
+            pan_y,
+        } => apply_core_event(
+            core,
+            UiCoreEvent::SetGraphViewport {
+                zoom_percent,
+                pan_x,
+                pan_y,
+            },
+        ),
+        UiEvent::SetStudioPanels {
+            left,
+            right,
+            monitors,
+        } => apply_core_event(
+            core,
+            UiCoreEvent::SetStudioPanels {
+                left,
+                right,
+                monitors,
+            },
+        ),
+        UiEvent::SetStudioSidebar { scenes, sources } => {
+            apply_core_event(core, UiCoreEvent::SetStudioSidebar { scenes, sources })
+        }
+        UiEvent::ShowStudioSetup(open) => {
+            apply_core_event(core, UiCoreEvent::ShowStudioSetup(open))
+        }
         UiEvent::SelectScene(id) => apply_core_event(core, UiCoreEvent::SelectScene(id)),
         UiEvent::SelectCanvas(id) => apply_core_event(core, UiCoreEvent::SelectCanvas(id)),
         UiEvent::SelectWidget(id) => {
@@ -3158,12 +3403,15 @@ fn apply_ui_event(
         UiEvent::LayerToggleLock(id) => apply_core_event(core, UiCoreEvent::LayerToggleLock(id)),
         UiEvent::ToggleMute(channel) => {
             apply_core_event(core, UiCoreEvent::ToggleMute(channel));
+            recording.update_audio_mix(core);
         }
         UiEvent::ToggleSolo(channel) => {
             apply_core_event(core, UiCoreEvent::ToggleSolo(channel));
+            recording.update_audio_mix(core);
         }
         UiEvent::ChannelGainDelta { channel, delta } => {
             apply_core_event(core, UiCoreEvent::ChannelGainDelta { channel, delta });
+            recording.update_audio_mix(core);
         }
         UiEvent::BeginDrag { widget, x, y } => {
             apply_core_event(core, UiCoreEvent::BeginDrag { widget, x, y });
@@ -3540,7 +3788,7 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
         Err(error) => core.set_hardware_status(format!("HW: deteccion fallida ({error})")),
     }
     outln!(
-        "ui: layout={} (pestanas ESCENAS/CAPAS/AGREGAR; arrastra y redimensiona widgets; CFG abre el modal; F1 guardar, F2 trama, F3 ruido, F4 mock, F5 grabar, Tab/F6 vista RAPIDO/NODOS, 1/2 lienzo, Esc salir)",
+        "ui: layout={} (pestanas ESCENAS/CAPAS/AGREGAR; arrastra y redimensiona widgets; CFG abre el modal; F1 guardar, F2 trama, F3 ruido, F4 mock, F5 grabar, estudio NODOS PREVIEW/PROGRAM, CUT aplica cambios, 1/2 lienzo, Esc salir)",
         layout_path.display()
     );
     let mut recording = new_ui_recording();
@@ -3817,6 +4065,25 @@ mod tests {
 
     #[test]
     fn ui_headless_is_safe_and_mock_is_explicit() {
+        // RSS is process-wide: isolate this check from parallel recording tests.
+        if std::env::var_os("LIUCAST_HEADLESS_TEST_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::ui_headless_is_safe_and_mock_is_explicit",
+                    "--nocapture",
+                ])
+                .env("LIUCAST_HEADLESS_TEST_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         assert!(run(vec!["ui".into(), "--headless".into()]).is_ok());
         assert!(run(vec!["ui".into(), "--headless".into(), "--mock".into()]).is_ok());
         assert!(run(vec!["ui".into(), "--unknown".into()]).is_err());
@@ -4165,6 +4432,7 @@ mod tests {
         ] {
             apply_ui_event(&mut core, &mut recording, &path, event, &mut quit);
         }
+
         let snapshot = core.snapshot();
         assert!(snapshot.mic_muted);
         assert!(snapshot.system_muted);
@@ -4173,7 +4441,10 @@ mod tests {
         assert!(snapshot.config.is_none());
         // EMITIR without an enabled Live output never opens a socket.
         apply_ui_event(&mut core, &mut recording, &path, UiEvent::Emit, &mut quit);
-        assert!(core.snapshot().status.contains("EN VIVO"));
+        assert!(core
+            .snapshot()
+            .status
+            .contains("sin salidas listas activadas"));
         assert!(!core.controller().is_streaming());
         // Contract modules cannot be enabled as live outputs.
         apply_ui_event(
@@ -4188,6 +4459,46 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ui_mixer_events_publish_live_microphone_and_master_controls() {
+        let mut core = UiCore::default();
+        let sink = Arc::new(record_live::PreviewSink::new());
+        let mut recording = UiRecording {
+            preview: Some(Arc::clone(&sink)),
+            ..UiRecording::default()
+        };
+        let path = PathBuf::from("unused-layout.json");
+        let mut quit = false;
+        let mut event = |core: &mut UiCore, event| {
+            apply_ui_event(core, &mut recording, &path, event, &mut quit)
+        };
+        event(
+            &mut core,
+            UiEvent::ChannelGainDelta {
+                channel: AudioChannel::Mic,
+                delta: -6,
+            },
+        );
+        assert!((sink.audio_mix().0 - 0.5011872).abs() < 0.0001);
+        event(
+            &mut core,
+            UiEvent::ChannelGainDelta {
+                channel: AudioChannel::Master,
+                delta: 6,
+            },
+        );
+        assert!((sink.audio_mix().1 - 1.9952623).abs() < 0.0001);
+        event(&mut core, UiEvent::ToggleMute(AudioChannel::Mic));
+        assert_eq!(sink.audio_mix().0, 0.0);
+        event(&mut core, UiEvent::ToggleMute(AudioChannel::Mic));
+        event(&mut core, UiEvent::ToggleSolo(AudioChannel::System));
+        assert_eq!(sink.audio_mix().0, 0.0);
+        event(&mut core, UiEvent::ToggleSolo(AudioChannel::Master));
+        assert!(sink.audio_mix().0 > 0.0);
+        event(&mut core, UiEvent::ToggleMute(AudioChannel::Master));
+        assert_eq!(sink.audio_mix(), (0.0, 0.0));
+    }
     #[test]
     fn ui_graph_view_events_apply_preset_and_validate_without_network() {
         let mut core = UiCore::default();
@@ -4234,7 +4545,16 @@ mod tests {
         assert!(snapshot.graph.node(3).unwrap().bypass);
         assert!(snapshot.graph.node(6).unwrap().muted);
         assert!(snapshot.graph.node(4).unwrap().solo);
-        // The controller sees the same graph flags after the UI sync.
+        // PREVIEW edits stay isolated until an explicit Cut publishes PROGRAM.
+        assert!(!core.controller().graph().node(6).unwrap().muted);
+        assert!(!core.controller().graph().node(4).unwrap().solo);
+        apply_ui_event(
+            &mut core,
+            &mut recording,
+            &path,
+            UiEvent::StudioCut,
+            &mut quit,
+        );
         assert!(core.controller().graph().node(6).unwrap().muted);
         assert!(core.controller().graph().node(4).unwrap().solo);
         let _ = std::fs::remove_file(&path);
@@ -4304,6 +4624,8 @@ mod tests {
             .selected_node
             .expect("palette node selected");
         assert!(core.snapshot().graph.node(chat).is_some());
+        assert!(core.controller().graph().node(chat).is_none());
+        apply(&mut core, UiEvent::StudioCut);
         assert!(core.controller().graph().node(chat).is_some());
         assert!(
             core.snapshot().graph_valid,
@@ -4433,45 +4755,39 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn recording_filter_arguments_translate_graph_nodes_and_chrome_toggles() {
+    fn recording_filter_arguments_translate_graph_nodes_without_ui_effects() {
         use liucast_graph::{FilterKind, NodeKind};
         let graph = Graph::preset_local_mkv_1min();
-        let chrome = ChromeState {
-            dither_enabled: true,
-            noise_enabled: true,
-            noise_seed: 0,
-        };
-        let args = recording_filter_arguments(&graph, chrome);
+        let args = recording_filter_arguments(&graph);
         // The preset COLOR/TRAMA node (id 3) drives matrix, range, transfer and
-        // bayer; its noise param is unset so the chrome toggle decides.
+        // bayer; UI glow/scanlines do not become video effects.
         assert_eq!(flag_value(&args, "--colorspace"), Some("bt709"));
         assert_eq!(flag_value(&args, "--range"), Some("limitado"));
         assert_eq!(flag_value(&args, "--transfer"), Some("sdr"));
         assert_eq!(flag_value(&args, "--bayer"), Some("4x4"));
-        assert_eq!(flag_value(&args, "--noise"), Some("si"));
-        assert_eq!(flag_value(&args, "--dither"), None);
+        assert_eq!(flag_value(&args, "--noise"), Some("no"));
+        assert_eq!(flag_value(&args, "--dither"), Some("no"));
         assert_eq!(flag_value(&args, "--chroma-key"), None);
         assert_eq!(flag_value(&args, "--lut"), None);
 
-        // Turning the chrome toggles off injects `--dither no` / `--noise no`.
-        let off = ChromeState {
-            dither_enabled: false,
-            noise_enabled: false,
-            noise_seed: 0,
-        };
-        let args = recording_filter_arguments(&graph, off);
-        assert_eq!(flag_value(&args, "--dither"), Some("no"));
-        assert_eq!(flag_value(&args, "--noise"), Some("no"));
+        let mut core = UiCore::default();
+        let before = recording_filter_arguments(&core.snapshot().graph);
+        core.apply(UiCoreEvent::SetDither(false)).unwrap();
+        core.apply(UiCoreEvent::SetNoise(false)).unwrap();
+        assert_eq!(before, recording_filter_arguments(&core.snapshot().graph));
+        core.apply(UiCoreEvent::SetDither(true)).unwrap();
+        core.apply(UiCoreEvent::SetNoise(true)).unwrap();
+        assert_eq!(before, recording_filter_arguments(&core.snapshot().graph));
 
-        // A graph without a COLOR/TRAMA node falls back to the chrome toggles.
+        // A graph without a COLOR/TRAMA node has no implicit video effects.
         let mut minimal = graph.clone();
         minimal.remove_node(3).unwrap();
         // Removing the color filter leaves the MKV and TikTok video inputs
         // unwired; the argument translator only reads node params, so this is
-        // still safe and must emit the raw chrome state.
-        let args = recording_filter_arguments(&minimal, chrome);
-        assert_eq!(flag_value(&args, "--dither"), Some("si"));
-        assert_eq!(flag_value(&args, "--noise"), Some("si"));
+        // still safe and must not inject visual chrome into media.
+        let args = recording_filter_arguments(&minimal);
+        assert_eq!(flag_value(&args, "--dither"), Some("no"));
+        assert_eq!(flag_value(&args, "--noise"), Some("no"));
         assert_eq!(flag_value(&args, "--colorspace"), None);
 
         // LUT and chroma key nodes added from the palette are forwarded with
@@ -4507,7 +4823,7 @@ mod tests {
         graph
             .set_node_param(key_node, "key_mask_view", "true")
             .unwrap();
-        let args = recording_filter_arguments(&graph, chrome);
+        let args = recording_filter_arguments(&graph);
         assert_eq!(flag_value(&args, "--lut"), Some("/tmp/grado.cube"));
         assert_eq!(flag_value(&args, "--lut-intensity"), Some("60"));
         assert_eq!(flag_value(&args, "--lut-order"), Some("despues"));
@@ -4524,12 +4840,12 @@ mod tests {
 
         // A bypassed or muted filter is not emitted.
         graph.set_node_bypass(key_node, true).unwrap();
-        let bypassed = recording_filter_arguments(&graph, chrome);
+        let bypassed = recording_filter_arguments(&graph);
         assert_eq!(flag_value(&bypassed, "--chroma-key"), None);
         assert_eq!(flag_value(&bypassed, "--lut"), Some("/tmp/grado.cube"));
         graph.set_node_bypass(key_node, false).unwrap();
         graph.set_node_muted(lut_node, true).unwrap();
-        let muted = recording_filter_arguments(&graph, chrome);
+        let muted = recording_filter_arguments(&graph);
         assert_eq!(flag_value(&muted, "--lut"), None);
         assert_eq!(flag_value(&muted, "--chroma-key"), Some("#00FF00"));
 
@@ -4541,7 +4857,7 @@ mod tests {
         colored.set_node_param(3, "transfer", "2").unwrap();
         colored.set_node_param(3, "bayer", "1").unwrap();
         colored.set_node_param(3, "noise", "false").unwrap();
-        let args = recording_filter_arguments(&colored, chrome);
+        let args = recording_filter_arguments(&colored);
         assert_eq!(flag_value(&args, "--colorspace"), Some("bt2020"));
         assert_eq!(flag_value(&args, "--range"), Some("completo"));
         assert_eq!(flag_value(&args, "--transfer"), Some("hlg"));
