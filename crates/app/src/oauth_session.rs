@@ -3,7 +3,7 @@ use liucast_auth::{
     validate_native_identity as validate_identity, AuthError, LoopbackReceiver, OAuthProvider,
     OAuthTokens, ProviderConfig, SystemOAuthClient,
 };
-use liucast_ui::OAuthView;
+use liucast_ui::{OAuthConfigView, OAuthView};
 use liucast_ui_core::UiCore;
 use std::{
     sync::{
@@ -23,23 +23,17 @@ struct Attempt {
 pub(super) struct NativeOAuth {
     clients: [Option<String>; 2],
     attempt: Option<Attempt>,
+    configuration: Option<OAuthConfigView>,
 }
 
 impl NativeOAuth {
     pub(super) fn new(twitch: Option<String>, youtube: Option<String>) -> Result<Self, String> {
-        for value in [&twitch, &youtube].into_iter().flatten() {
-            if value.is_empty()
-                || value.len() > 256
-                || !value
-                    .bytes()
-                    .all(|ch| ch.is_ascii_alphanumeric() || b"-_.".contains(&ch))
-            {
-                return Err("OAuth: Client ID publico invalido".into());
-            }
-        }
+        let clients = [twitch, youtube];
+        validate_clients(&clients)?;
         Ok(Self {
-            clients: [twitch, youtube],
+            clients,
             attempt: None,
+            configuration: None,
         })
     }
 
@@ -48,7 +42,37 @@ impl NativeOAuth {
             twitch_ready: self.clients[0].is_some(),
             youtube_ready: self.clients[1].is_some(),
             busy: self.attempt.is_some(),
+            configuration: self.configuration.clone(),
         }
+    }
+
+    pub(super) fn editing(&self) -> bool {
+        self.configuration.is_some()
+    }
+
+    pub(super) fn character(&mut self, ch: char) -> Result<(), String> {
+        let draft = self
+            .configuration
+            .as_mut()
+            .ok_or("OAuth: formulario cerrado")?;
+        if !ch.is_ascii() || !valid_client_character(ch as u8) {
+            return Err("OAuth: solo letras ASCII, numeros, guion, punto y guion bajo".into());
+        }
+        let value = &mut draft.client_ids[draft.selected];
+        if value.len() >= 256 {
+            return Err("OAuth: Client ID limitado a 256 caracteres".into());
+        }
+        value.push(ch);
+        Ok(())
+    }
+
+    pub(super) fn backspace(&mut self) -> Result<(), String> {
+        let draft = self
+            .configuration
+            .as_mut()
+            .ok_or("OAuth: formulario cerrado")?;
+        draft.client_ids[draft.selected].pop();
+        Ok(())
     }
 
     pub(super) fn cancel(&self) {
@@ -63,6 +87,49 @@ impl NativeOAuth {
         state: &mut [u32; 8],
         action: u32,
     ) -> Result<bool, String> {
+        if let Some(draft) = &mut self.configuration {
+            match action {
+                24 => {
+                    self.configuration = None;
+                    state[4] = 1;
+                    core.set_status(
+                        "OAuth: configuracion cancelada; Client IDs anteriores conservados.",
+                    );
+                }
+                206 | 207 => draft.selected = (action - 206) as usize,
+                208 => {
+                    let clients = [
+                        (!draft.client_ids[0].is_empty()).then(|| draft.client_ids[0].clone()),
+                        (!draft.client_ids[1].is_empty()).then(|| draft.client_ids[1].clone()),
+                    ];
+                    validate_clients(&clients)?;
+                    self.clients = clients;
+                    self.configuration = None;
+                    state[4] = 1;
+                    core.set_status("OAuth: Client IDs publicos aplicados a esta sesion; selecciona proveedor. No se inicia login.");
+                }
+                209 => draft.client_ids[draft.selected].clear(),
+                210 => draft.selected = 1 - draft.selected,
+                _ => {
+                    return Err(
+                        "OAuth: aplica o cancela el formulario antes de otro control".into(),
+                    )
+                }
+            }
+            return Ok(true);
+        }
+        if action == 62 {
+            if self.attempt.is_some() {
+                return Err("OAuth: cancela y espera el intento antes de configurar".into());
+            }
+            self.configuration = Some(OAuthConfigView {
+                client_ids: self.clients.clone().map(|id| id.unwrap_or_default()),
+                selected: 0,
+            });
+            state[4] = 7;
+            core.set_status("OAuth: registra tus apps. Solo Client IDs PUBLICOS; no pegues client secrets, tokens ni stream keys.");
+            return Ok(true);
+        }
         if action == 20 {
             state[4] = 1;
             core.set_status(
@@ -164,6 +231,19 @@ impl Drop for NativeOAuth {
     fn drop(&mut self) {
         self.cancel();
     }
+}
+
+fn valid_client_character(ch: u8) -> bool {
+    ch.is_ascii_alphanumeric() || b"-_.".contains(&ch)
+}
+
+fn validate_clients(clients: &[Option<String>; 2]) -> Result<(), String> {
+    for value in clients.iter().flatten() {
+        if value.is_empty() || value.len() > 256 || !value.bytes().all(valid_client_character) {
+            return Err("OAuth: Client ID publico invalido".into());
+        }
+    }
+    Ok(())
 }
 
 fn public_error(error: &AuthError) -> &'static str {
@@ -395,6 +475,8 @@ mod tests {
         assert!(oauth
             .spawn(OAuthProvider::YouTube, |_| Ok(tokens()))
             .is_err());
+        assert!(oauth.action(&mut core, &mut [0; 8], 62).is_err());
+        assert!(!oauth.editing());
         oauth.cancel();
         finish(&mut oauth, &mut core, |_, _| {
             panic!("cancelled tokens must not reach store")
@@ -435,6 +517,70 @@ mod tests {
             Err(AuthError::Io("fixture-private".into()))
         });
         assert!(!core.snapshot().status.contains("validados y guardados"));
+    }
+
+    #[test]
+    fn public_config_applies_both_fields_without_login_and_cancel_preserves_clients() {
+        let mut oauth = NativeOAuth::new(Some("old-client".into()), None).unwrap();
+        let mut core = UiCore::default();
+        let program = core.snapshot().workspace.program_graph;
+        let mut state = [0; 8];
+        oauth.action(&mut core, &mut state, 62).unwrap();
+        assert_eq!(state[4], 7);
+        oauth.action(&mut core, &mut state, 209).unwrap();
+        for ch in "new-client".chars() {
+            oauth.character(ch).unwrap();
+        }
+        oauth.action(&mut core, &mut state, 210).unwrap();
+        for ch in "google.apps.googleusercontent.com".chars() {
+            oauth.character(ch).unwrap();
+        }
+        oauth.backspace().unwrap();
+        oauth.character('m').unwrap();
+        assert!(!oauth.view().youtube_ready);
+        assert!(oauth.action(&mut core, &mut state, 22).is_err());
+        oauth.action(&mut core, &mut state, 208).unwrap();
+        assert_eq!(state[4], 1);
+        assert!(oauth.view().twitch_ready && oauth.view().youtube_ready);
+        assert!(!oauth.editing() && oauth.attempt.is_none());
+        assert_eq!(oauth.clients[0].as_deref(), Some("new-client"));
+        assert_eq!(core.snapshot().workspace.program_graph, program);
+        oauth.action(&mut core, &mut state, 62).unwrap();
+        oauth.action(&mut core, &mut state, 209).unwrap();
+        oauth.action(&mut core, &mut state, 24).unwrap();
+        assert_eq!(oauth.clients[0].as_deref(), Some("new-client"));
+        assert_eq!(state[4], 1);
+        assert!(oauth.attempt.is_none());
+    }
+
+    #[test]
+    fn config_input_is_bounded_and_invalid_second_field_cannot_partially_apply() {
+        let mut oauth = NativeOAuth::new(Some("old-client".into()), None).unwrap();
+        let mut core = UiCore::default();
+        let mut state = [0; 8];
+        oauth.action(&mut core, &mut state, 62).unwrap();
+        oauth.action(&mut core, &mut state, 209).unwrap();
+        for _ in 0..256 {
+            oauth.character('a').unwrap();
+        }
+        for ch in ['a', ' ', '\n', '\0', '\u{e9}'] {
+            assert!(oauth.character(ch).is_err());
+        }
+        assert_eq!(
+            oauth.configuration.as_ref().unwrap().client_ids[0].len(),
+            256
+        );
+        oauth.configuration.as_mut().unwrap().client_ids[1] = "invalid client".into();
+        assert!(oauth.action(&mut core, &mut state, 208).is_err());
+        assert_eq!(oauth.clients[0].as_deref(), Some("old-client"));
+        assert!(!oauth.view().youtube_ready && oauth.editing());
+        oauth.action(&mut core, &mut state, 207).unwrap();
+        oauth.action(&mut core, &mut state, 209).unwrap();
+        oauth.action(&mut core, &mut state, 206).unwrap();
+        oauth.backspace().unwrap();
+        oauth.action(&mut core, &mut state, 208).unwrap();
+        assert_eq!(oauth.clients[0].as_ref().unwrap().len(), 255);
+        assert!(!oauth.view().youtube_ready && !oauth.view().busy);
     }
 
     #[test]

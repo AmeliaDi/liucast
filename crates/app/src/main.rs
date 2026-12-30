@@ -3896,29 +3896,40 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
         let mut event = backend.poll_event().map_err(|error| error.to_string())?;
         let had_event = event.is_some();
         while let Some(next_event) = event {
-            liucast_log::debug!("app::ui", "event: {next_event:?}");
+            if !oauth.editing()
+                && !matches!(
+                    &next_event,
+                    UiEvent::InspectorChar(_) | UiEvent::InspectorBackspace
+                )
+            {
+                liucast_log::debug!("app::ui", "event: {next_event:?}");
+            }
             if let Some(state) = &mut design_state {
                 let result = match next_event {
                     UiEvent::DesignAction { action, x, y, size } => {
                         if action == 24 {
                             oauth.cancel();
                         }
-                        match lut_editor.action(&mut core, state, action) {
-                            Ok(true) => Ok(()),
-                            Ok(false) => match oauth.action(&mut core, state, action) {
+                        if oauth.editing() {
+                            oauth.action(&mut core, state, action).map(|_| ())
+                        } else {
+                            match lut_editor.action(&mut core, state, action) {
                                 Ok(true) => Ok(()),
+                                Ok(false) => match oauth.action(&mut core, state, action) {
+                                    Ok(true) => Ok(()),
+                                    Err(error) => Err(error),
+                                    Ok(false) => blood_studio::apply(
+                                        &mut core,
+                                        &mut recording,
+                                        &layout_path,
+                                        state,
+                                        action,
+                                        [x, y],
+                                        size,
+                                    ),
+                                },
                                 Err(error) => Err(error),
-                                Ok(false) => blood_studio::apply(
-                                    &mut core,
-                                    &mut recording,
-                                    &layout_path,
-                                    state,
-                                    action,
-                                    [x, y],
-                                    size,
-                                ),
-                            },
-                            Err(error) => Err(error),
+                            }
                         }
                     }
                     UiEvent::InspectorChar(ch) if lut_editor.view.is_some() => {
@@ -3927,6 +3938,8 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
                     UiEvent::InspectorBackspace if lut_editor.view.is_some() => {
                         lut_editor.backspace()
                     }
+                    UiEvent::InspectorChar(ch) if oauth.editing() => oauth.character(ch),
+                    UiEvent::InspectorBackspace if oauth.editing() => oauth.backspace(),
                     event => {
                         apply_ui_event(&mut core, &mut recording, &layout_path, event, &mut quit);
                         Ok(())

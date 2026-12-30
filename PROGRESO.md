@@ -881,3 +881,62 @@ validados no equivale a una sesion de producto terminada.
 Siguiente: configuracion/formulario y mantenimiento de sesion, stream keys
 en almacen seguro y RTMPS audiovisual local; mantener EMITIR bloqueado y la
 UI antigua disponible hasta paridad completa.
+
+## 16. Configuracion OAuth desde formulario Blood
+
+Continuacion aprobada de `c3a3d54`, en la misma rama local. Estado inicial
+limpio; reglas/progreso/historial revisados, `CLAUDE.md` sigue ausente.
+Sin push, sin abrir `.ok` ni capturas y sin cuentas, navegador o almacenes
+reales durante pruebas.
+
+- Formulario nuevo dibujado por Blood: F2 > CONFIGURAR CLIENT IDS PUBLICOS,
+  tambien accesible desde el asistente F1. Los monitores permanecen arriba;
+  el modal ocupa el area bajo ellos y bloquea acciones de fondo.
+- Dos campos de Client ID publico; clic/Tab cambia foco, Backspace borra,
+  VACIAR CAMPO limpia, Enter aplica y Esc cancela. Aplicacion de ambos
+  valores validada antes de cambiar configuracion; cancelar conserva los
+  anteriores. Vaciar un proveedor deshabilita su boton, no elimina tokens.
+- Borrador publico en memoria, fuera del motor, sin escribir archivos ni
+  acceder al almacen. Limite exacto
+  de 256 caracteres ASCII por campo, rechazo de controles/no ASCII. Configurar
+  no abre red, browser ni keyring, ni inicia un worker. Se bloquea mientras
+  hay un intento pendiente. Las flags CLI anteriores siguen funcionando.
+- Reutiliza etiquetas v4 10/11/12, mutuamente exclusivas con LUT; bit 16 para
+  foco Google. Solo IDs publicos llegan como texto, nunca state/verifier,
+  codigo o tokens. Eventos de texto no se imprimen en el log UI.
+- El formulario captura teclado y rechaza abrir otros modales antes de
+  aplicar/cancelar, evitando coexistencia de borradores OAuth/LUT. El texto
+  de LOGIN ahora informa correctamente del almacen de tokens del sistema.
+- README, guia de registro OAuth y contrato Blood/Rust actualizados. Sin
+  dependencias nuevas, sin eliminar ni relajar pruebas. Se actualizaron las
+  expectativas exactas del modal LOGIN por su nuevo control funcional.
+
+| Estado | Evidencia |
+|---|---|
+| Hecho y probado | `verify` PASS: **661 Rust pasan, 0 fallan, 14 ignoradas**; fmt/Clippy/self-test PASS; Blood **11 compartidas**, check/test/lint PASS |
+| Hecho y probado | `matrix` **4/4** check/Clippy; no implica runtime ni DLL Windows |
+| Hecho y probado | Nuevas regresiones de aplicar/cancelar, limite 256/257, rechazo de caracteres, fallo del segundo campo sin publicacion parcial y PROGRAM inalterado |
+| Hecho y probado | Teclado y clics reales de Interaction, textos del command stream Blood, barrera modal y limites geometricos en **1280x720, 1920x1080 y 2560x1440**; los dos comandos de monitor siguen presentes |
+| Hecho sin probar | Ventana/escalado nativo real, navegador, cuentas registradas, TLS proveedor y almacenes del sistema; no se midio release |
+| Pendiente | Portapapeles y persistencia de IDs publicos; mantenimiento/renovacion/validacion periodica de sesion, desconexion/revocacion, stream keys y RTMPS audiovisual local |
+
+| Plataforma / arquitectura | Compilado/check | Probado | Sin probar |
+|---|---|---|---|
+| Linux x64 | Debug nativo/Blood real, check/Clippy | Contratos, teclado/clics, render/exportador | Ventana/DPI/login reales; release |
+| Linux ARM64 | Check/Clippy; runtime Blood omitido | No | Enlace/runtime/login |
+| Windows x64 | Check/Clippy; DLL Blood omitida | No | Enlace/DLL/runtime/login |
+| Windows ARM64 | Check/Clippy; DLL Blood omitida | No | Enlace/DLL/runtime/login |
+
+`docs/capturas/blood-oauth-formulario-1280x720.bmp`: **2.764.854 bytes**, IDs
+de fixture publicos, no cuenta conectada. Exportada y comprobada solo por
+metadatos, sin abrir. Se conservan las capturas historicas.
+
+`cargo run -p xtask -- loc`: Rust **70.049**, Blood **464**, Assembly **0**;
+Blood **0,658035 %**. **50 % sigue incumplido**, sin relleno de lineas.
+No se hicieron mediciones nuevas de dual 1080p30, memoria o rendimiento.
+
+El formulario solo valida sintaxis publica: no puede distinguir un ID de
+un secreto con la misma forma. No pegar secretos; no es un editor seguro de
+stream keys. Cancelar/configurar no revoca sesiones existentes. EMITIR sigue
+bloqueado. Siguiente: mantenimiento de sesion y claves en almacen seguro,
+antes de RTMPS audiovisual local.

@@ -126,6 +126,7 @@ fn clamp_window(hitmap: &HitMap, x: i32, y: i32) -> (i32, i32) {
 pub(crate) struct Interaction {
     design_mode: bool,
     design_lut_editing: bool,
+    design_oauth_editing: bool,
     design_size: [u32; 2],
     pointer: Option<PointerAction>,
     recording: bool,
@@ -144,6 +145,7 @@ impl Interaction {
         Self {
             design_mode: false,
             design_lut_editing: false,
+            design_oauth_editing: false,
             design_size: [1280, 720],
             pointer: None,
             recording: false,
@@ -171,6 +173,10 @@ impl Interaction {
 
     pub(crate) fn set_design_lut_editing(&mut self, editing: bool) {
         self.design_lut_editing = editing;
+    }
+
+    pub(crate) fn set_design_oauth_editing(&mut self, editing: bool) {
+        self.design_oauth_editing = editing;
     }
 
     pub(crate) fn sync(
@@ -691,7 +697,7 @@ impl Interaction {
 
     pub(crate) fn key_with(&mut self, key: Key, mods: Modifiers, out: &mut VecDeque<UiEvent>) {
         if self.design_mode {
-            if self.design_lut_editing {
+            if self.design_lut_editing || self.design_oauth_editing {
                 match key {
                     Key::Char(ch) if !mods.ctrl && !mods.alt => {
                         out.push_back(UiEvent::InspectorChar(ch))
@@ -704,7 +710,21 @@ impl Interaction {
                     }
                     Key::Backspace => out.push_back(UiEvent::InspectorBackspace),
                     Key::Enter | Key::Escape => out.push_back(UiEvent::DesignAction {
-                        action: if key == Key::Enter { 96 } else { 24 },
+                        action: if key == Key::Enter {
+                            if self.design_oauth_editing {
+                                208
+                            } else {
+                                96
+                            }
+                        } else {
+                            24
+                        },
+                        x: 0,
+                        y: 0,
+                        size: self.design_size,
+                    }),
+                    Key::Tab if self.design_oauth_editing => out.push_back(UiEvent::DesignAction {
+                        action: 210,
                         x: 0,
                         y: 0,
                         size: self.design_size,
@@ -929,6 +949,44 @@ fn widget_canvas_origin(hitmap: &HitMap, id: u64) -> Option<(f64, f64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oauth_form_keyboard_selects_fields_without_studio_shortcuts() {
+        let mut interaction = super::Interaction::new();
+        interaction.set_design_mode(true, [1280, 720]);
+        interaction.set_design_oauth_editing(true);
+        let mut events = std::collections::VecDeque::new();
+        interaction.key(super::Key::Char('b'), &mut events);
+        assert_eq!(events.pop_front(), Some(crate::UiEvent::InspectorChar('b')));
+        interaction.key(super::Key::Backspace, &mut events);
+        assert_eq!(events.pop_front(), Some(crate::UiEvent::InspectorBackspace));
+        interaction.key_with(
+            super::Key::Char('z'),
+            super::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            &mut events,
+        );
+        interaction.key(super::Key::F4, &mut events);
+        assert!(events.is_empty());
+        for (key, action) in [
+            (super::Key::Tab, 210),
+            (super::Key::Enter, 208),
+            (super::Key::Escape, 24),
+        ] {
+            interaction.key(key, &mut events);
+            assert_eq!(
+                events.pop_front(),
+                Some(crate::UiEvent::DesignAction {
+                    action,
+                    x: 0,
+                    y: 0,
+                    size: [1280, 720]
+                })
+            );
+        }
+    }
+
     #[test]
     fn blood_lut_keyboard_owns_text_and_suppresses_studio_shortcuts() {
         let mut interaction = super::Interaction::new();

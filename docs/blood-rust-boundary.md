@@ -65,6 +65,9 @@ los símbolos de la DLL. La versión del **mensaje** identifica cada ruta:
   las trece etiquetas. Blood dibuja el modal y bloquea los clics de fondo;
   durante validación solo permite cancelar. Los mensajes truncados se rechazan
   sin escribir la respuesta. La ruta no contiene credenciales.
+  El modal OAuth (estado 7) reutiliza estas tres posiciones para Client ID
+  publico Twitch, Client ID publico Google y ayuda de teclado; no agrega otra
+  version del ABI. Es mutuamente exclusivo con el editor LUT.
 
 La respuesta conserva `[2, longitud_total, estado_local[8], comandos...]`.
 Cada comando tiene ocho palabras: tipo, x, y, ancho, alto, color, acción/bus y
@@ -90,11 +93,19 @@ el pipeline. Intensidad/tetraedral/orden/espacios reutilizan los eventos del
 inspector y cambian PREVIEW inmediatamente. Comparación A/B no genera acción.
 
 `crates/app/src/oauth_session.rs` mantiene el intento nativo fuera de la UI.
-Solo tres booleanos de `OAuthView` cruzan como bits 13/14/15 en las capacidades
+Tres booleanos de `OAuthView` cruzan como bits 13/14/15 en las capacidades
 v3/v4: Client ID Twitch configurado, YouTube configurado e intento pendiente.
-Los IDs, URI de retorno, state, verifier, codigo y tokens no cruzan esa frontera.
+El bit 16 indica foco en el campo Google. Solo durante el formulario cruzan
+las colas visibles de los **IDs publicos** en etiquetas v4 10/11; la 12 es
+ayuda. El borrador queda fuera del motor y no se persiste. State, verifier,
+codigo y tokens no cruzan esa frontera. La URI fija de retorno Twitch se
+muestra como instruccion estatica, no como un valor privado del intento.
 Blood habilita acciones 60/61 solo si el proveedor esta configurado y no hay
-worker pendiente; 24 cancela/cierra. La etiqueta de estado es texto publico
+worker pendiente; 62 abre configuracion sin worker, 206/207 seleccionan campo,
+208 valida/publica ambos IDs, 209 vacia y 210 alterna el foco. 24 cancela el
+borrador y regresa a LOGIN, o cierra/cancela el intento fuera del formulario.
+Tab/Enter/Backspace se capturan en el modal y no ejecutan atajos del motor;
+otro modal se rechaza hasta aplicar/cancelar. La etiqueta de estado es texto publico
 sanitizado, no una respuesta de proveedor ni el cuerpo de un error.
 Validacion de identidad reutiliza `liucast-auth`; la publicacion guarda una
 unica credencial de sistema solo si el resultado no fue cancelado. Headless

@@ -264,11 +264,18 @@ pub struct LutEditorView {
     pub loading: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct OAuthConfigView {
+    pub client_ids: [String; 2],
+    pub selected: usize,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct OAuthView {
     pub twitch_ready: bool,
     pub youtube_ready: bool,
     pub busy: bool,
+    pub configuration: Option<OAuthConfigView>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

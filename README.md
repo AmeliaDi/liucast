@@ -244,8 +244,14 @@ escala independiente y búsqueda textual siguen
 sin conectarse: no hay logins simulados ni entrada de secretos. Sus controles
 muestran `[--]` o explican la indisponibilidad al pulsarlos.
 
-F2 abre LOGIN. Con `--twitch-client-id ID_PUBLICO` / `--youtube-client-id ID_PUBLICO`
-y `--blood-design` se habilita el proveedor configurado: navegador del sistema,
+F2 abre LOGIN; CONFIGURAR CLIENT IDS PUBLICOS abre un formulario Blood, tambien
+accesible desde el asistente F1. Clic/Tab selecciona campo, Backspace borra,
+Enter aplica ambos IDs y Esc cancela sin cambiar los anteriores. Solo esta
+sesion, sin guardar archivos ni iniciar login al aplicar; vaciar un campo
+deshabilita ese proveedor, no revoca credenciales. No introducir client secrets,
+tokens ni stream keys; el texto introducido no se registra en logs.
+Tambien se puede iniciar con `--twitch-client-id ID_PUBLICO` /
+`--youtube-client-id ID_PUBLICO` y `--blood-design`. El proveedor configurado usa navegador del sistema,
 PKCE, retorno local, canje y validacion de identidad antes de guardar una unica
 credencial del sistema. Esc descarta resultados pendientes; solo un intento
 a la vez. Sin Client ID queda deshabilitado. La integracion se probo con
@@ -263,6 +269,9 @@ el nuevo snapshot del motor sin señal, guardado sin analizar imágenes.
 ejemplo, no una LUT cargada ni una sesión de captura física.
 `blood-oauth-configurado-1280x720.bmp` muestra controles habilitados por flags
 de configuracion de prueba, no una cuenta conectada ni un login simulado.
+`blood-oauth-formulario-1280x720.bmp` muestra el formulario con IDs publicos
+de fixture; guardado sin abrir ni analizar. Portapapeles y persistencia de IDs
+todavia no estan implementados; las flags CLI siguen disponibles.
 
 `cargo run -p xtask -- loc` mide líneas propias de producción Rust/Blood/Assembly
 en `crates/` y `blood/`, excluyendo pruebas, manifiestos, generados, terceros y

@@ -89,11 +89,29 @@ Referencias: [OAuth desktop/PKCE](https://developers.google.com/identity/protoco
 
 Una vez registrados los clientes propios (los IDs son publicos, no secretos):
 
+Abrir `ui --blood-design`, F2 > CONFIGURAR CLIENT IDS PUBLICOS, o el acceso
+equivalente del asistente F1. Clic selecciona Twitch/Google; Tab alterna,
+Backspace borra, VACIAR CAMPO limpia el seleccionado. Enter/APLICAR valida
+ambos IDs antes de cambiar configuracion; Esc conserva los anteriores.
+Limite: 256 caracteres ASCII (letras/numeros/guion/punto/guion bajo) por ID.
+Campo vacio deshabilita el proveedor; no elimina ni revoca tokens anteriores.
+Mientras hay un intento OAuth no se permite abrir el formulario.
+
+Los IDs solo se conservan en memoria durante esta sesion, no se escriben en
+layout/configuracion y aplicarlos no abre browser, red ni almacen. No hay
+soporte de portapapeles ni persistencia de estos IDs en este incremento.
+No pegar secrets, tokens ni stream keys: el formulario no es un almacen
+seguro ni verifica si una cadena aparentemente valida es realmente un ID.
+Eventos de texto no se imprimen en el log UI; el borrador publico si se
+presenta a Blood para dibujar los campos.
+
+Como alternativa, para evitar volver a escribirlos al iniciar:
+
 ```bash
 cargo run -p liucast-app -- ui --blood-design --twitch-client-id ID_PUBLICO --youtube-client-id ID_PUBLICO
 ```
 
-F2 abre LOGIN; seleccionar proveedor abre el navegador del sistema y espera
+Desde LOGIN, seleccionar proveedor abre el navegador del sistema y espera
 el retorno, con PKCE S256 y state privado. YouTube pide `youtube.readonly` y
 comprueba `channels.list?part=id&mine=true`; debe existir un canal. No solicita
 scopes de creacion de emisiones ni acceso offline en este incremento.

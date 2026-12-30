@@ -74,7 +74,14 @@ pub(super) fn render_live(
         ) << 12)
         | (u32::from(snapshot.design_oauth.twitch_ready) << 13)
         | (u32::from(snapshot.design_oauth.youtube_ready) << 14)
-        | (u32::from(snapshot.design_oauth.busy) << 15);
+        | (u32::from(snapshot.design_oauth.busy) << 15)
+        | (u32::from(
+            snapshot
+                .design_oauth
+                .configuration
+                .as_ref()
+                .is_some_and(|config| config.selected == 1),
+        ) << 16);
     let mut payload = vec![
         flags,
         snapshot.graph.nodes.len().saturating_sub(node_start).min(6) as u32,
@@ -188,6 +195,18 @@ pub(super) fn render_live(
                     },
                 ),
         );
+    } else if let Some(config) = &snapshot.design_oauth.configuration {
+        for (index, value) in config.client_ids.iter().enumerate() {
+            let start = value.chars().count().saturating_sub(76);
+            let tail: String = value.chars().skip(start).collect();
+            labels.push(format!(
+                "{}{}{}",
+                if start > 0 { "..." } else { "" },
+                tail,
+                if config.selected == index { "_" } else { "" }
+            ));
+        }
+        labels.push("TAB cambia campo. ENTER aplica. Vaciar deshabilita proveedor.".into());
     }
     for label in labels {
         let ascii: Vec<u32> = label
@@ -232,12 +251,13 @@ pub(super) fn render_live(
     }
     payload.push((edges.len() / 5) as u32);
     payload.extend(edges);
-    let reply = if snapshot.design_lut_editor.is_some() {
-        liucast_blood::studio_design_editor(width as u32, height as u32, state, &payload)
-    } else {
-        liucast_blood::studio_design_live(width as u32, height as u32, state, &payload)
-    }
-    .map_err(|error| UiError::Native(error.to_string()))?;
+    let reply =
+        if snapshot.design_lut_editor.is_some() || snapshot.design_oauth.configuration.is_some() {
+            liucast_blood::studio_design_editor(width as u32, height as u32, state, &payload)
+        } else {
+            liucast_blood::studio_design_live(width as u32, height as u32, state, &payload)
+        }
+        .map_err(|error| UiError::Native(error.to_string()))?;
     render_commands(&reply, width, height, Some(snapshot))
 }
 
@@ -643,6 +663,11 @@ mod tests {
                 720,
                 transition(base, 20, 0, 0).unwrap(),
             ),
+            ("blood-oauth-formulario-1280x720", 1280, 720, {
+                let mut state = base;
+                state[4] = 7;
+                state
+            }),
             ("blood-lut-editor-1280x720", 1280, 720, {
                 let mut state = base;
                 state[4] = 3;
@@ -651,6 +676,8 @@ mod tests {
         ] {
             let ui = if name == "blood-lut-editor-1280x720" {
                 render_live(&lut_editor_snapshot(), state, w, h).unwrap()
+            } else if name == "blood-oauth-formulario-1280x720" {
+                render_live(&oauth_config_snapshot(), state, w, h).unwrap()
             } else if name == "blood-oauth-configurado-1280x720" {
                 let mut core = UiCore::default();
                 core.set_status(
@@ -703,6 +730,109 @@ mod tests {
     }
 
     #[test]
+    fn oauth_config_geometry_text_and_clicks_keep_monitors_and_block_background() {
+        let snapshot = oauth_config_snapshot();
+        let mut state = initial_state();
+        state[4] = 7;
+        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440)] {
+            let ui = render_live(&snapshot, state, w, h).unwrap();
+            let mut interaction = Interaction::new();
+            interaction.set_design_mode(true, [w as u32, h as u32]);
+            interaction.set_design_oauth_editing(true);
+            let mut events = VecDeque::new();
+            for action in [24, 206, 207, 208, 209] {
+                let region = ui
+                    .hitmap
+                    .regions
+                    .iter()
+                    .find(|region| region.hit == UiHit::Design(action))
+                    .unwrap();
+                assert!(region.rect.x >= 0.0 && region.rect.y >= 48.0 + state[2] as f64);
+                assert!(region.rect.x + region.rect.width <= w as f64);
+                assert!(region.rect.y + region.rect.height <= h as f64);
+                assert_eq!(
+                    ui.hitmap
+                        .hit(region.rect.x as i32 + 10, region.rect.y as i32 + 10),
+                    Some(UiHit::Design(action))
+                );
+                interaction.pointer_down(
+                    &ui.hitmap,
+                    region.rect.x as i32 + 10,
+                    region.rect.y as i32 + 10,
+                    &mut events,
+                );
+                assert_eq!(
+                    events.pop_front(),
+                    Some(UiEvent::DesignAction {
+                        action,
+                        x: region.rect.x as u32 + 10,
+                        y: region.rect.y as u32 + 10,
+                        size: [w as u32, h as u32]
+                    })
+                );
+            }
+            assert!(ui
+                .hitmap
+                .regions
+                .iter()
+                .all(|region| matches!(region.hit, UiHit::Design(24 | 206..=209))));
+            assert_eq!(ui.hitmap.hit(20, 400), None);
+        }
+        let mut payload = vec![0; 21];
+        for index in 0..13 {
+            let value = match index {
+                10 => "public-client_",
+                11 => "public.apps.googleusercontent.com",
+                _ => "",
+            };
+            payload.push(value.len() as u32);
+            payload.extend(value.bytes().map(u32::from));
+        }
+        payload.push(0);
+        let reply = liucast_blood::studio_design_editor(1280, 720, state, &payload).unwrap();
+        let mut cursor = 10;
+        let mut texts = Vec::new();
+        let mut monitors = 0;
+        while cursor < reply.len() {
+            let length = reply[cursor + 7] as usize;
+            if reply[cursor] == 2 {
+                texts.push(
+                    reply[cursor + 8..cursor + 8 + length]
+                        .iter()
+                        .map(|word| char::from(*word as u8))
+                        .collect::<String>(),
+                );
+            }
+            if reply[cursor] == 5 {
+                monitors += 1;
+            }
+            cursor += 8 + length;
+        }
+        assert_eq!(monitors, 2);
+        for expected in [
+            "public-client_",
+            "public.apps.googleusercontent.com",
+            "NO PEGUES SECRETS, TOKENS NI STREAM KEYS.",
+            "APLICAR / ENTER",
+        ] {
+            assert!(texts.iter().any(|text| text == expected));
+        }
+    }
+
+    fn oauth_config_snapshot() -> UiSnapshot {
+        let mut snapshot = UiSnapshot::from_core(&UiCore::default());
+        snapshot.design_oauth.configuration = Some(crate::OAuthConfigView {
+            client_ids: [
+                "fixture-public-client".into(),
+                "fixture.apps.googleusercontent.com".into(),
+            ],
+            selected: 1,
+        });
+        snapshot.status = "Solo IDs publicos de apps registradas. Sin login de prueba.".into();
+        snapshot
+    }
+
+    #[test]
     fn live_lut_popup_geometry_actions_and_busy_barrier() {
         let mut snapshot = lut_editor_snapshot();
         let mut state = transition(initial_state(), 24, 0, 0).unwrap();
@@ -746,7 +876,13 @@ mod tests {
             .hitmap
             .regions
             .iter()
-            .all(|region| region.hit == UiHit::Design(24)));
+            .all(|region| matches!(region.hit, UiHit::Design(24 | 62))));
+        assert_eq!(ui.hitmap.regions.len(), 2);
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
+            .any(|region| region.hit == UiHit::Design(62)));
         let mut snapshot = UiSnapshot::from_core(&UiCore::default());
         snapshot.design_oauth.twitch_ready = true;
         let ui = render_live(&snapshot, state, 1280, 720).unwrap();

@@ -69,6 +69,26 @@ priv fn lut_popup(mut out: Vec<u32>, input: [u32], labels: [u32], width: u32, to
     text(mut out, x + 20, y + 244, 520, 0xe2edf5, "ESCRIBE RUTA .cube. PROGRAM NO CAMBIA HASTA CUT.")
 }
 
+priv fn oauth_popup(mut out: Vec<u32>, input: [u32], labels: [u32], width: u32, top: u32) {
+    let x = width / 2 - 280
+    let y = top + 4
+    let cyan: u32 = 0x63efff
+    let ink: u32 = 0xe2edf5
+    let youtube = input[16] & 65536 != 0
+    panel(mut out, x, y, 560, 260, 0x20374e, 0)
+    text(mut out, x + 20, y + 14, 520, cyan, "OAUTH // CLIENT IDS PUBLICOS / SOLO ESTA SESION")
+    text(mut out, x + 20, y + 34, 520, 0xffc66a, "NO PEGUES SECRETS, TOKENS NI STREAM KEYS.")
+    text(mut out, x + 20, y + 54, 520, if youtube { ink } else { cyan }, "TWITCH PUBLIC / RETORNO 127.0.0.1:53682/callback")
+    live_control(mut out, input, labels[10], x + 20, y + 68, 520, 206, if youtube { ink } else { cyan })
+    text(mut out, x + 20, y + 104, 520, if youtube { cyan } else { ink }, "GOOGLE DESKTOP / YOUTUBE.READONLY")
+    live_control(mut out, input, labels[11], x + 20, y + 118, 520, 207, if youtube { cyan } else { ink })
+    live_text(mut out, input, labels[8], x + 20, y + 158, 520, 0xffc66a)
+    live_text(mut out, input, labels[12], x + 20, y + 182, 520, ink)
+    control(mut out, x + 20, y + 210, 168, "APLICAR / ENTER", 208, cyan)
+    control(mut out, x + 196, y + 210, 168, "VACIAR CAMPO", 209, 0xff77be)
+    control(mut out, x + 372, y + 210, 168, "CANCELAR / ESC", 24, ink)
+}
+
 // v2, width, height, action, eight local UI state words, pointer x/y, reserved.
 // Reply: v2, word length, eight updated state words, drawing commands.
 pub fn render(input: [u32], mut output: [u32]) -> i32 {
@@ -116,6 +136,7 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     if action == 52 { state[2] = input[13] }
     if action == 1 || action == 2 || action == 3 || action == 4 || action == 60 || action == 61 || action == 65 { state[4] = 5 }
     if action == 31 { state[4] = 6 }
+    if action == 62 { state[4] = 7 }
     if action == 29 { state[7] = state[7] & 0xffff03 }
     if action == 30 { state[7] = state[7] | 4 }
     state[0] = bound(state[0], 180, width / 4)
@@ -298,6 +319,8 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
         out[out.len() - 8] = 4
         if editor && state[4] == 3 {
             lut_popup(mut out, input, labels, width, top)
+        } else if editor && state[4] == 7 {
+            oauth_popup(mut out, input, labels, width, top)
         } else {
         let px = width / 2 - 230
         let py = height / 2 - 110
@@ -305,16 +328,20 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
         text(mut out, px + 20, py + 20, 420, cyan, if state[4] == 1 { "LOGIN / CUENTAS" } else if state[4] == 2 { "STREAM KEYS / ALMACEN SEGURO" } else if state[4] == 3 { "LUT / CONFIGURACION" } else if state[4] == 4 { "ASISTENTE DE PRIMER USO" } else if state[4] == 6 { "BUSCAR Y AGREGAR NODO" } else { "FUNCION NO CONECTADA" })
         if live && state[4] == 1 { live_text(mut out, input, labels[8], px + 20, py + 52, 420, ink) }
         else { text(mut out, px + 20, py + 52, 420, ink, if state[4] == 4 { "1 FUENTE > 2 PREVIEW > 3 CORTAR > 4 SALIDA" } else if live && state[4] == 6 { "AGREGAR CAMBIA SOLO PREVIEW. PROGRAM SE CONSERVA." } else if live { "ESTE CONTROL AUN NO ESTA CONECTADO AL MOTOR." } else { "MAQUETA NAVEGABLE. CONEXION REAL EN PARTE 2." }) }
-        text(mut out, px + 20, py + 78, 420, amber, "NO SE PIDEN NI GUARDAN SECRETOS EN ESTA PARTE")
+        text(mut out, px + 20, py + 78, 420, amber, if live && state[4] == 1 { "TOKENS SOLO EN ALMACEN DEL SISTEMA. EMITIR BLOQUEADO." } else { "NO SE PIDEN NI GUARDAN SECRETOS EN ESTA PARTE" })
         if state[4] == 1 {
             let twitch = !live || input[16] & 40960 == 8192
             let youtube = !live || input[16] & 49152 == 16384
             control(mut out, px + 20, py + 108, 180, if twitch { "TWITCH / OAUTH" } else { "TWITCH / OAUTH [--]" }, if twitch { 60 } else { 0 }, ink)
             control(mut out, px + 216, py + 108, 220, if youtube { "YOUTUBE / OAUTH" } else { "YOUTUBE / OAUTH [--]" }, if youtube { 61 } else { 0 }, ink)
+            control(mut out, px + 20, py + 136, 420, if live && input[16] & 32768 != 0 { "CONFIGURAR CLIENT IDS [--]" } else { "CONFIGURAR CLIENT IDS PUBLICOS" }, if live && input[16] & 32768 == 0 { 62 } else { 0 }, cyan)
         }
         if state[4] == 6 {
             for i in 0..6 {
                 control(mut out, px + 20 + (i % 2).to_u32() * 214, py + 96 + (i / 2).to_u32() * 28, 206, if i == 0 { "PANTALLA" } else if i == 1 { if live { "ESCALA [--]" } else { "ESCALA" } } else if i == 2 { "LUT" } else if i == 3 { "TEXTO" } else if i == 4 { "MEZCLA" } else { "SALIDA" }, if live && i == 1 { 0 } else { i.to_u32() + if live { 70 } else { 10 } }, ink)
+            }
+            if live && state[4] == 4 {
+                control(mut out, px + 20, py + 108, 420, "CONFIGURAR LOGIN / CLIENT IDS PUBLICOS", if input[16] & 32768 == 0 { 62 } else { 0 }, cyan)
             }
         }
         control(mut out, px + 20, py + if state[4] == 6 { 184 } else { 168 }, 420, "VOLVER / ESC", 24, cyan)
