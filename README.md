@@ -90,6 +90,10 @@ Cambios por versión en [`CHANGELOG.md`](CHANGELOG.md).
   reales sin credenciales contra Twitch y Google pasan. En Windows las raíces
   del sistema ya se cargan desde `CertOpenStore(CERT_STORE_PROV_SYSTEM_W)`
   (compilado en la matriz; sin ejecución nativa Windows).
+  Servidor Rust TLS de fixture en loopback: CA aislada, CertificateVerify y
+  Finished verificados, eco cifrado de 22.000 bytes y rechazo de confianza,
+  hostname, firma, Finished o tag AEAD incorrectos. Solo compila en pruebas;
+  no modifica raices del sistema ni valida todavia el sink RTMPS completo.
 - **Multistreaming:** salidas independientes con lienzos 16:9 y 9:16, FPS,
   bitrates, colas acotadas, descarte por salida, workers, reconexión con backoff
   y métricas. Una salida lenta no bloquea a las demás. El video RAW/sintético

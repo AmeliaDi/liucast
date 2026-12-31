@@ -103,6 +103,10 @@ pub struct TlsTransport {
     sent_close_notify: bool,
 }
 
+#[cfg(test)]
+#[path = "../../tests/support/tls_loopback.rs"]
+mod loopback_tests;
+
 impl TlsTransport {
     fn handshake(
         transport: Box<dyn Transport + Send>,

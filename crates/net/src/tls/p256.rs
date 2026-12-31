@@ -564,7 +564,7 @@ fn split_der_prefix(input: &[u8]) -> Option<(&[u8], &[u8])> {
 #[cfg(test)]
 pub(crate) fn p256_public_key_for_test(private_key: &[u8; 32]) -> [u8; 65] {
     let private = scalar_from_be(private_key).unwrap();
-    assert!(private < N);
+    assert!(compare(private, N) == std::cmp::Ordering::Less);
     let field = Modulus::new(P);
     let generator = Point::from_affine(GX, GY, &field);
     let public = generator.scalar_multiply(private);
@@ -593,13 +593,14 @@ pub(crate) fn sign_p256_sha256_for_test(
 ) -> [u8; 64] {
     let private = scalar_from_be(private_key).unwrap();
     let nonce = scalar_from_be(nonce).unwrap();
-    assert!(private < N && nonce < N);
+    assert!(compare(private, N) == std::cmp::Ordering::Less);
+    assert!(compare(nonce, N) == std::cmp::Ordering::Less);
     let field = Modulus::new(P);
     let order = Modulus::new(N);
     let generator = Point::from_affine(GX, GY, &field);
     let nonce_point = generator.scalar_multiply(nonce);
     let mut r = nonce_point.affine_x().unwrap();
-    if r >= N {
+    if compare(r, N) != std::cmp::Ordering::Less {
         r = subtract_limbs(r, N).0;
     }
     let hash = reduce_once_or_more(limbs_from_be(&sha256(message)), N);

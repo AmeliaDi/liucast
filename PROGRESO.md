@@ -1319,3 +1319,62 @@ no se abre ninguna imagen ni `.ok`. Sin push, emision externa, secretos reales,
 instalaciones ni modificaciones de confianza del sistema.
 Siguiente: servidor RTMPS de pruebas con confianza aislada y flujo A/V positivo
 antes de habilitar EMITIR; despues paridad de nodos/transiciones y release.
+
+## 23. Servidor TLS Rust de fixture, con confianza aislada y sesion positiva
+
+- Se agrega un servidor TLS 1.3 bajo tests/support, incluido exclusivamente
+  mediante cfg(test). Solo escucha en 127.0.0.1 y puerto efimero, con accept y
+  timeouts acotados. No hay servicios persistentes, dependencias nuevas,
+  OpenSSL externo, cuentas ni cambios en el almacen de confianza del OS.
+- Reutiliza X25519, AES-GCM, SHA/HKDF, framing y certificados P-256 existentes.
+  Los helpers X.509 de prueba comparten la construccion DER/firma, sin copiar
+  otro motor. Identidades publicas de fixture se generan en memoria; claves
+  efimeras y nonces no se imprimen ni escriben. No se guardan PEM ni llaves.
+- El servidor negocia TLS 1.3/AES-128-GCM/X25519 y devuelve Certificate,
+  CertificateVerify y Finished. El cliente usa el handshake real existente
+  con raices explicitas solo dentro del test privado; SystemTls de produccion
+  sigue cargando las mismas raices del OS, sin nueva opcion de confianza.
+- La sesion positiva valida localhost, la CA de fixture, firma y Finished del
+  servidor. El servidor valida a su vez Finished del cliente. Se intercambian
+  **22.000 bytes opacos**, en multiples records, con lecturas de 3000 bytes y
+  respuesta de 7000 bytes por record; se comprueba eco exacto, ausencia del
+  prefijo plano en ciphertext y close_notify. No son paquetes RTMP ni video.
+- Rechazos reales en TCP: sin raices, otra CA valida no confiable, hostname
+  incorrecto, CertificateVerify alterado y Finished alterado. Un tag AEAD de
+  aplicacion corrupto devuelve error y no cambia el buffer de salida; no se
+  acepta plaintext de ese record. Se unen todos los threads al terminar.
+- La primera ejecucion descubre un fallo del **firmador de pruebas** P-256:
+  comparaba arrays de limbs little-endian lexicograficamente, no numericamente.
+  Se reutiliza compare, ya usado correctamente por el verificador de produccion,
+  para limites de clave/nonce y reduccion r. El nonce de fixture conserva
+  aleatoriedad y usa un limb bajo maximal, reproduciendo de forma determinista
+  el caso que antes abortaba. No se relajan assertions ni el verificador TLS.
+- Cuatro regresiones nuevas, con varias sesiones independientes y dos rondas
+  focalizadas consecutivas PASS. README/HANDOFF describen el alcance. No cambia
+  la UI ni se genera/abre ninguna captura; no se abre .ok.
+
+| Estado | Evidencia |
+|---|---|
+| Hecho y probado | `verify` PASS: **699 Rust pasan, 0 fallan, 14 ignoradas**; fmt/Clippy/self-test PASS; Blood **11 compartidas** (incluye cache), check/test/lint PASS |
+| Hecho y probado | `matrix` **4/4**, check y Clippy estricto; no enlace/runtime cruzado |
+| Hecho y probado | **4 contratos TLS loopback**: sesion confiable, rechazos de CA/hostname, firma/Finished y AEAD; sockets reales, confianza privada del test |
+| Hecho sin probar | Sink RtmpsSink con A/V sobre este servidor, interoperabilidad TLS con otro servidor, ingesta de proveedores, captura/encoder/decodificacion y ventanas nativas |
+| Pendiente | Compartir el fixture en pruebas de RtmpsSink con confianza aislada y A/V positivo; ACK/reconexion sostenida, EMITIR, paridad UI y release/soak |
+
+| Plataforma / arquitectura | Compilado/check | Probado | Sin probar |
+|---|---|---|---|
+| Linux x64 | Debug/Blood real, check/Clippy | TLS TCP local con CA explicita, records y casos de rechazo | RTMPS A/V completo, proveedores, UI nativa y release |
+| Linux ARM64 | Check/Clippy; runtime Blood omitido | No | Enlace/runtime nativo |
+| Windows x64 | Check/Clippy; DLL Blood omitida | No | Enlace/DLL/runtime/socket/TLS nativos |
+| Windows ARM64 | Check/Clippy; DLL Blood omitida | No | Enlace/DLL/runtime/socket/TLS nativos |
+
+`cargo run -p xtask -- loc`: Rust **71.080**, Blood **509**, Assembly **0**;
+Blood **0,711003 %**, excluyendo pruebas/generados/terceros segun el contador
+lexico, no certificacion AST. **50 % sigue incumplido**; el fixture no se cuenta
+como migracion productiva a Blood ni se infla el codigo para mejorar la cuota.
+
+No hay nuevas mediciones release/memoria, afirmacion de dual 1080p30 estable o
+ausencia de fugas. Sin push, plataformas reales, tokens/claves de usuario,
+instalaciones ni cambios de confianza del sistema. EMITIR sigue deshabilitado.
+Siguiente: integrar este servidor TLS de pruebas con RtmpsSink y fixtures A/V,
+sin bypass de certificados; despues flujo completo local, nodos y release.

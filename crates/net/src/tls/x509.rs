@@ -656,7 +656,7 @@ fn dns_name_matches(pattern: &str, hostname: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::p256::{p256_public_key_for_test, sign_p256_sha256_for_test};
     use super::*;
 
@@ -771,14 +771,45 @@ mod tests {
             subject_public_key,
             extensions,
         ]);
-        let raw_signature = sign_p256_sha256_for_test(&tbs, spec.signing_key, spec.nonce);
-        let signature = sequence(&[
-            positive_der_integer(&raw_signature[..32]),
-            positive_der_integer(&raw_signature[32..]),
-        ]);
+        let signature = sign_der_for_test(&tbs, spec.signing_key, spec.nonce);
         let mut signature_bits = vec![0];
         signature_bits.extend_from_slice(&signature);
         sequence(&[tbs, signature_algorithm(), element(3, &signature_bits)])
+    }
+
+    pub(crate) fn sign_der_for_test(message: &[u8], key: &[u8; 32], nonce: &[u8; 32]) -> Vec<u8> {
+        let raw = sign_p256_sha256_for_test(message, key, nonce);
+        sequence(&[
+            positive_der_integer(&raw[..32]),
+            positive_der_integer(&raw[32..]),
+        ])
+    }
+
+    pub(crate) struct LoopbackIdentity {
+        pub(crate) chain: Vec<Vec<u8>>,
+        pub(crate) root: Vec<u8>,
+        pub(crate) signing_key: [u8; 32],
+    }
+
+    pub(crate) fn loopback_identity(root_byte: u8) -> LoopbackIdentity {
+        let root_key = [root_byte; 32];
+        let signing_key = [33; 32];
+        let root_public = p256_public_key_for_test(&root_key);
+        let leaf_public = p256_public_key_for_test(&signing_key);
+        let mut root_spec = CertSpec::new(&root_public, &root_key, &[101; 32]);
+        root_spec.ca = true;
+        root_spec.path_length = Some(0);
+        root_spec.dns_name = None;
+        root_spec.eku_oid = None;
+        let root = certificate(root_spec);
+        let mut leaf_spec = CertSpec::new(&leaf_public, &root_key, &[103; 32]);
+        leaf_spec.dns_name = Some("localhost");
+        let leaf = certificate(leaf_spec);
+        LoopbackIdentity {
+            chain: vec![leaf, root.clone()],
+            root,
+            signing_key,
+        }
     }
 
     fn test_path() -> (Vec<u8>, Vec<u8>, Vec<u8>, [u8; 65]) {
