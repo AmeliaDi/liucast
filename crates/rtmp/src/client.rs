@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use liucast_encoding::ByteWriter;
@@ -5,14 +6,14 @@ use liucast_net::{SystemTls, TcpTransport, TlsTransport, Transport};
 
 use crate::amf::{decode_amf, encode_amf, AmfValue};
 use crate::chunk::{
-    self, RtmpChunkDecoder, RtmpChunkWriter, RtmpMessage, MSG_AUDIO, MSG_COMMAND_AMF0,
-    MSG_SET_CHUNK_SIZE, MSG_USER_CONTROL, MSG_VIDEO,
+    self, RtmpChunkDecoder, RtmpMessage, MSG_AUDIO, MSG_COMMAND_AMF0, MSG_SET_CHUNK_SIZE,
+    MSG_USER_CONTROL, MSG_VIDEO, MSG_WINDOW_ACKNOWLEDGEMENT_SIZE,
 };
+use crate::control::ControlTransport;
 use crate::url::{RtmpError, RtmpUrl};
 
 pub struct RtmpClient<T: Transport> {
-    transport: T,
-    writer: RtmpChunkWriter,
+    transport: ControlTransport<T>,
     decoder: RtmpChunkDecoder,
     url: RtmpUrl,
     stream_id: u32,
@@ -67,8 +68,7 @@ impl RtmpClient<TlsTransport> {
 impl<T: Transport> RtmpClient<T> {
     pub fn new(url: RtmpUrl, transport: T) -> Self {
         Self {
-            transport,
-            writer: RtmpChunkWriter::new(128),
+            transport: ControlTransport::new(transport),
             decoder: RtmpChunkDecoder::new(),
             url,
             stream_id: 0,
@@ -83,6 +83,8 @@ impl<T: Transport> RtmpClient<T> {
     pub fn handshake(&mut self) -> Result<(), RtmpError> {
         self.connected = false;
         self.stream_id = 0;
+        self.transport.reset();
+        self.decoder = RtmpChunkDecoder::new();
         let mut c1 = vec![0_u8; 1536];
         c1[0..4].copy_from_slice(&0_u32.to_be_bytes());
         c1[4..8].copy_from_slice(&0_u32.to_be_bytes());
@@ -101,6 +103,8 @@ impl<T: Transport> RtmpClient<T> {
         }
         self.transport.write_all(&s1)?;
         self.transport.flush()?;
+        // ACK counts RTMP chunks, excluding handshake bytes and TLS framing.
+        self.transport.reset();
         Ok(())
     }
 
@@ -264,7 +268,7 @@ impl<T: Transport> RtmpClient<T> {
                 payload: payload.into_vec(),
             },
         )?;
-        self.writer.set_chunk_size(size);
+        self.transport.set_chunk_size(size);
         Ok(())
     }
 
@@ -300,10 +304,24 @@ impl<T: Transport> RtmpClient<T> {
 
     pub fn read_message(&mut self) -> Result<RtmpMessage, RtmpError> {
         let message = self.decoder.read_message(&mut self.transport)?;
-        if message.type_id == MSG_USER_CONTROL
-            && message.payload.len() == 6
-            && message.payload[..2] == 6_u16.to_be_bytes()
+        if message.type_id == MSG_WINDOW_ACKNOWLEDGEMENT_SIZE {
+            if message.stream_id != 0 {
+                return Err(RtmpError::Protocol("invalid acknowledgement window stream"));
+            }
+            let bytes: [u8; 4] = message
+                .payload
+                .as_slice()
+                .try_into()
+                .map_err(|_| RtmpError::Protocol("invalid acknowledgement window length"))?;
+            let window = NonZeroU32::new(u32::from_be_bytes(bytes))
+                .ok_or(RtmpError::Protocol("invalid acknowledgement window size"))?;
+            self.transport.set_ack_window(window)?;
+        }
+        if message.type_id == MSG_USER_CONTROL && message.payload.starts_with(&6_u16.to_be_bytes())
         {
+            if message.stream_id != 0 || message.payload.len() != 6 {
+                return Err(RtmpError::Protocol("invalid ping request"));
+            }
             let mut payload = message.payload.clone();
             payload[..2].copy_from_slice(&7_u16.to_be_bytes());
             self.send_message(
@@ -320,7 +338,7 @@ impl<T: Transport> RtmpClient<T> {
     }
 
     pub fn into_inner(self) -> T {
-        self.transport
+        self.transport.into_inner()
     }
 
     fn send_message(
@@ -328,10 +346,7 @@ impl<T: Transport> RtmpClient<T> {
         chunk_stream_id: u32,
         message: &RtmpMessage,
     ) -> Result<(), RtmpError> {
-        let bytes = self.writer.encode_message(chunk_stream_id, message)?;
-        self.transport.write_all(&bytes)?;
-        self.transport.flush()?;
-        Ok(())
+        self.transport.send_message(chunk_stream_id, message)
     }
 }
 
@@ -353,6 +368,7 @@ fn fill_pseudo_random(buffer: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunk::RtmpChunkWriter;
     use liucast_net::MemoryTransport;
 
     struct ScriptedTransport {
@@ -575,6 +591,49 @@ mod tests {
         assert_eq!(pong.type_id, MSG_USER_CONTROL);
         assert_eq!(pong.stream_id, 0);
         assert_eq!(pong.payload, [0, 7, 0, 0, 0, 123]);
+    }
+
+    #[test]
+    fn malformed_ack_windows_and_ping_requests_fail_without_payload_echo() {
+        for (type_id, stream_id, payload) in [
+            (MSG_WINDOW_ACKNOWLEDGEMENT_SIZE, 0, vec![]),
+            (MSG_WINDOW_ACKNOWLEDGEMENT_SIZE, 0, vec![1; 3]),
+            (MSG_WINDOW_ACKNOWLEDGEMENT_SIZE, 0, vec![1; 5]),
+            (MSG_WINDOW_ACKNOWLEDGEMENT_SIZE, 0, vec![0; 4]),
+            (
+                MSG_WINDOW_ACKNOWLEDGEMENT_SIZE,
+                1,
+                16_u32.to_be_bytes().to_vec(),
+            ),
+            (
+                MSG_WINDOW_ACKNOWLEDGEMENT_SIZE,
+                0,
+                b"fixture-key-local".to_vec(),
+            ),
+            (MSG_USER_CONTROL, 0, vec![0, 6]),
+            (MSG_USER_CONTROL, 0, vec![0, 6, 1, 2, 3, 4, 5]),
+            (MSG_USER_CONTROL, 1, vec![0, 6, 1, 2, 3, 4]),
+        ] {
+            let bytes = RtmpChunkWriter::new(128)
+                .encode_message(
+                    2,
+                    &RtmpMessage {
+                        type_id,
+                        stream_id,
+                        timestamp: 0,
+                        payload,
+                    },
+                )
+                .unwrap();
+            let mut client = RtmpClient::new(
+                RtmpUrl::parse("rtmp://localhost/live", "fixture-key-local").unwrap(),
+                MemoryTransport::new(bytes),
+            );
+            let error = client.read_message().unwrap_err();
+            assert!(matches!(error, RtmpError::Protocol(_)));
+            assert!(!error.to_string().contains("fixture-key-local"));
+            assert!(client.into_inner().written().is_empty());
+        }
     }
 
     #[test]

@@ -6,9 +6,10 @@ use liucast_encoding::ByteWriter;
 use liucast_net::tls::test_support::{accept_tls, loopback_identity, Fault, LoopbackTlsConnector};
 use liucast_net::{NetError, TlsConnector, Transport};
 use liucast_rtmp::amf::{decode_amf, encode_amf};
+use liucast_rtmp::chunk::{MSG_ACKNOWLEDGEMENT, MSG_USER_CONTROL, MSG_WINDOW_ACKNOWLEDGEMENT_SIZE};
 use liucast_rtmp::{
     AmfValue, RtmpChunkDecoder, RtmpChunkWriter, RtmpMessage, MSG_AUDIO, MSG_COMMAND_AMF0,
-    MSG_SET_CHUNK_SIZE, MSG_VIDEO,
+    MSG_DATA_AMF0, MSG_SET_CHUNK_SIZE, MSG_VIDEO,
 };
 use liucast_stream::PacketSink;
 use liucast_transport::{RtmpSink, RtmpSinkConfig, RtmpsSink};
@@ -91,7 +92,74 @@ fn read_exact<T: Transport>(transport: &mut T, mut buffer: &mut [u8]) {
     }
 }
 
-fn ingest<T: Transport>(transport: &mut T, reject_publish: bool) -> Vec<RtmpMessage> {
+fn control_message(type_id: u8, payload: Vec<u8>) -> Vec<u8> {
+    RtmpChunkWriter::new(128)
+        .encode_message(
+            2,
+            &RtmpMessage {
+                type_id,
+                stream_id: 0,
+                timestamp: 0,
+                payload,
+            },
+        )
+        .unwrap()
+}
+
+fn assert_ack<T: Transport>(transport: &mut T, decoder: &mut RtmpChunkDecoder, sequence: u32) {
+    let message = decoder.read_message(transport).unwrap();
+    assert_eq!(message.type_id, MSG_ACKNOWLEDGEMENT);
+    assert_eq!(message.stream_id, 0);
+    assert_eq!(message.timestamp, 0);
+    assert_eq!(
+        message.payload,
+        sequence.to_be_bytes(),
+        "ACK must count chunk headers and payload, not TLS or handshake bytes"
+    );
+}
+
+fn exchange_controls<T: Transport>(transport: &mut T, decoder: &mut RtmpChunkDecoder) {
+    transport
+        .write_all(&control_message(
+            MSG_WINDOW_ACKNOWLEDGEMENT_SIZE,
+            16_u32.to_be_bytes().to_vec(),
+        ))
+        .unwrap();
+    assert_ack(transport, decoder, 16);
+    let mut payload = ByteWriter::new();
+    encode_amf(&[AmfValue::String("x".repeat(303))], &mut payload).unwrap();
+    let bytes = control_message(MSG_DATA_AMF0, payload.into_vec());
+    assert_eq!(bytes.len(), 320);
+    let mut sequence = 16;
+    // Do not send the rest of this message until each 16-byte window is ACKed.
+    for chunk in bytes.chunks(16) {
+        transport.write_all(chunk).unwrap();
+        sequence += chunk.len() as u32;
+        assert_ack(transport, decoder, sequence);
+    }
+    assert_eq!(sequence, 336);
+    transport
+        .write_all(&control_message(MSG_USER_CONTROL, vec![0, 6, 0, 0, 0, 123]))
+        .unwrap();
+    assert_ack(transport, decoder, 354);
+    let pong = decoder.read_message(transport).unwrap();
+    assert_eq!(pong.type_id, MSG_USER_CONTROL);
+    assert_eq!(pong.stream_id, 0);
+    assert_eq!(pong.payload, [0, 7, 0, 0, 0, 123]);
+    transport
+        .write_all(&control_message(
+            MSG_WINDOW_ACKNOWLEDGEMENT_SIZE,
+            32768_u32.to_be_bytes().to_vec(),
+        ))
+        .unwrap();
+    assert_ack(transport, decoder, 370);
+}
+
+fn ingest<T: Transport>(
+    transport: &mut T,
+    reject_publish: bool,
+    controls: bool,
+) -> Vec<RtmpMessage> {
     let mut c0c1 = [0; 1537];
     read_exact(transport, &mut c0c1);
     assert_eq!(c0c1[0], 3);
@@ -111,6 +179,9 @@ fn ingest<T: Transport>(transport: &mut T, reject_publish: bool) -> Vec<RtmpMess
     assert_eq!(values[1], AmfValue::Number(1.0));
     assert_eq!(connect.stream_id, 0);
     assert_eq!(values[2].get("app"), Some(&AmfValue::String("live".into())));
+    if controls {
+        exchange_controls(transport, &mut decoder);
+    }
     respond(
         transport,
         0,
@@ -252,7 +323,8 @@ fn assert_av(received: &[RtmpMessage], config: &RtmpSinkConfig) {
 fn loopback_ingest_receives_negotiated_h264_aac_headers_and_packets() {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = listener.local_addr().unwrap();
-    let server = thread::spawn(move || ingest(&mut ServerTransport(accept_local(listener)), false));
+    let server =
+        thread::spawn(move || ingest(&mut ServerTransport(accept_local(listener)), false, false));
     let (config, video_packet, audio_packet) = av_fixture(format!("rtmp://{address}/live"));
     let expected_config = config.clone();
     let result = (|| -> Result<u64, String> {
@@ -269,15 +341,14 @@ fn loopback_ingest_receives_negotiated_h264_aac_headers_and_packets() {
     assert_av(&received, &expected_config);
 }
 
-#[test]
-fn trusted_rtmps_ingest_receives_h264_aac_over_authenticated_tls() {
+fn trusted_rtmps_ingest(controls: bool) {
     let identity = loopback_identity(11);
     let roots = vec![identity.root.clone()];
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut transport = accept_tls(listener, identity, Fault::None).unwrap();
-        let received = ingest(&mut transport, false);
+        let received = ingest(&mut transport, false, controls);
         transport.assert_encrypted(b"fixture-local-only");
         received
     });
@@ -293,6 +364,16 @@ fn trusted_rtmps_ingest_receives_h264_aac_over_authenticated_tls() {
     let received = server.join().expect("trusted TLS ingest thread");
     result.expect("authenticated RTMPS sends fixture packets");
     assert_av(&received, &config);
+}
+
+#[test]
+fn trusted_rtmps_ingest_receives_h264_aac_over_authenticated_tls() {
+    trusted_rtmps_ingest(false);
+}
+
+#[test]
+fn rtmps_ingest_waits_for_mid_message_ack_and_pong_before_accepting_publish() {
+    trusted_rtmps_ingest(true);
 }
 
 #[test]
@@ -326,7 +407,7 @@ fn rtmps_publish_rejection_sends_no_av_headers_or_packets() {
     let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut transport = accept_tls(listener, identity, Fault::None).unwrap();
-        let received = ingest(&mut transport, true);
+        let received = ingest(&mut transport, true, false);
         transport.assert_encrypted(b"fixture-local-only");
         received
     });

@@ -113,8 +113,11 @@ Cambios por versión en [`CHANGELOG.md`](CHANGELOG.md).
   El `RtmpsSink` real tambien entrega esas cabeceras y paquetes sobre TLS 1.3
   autenticado contra el servidor Rust local con CA aislada. CA no confiable y
   HTTP plano se rechazan antes de RTMP/clave; publish rechazado no envia medios.
+  Ventanas ACK y PING se atienden durante las lecturas: el servidor TLS local
+  espera ACK por cada 16 bytes de un mensaje incompleto antes de aceptar publish.
+  Se prueban secuencias modulo 2^32, reset y rechazos de controles invalidos.
   Esto no prueba captura/encoder/decodificacion, proveedores ni flujo sostenido.
-  EMITIR sigue bloqueado (PROGRESO, seccion 24).
+  EMITIR sigue bloqueado (PROGRESO, secciones 24 y 25).
 - **OAuth:** Authorization Code + PKCE S256, SHA-256 interno, `state`, receptor
   loopback y exchange/refresh por HTTP. Los tokens se guardan mediante
   `SecretStore` en el llavero del sistema.
@@ -253,8 +256,8 @@ y rutas con `.ok`; errores de lectura/parseo aparecen en el editor. La validaci�
 no congela el archivo: el pipeline lo vuelve a leer y puede fallar si cambia.
 Comparación A/B sigue deshabilitada porque el pipeline no la implementa.
 EMITIR queda bloqueado hasta conectar los paquetes reales de la UI al transporte
-y probar control/ACK, reconexion y flujo local sostenido; la ingesta RTMPS de
-fixtures ya pasa. Stream keys,
+y probar polling seguro durante publicacion, reconexion y flujo local sostenido;
+la ingesta RTMPS de fixtures y ACK/PING en negociacion ya pasan. Stream keys,
 escala independiente y búsqueda textual siguen
 sin conectarse: no hay logins simulados ni entrada de secretos. Sus controles
 muestran `[--]` o explican la indisponibilidad al pulsarlos.

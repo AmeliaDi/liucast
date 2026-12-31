@@ -11,6 +11,7 @@ pub const MAX_PEER_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 pub const MSG_SET_CHUNK_SIZE: u8 = 1;
 pub const MSG_ACKNOWLEDGEMENT: u8 = 3;
 pub const MSG_USER_CONTROL: u8 = 4;
+pub const MSG_WINDOW_ACKNOWLEDGEMENT_SIZE: u8 = 5;
 pub const MSG_AUDIO: u8 = 8;
 pub const MSG_VIDEO: u8 = 9;
 pub const MSG_DATA_AMF0: u8 = 18;

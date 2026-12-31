@@ -1436,3 +1436,56 @@ La UI no cambia en este incremento: no se generan ni abren capturas. Sin .ok,
 push, emision externa, secretos reales, instalaciones ni confianza productiva nueva.
 EMITIR sigue deshabilitado. Siguiente: flujo local sostenido/control/ACK y puente
 UI antes de activar emision, despues paridad y optimizacion medida.
+
+## 25. Ventanas ACK y control durante lecturas RTMP/RTMPS
+
+- Se separa el transporte de control RTMP en un modulo pequeno: conserva el
+  writer y contabiliza bytes recibidos con u64, sin copiar el motor de red ni
+  agregar dependencias. ACK usa secuencia big-endian modulo 2^32, stream 0 y
+  chunk stream 2, con el mismo tamano de chunk que el resto de mensajes.
+- La contabilizacion incluye headers, continuaciones y payload RTMP; excluye
+  handshake y framing/ciphertext TLS. Handshake reinicia decoder, writer,
+  ventana y contadores para no arrastrar el estado de una conexion anterior.
+- Window Acknowledgement Size exige stream 0, cuatro bytes y valor no cero.
+  PingRequest exige stream 0 y seis bytes; PingResponse conserva el timestamp
+  recibido. Los errores son estaticos/sanitizados, sin eco del payload o clave.
+- El ACK se envia al alcanzar la ventana **dentro de Transport::read**, incluso
+  antes de completar un mensaje: esperar al final puede bloquear al peer que
+  no manda mas bytes hasta recibir confirmacion. Se hace flush y solo se marca
+  acknowledged despues de escribir correctamente. El fallo de escritura se
+  propaga; no hay fallback plano ni falsa confirmacion.
+- El servidor TLS real anuncia ventana 16 y espera ACK 16; envia un mensaje
+  AMF0 de 320 bytes en **20 fragmentos de 16**, esperando cada ACK antes de
+  continuar. Las secuencias exactas terminan en 336; PING exige ACK 354 y PONG
+  con timestamp 123. Al ampliar la ventana se verifica ACK 370 bajo la anterior.
+  Solo entonces acepta connect/createStream/publish y los mismos cuatro
+  headers/paquetes H.264/AAC. Todos los asserts previos se conservan.
+- Cuatro regresiones nuevas: wrap u32/reset, escritura ACK fallida, controles
+  malformados sin eco, y negociacion RTMPS que espera ACK a mitad del mensaje.
+  El ultimo contrato pasa en dos rondas finales consecutivas, ademas del suite.
+
+| Estado | Evidencia |
+|---|---|
+| Hecho y probado | `verify` PASS en el worktree: **711 Rust pasan, 0 fallan, 14 ignoradas**; fmt/Clippy/self-test PASS; Blood check/test/lint PASS, **21 compartidas** con cache |
+| Hecho y probado | `matrix` **4/4**, check y Clippy estricto, no enlace/runtime cruzado |
+| Hecho y probado | **26 tests RTMP**, **10 unitarios transport** y **7 contratos loopback transport**; control ACK/PING sobre TLS autenticado |
+| Hecho sin probar | Interoperabilidad con otro ingest, captura/encoder/decodificacion, proveedores, ventanas nativas y rendimiento del nuevo control |
+| Pendiente | Polling incremental/timeout seguro durante publicacion, Peer Bandwidth/backpressure, reconexion sostenida, puente UI, paridad de nodos/transiciones y release/soak |
+
+`cargo run -p xtask -- loc` en el worktree verificado: Rust **71.280**, Blood
+**559**, Assembly **0**, Blood **0,778129 %**. **50 % sigue incumplido**;
+conteo lexico sin pruebas/generados/terceros, no certificacion AST. El incremento
+de Blood procede de cambios adicionales ajenos a este paso, preservados fuera
+del commit de control. Cifras y QA reflejan el worktree combinado.
+
+ACK/PING solo progresan cuando se lee: RtmpsSink aun no drena controles en
+publicacion ni mientras esta inactivo. No se agrega polling con timeout porque
+read_exact/decoder no conservan todos los fragmentos RTMP ante un timeout;
+primero requiere un contrato incremental y su regresion. No se declara soporte
+completo de Peer Bandwidth, reconexion ni flujo sostenido. EMITIR sigue bloqueado.
+Linux x64 ejecuta las pruebas; ARM64 Linux y Windows x64/ARM64 solo check/Clippy,
+con runtime Blood no host/DLL Windows omitidos. Sin nuevas mediciones release,
+promesa de dual 1080p30 o ausencia de fugas. No se generan ni abren capturas;
+la UI no se modifica en este incremento. Sin .ok, push, emision externa, secretos
+reales, instalaciones ni cambios de confianza. Siguiente: decoder incremental
+y polling seguro antes del puente UI/transporte y la prueba sostenida local.
