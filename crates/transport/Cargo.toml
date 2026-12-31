@@ -13,6 +13,9 @@ liucast-net = { path = "../net" }
 liucast-rtmp = { path = "../rtmp" }
 liucast-stream = { path = "../stream" }
 
+[dev-dependencies]
+liucast-net = { path = "../net", features = ["test-support"] }
+
 [lib]
 name = "liucast_transport"
 path = "src/lib.rs"

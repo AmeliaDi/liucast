@@ -92,8 +92,10 @@ Cambios por versión en [`CHANGELOG.md`](CHANGELOG.md).
   (compilado en la matriz; sin ejecución nativa Windows).
   Servidor Rust TLS de fixture en loopback: CA aislada, CertificateVerify y
   Finished verificados, eco cifrado de 22.000 bytes y rechazo de confianza,
-  hostname, firma, Finished o tag AEAD incorrectos. Solo compila en pruebas;
-  no modifica raices del sistema ni valida todavia el sink RTMPS completo.
+  hostname, firma, Finished o tag AEAD incorrectos. Compartido por pruebas mediante
+  la feature opt-in `liucast-net/test-support`, nunca habilitada por defecto;
+  no modifica raices del sistema. Las identidades son publicas e inseguras,
+  exclusivas de pruebas. El conector solo admite IP loopback y el puerto previsto.
 - **Multistreaming:** salidas independientes con lienzos 16:9 y 9:16, FPS,
   bitrates, colas acotadas, descarte por salida, workers, reconexión con backoff
   y métricas. Una salida lenta no bloquea a las demás. El video RAW/sintético
@@ -108,8 +110,11 @@ Cambios por versión en [`CHANGELOG.md`](CHANGELOG.md).
   ID asignado por el servidor, chunks AMF0 y FLV con timestamp AVC basado en DTS.
   Prueba TCP loopback recibe cabeceras H.264/AAC y paquetes de fixture, sin claves
   reales. No prueba decodificacion, captura/encoder ni ingesta de proveedor.
-  RTMPS rechaza un servidor HTTP local sin enviar RTMP ni la clave; sigue pendiente
-  la ingesta audiovisual TLS con certificado confiable. EMITIR sigue bloqueado.
+  El `RtmpsSink` real tambien entrega esas cabeceras y paquetes sobre TLS 1.3
+  autenticado contra el servidor Rust local con CA aislada. CA no confiable y
+  HTTP plano se rechazan antes de RTMP/clave; publish rechazado no envia medios.
+  Esto no prueba captura/encoder/decodificacion, proveedores ni flujo sostenido.
+  EMITIR sigue bloqueado (PROGRESO, seccion 24).
 - **OAuth:** Authorization Code + PKCE S256, SHA-256 interno, `state`, receptor
   loopback y exchange/refresh por HTTP. Los tokens se guardan mediante
   `SecretStore` en el llavero del sistema.
@@ -247,7 +252,9 @@ PROGRAM conserva sus parámetros hasta CORTAR. Se rechazan enlaces simbólicos
 y rutas con `.ok`; errores de lectura/parseo aparecen en el editor. La validación
 no congela el archivo: el pipeline lo vuelve a leer y puede fallar si cambia.
 Comparación A/B sigue deshabilitada porque el pipeline no la implementa.
-EMITIR queda bloqueado hasta validar RTMPS audiovisual local. Stream keys,
+EMITIR queda bloqueado hasta conectar los paquetes reales de la UI al transporte
+y probar control/ACK, reconexion y flujo local sostenido; la ingesta RTMPS de
+fixtures ya pasa. Stream keys,
 escala independiente y búsqueda textual siguen
 sin conectarse: no hay logins simulados ni entrada de secretos. Sus controles
 muestran `[--]` o explican la indisponibilidad al pulsarlos.

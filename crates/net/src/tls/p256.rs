@@ -561,7 +561,7 @@ fn split_der_prefix(input: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&input[header..header + length], &input[header + length..]))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn p256_public_key_for_test(private_key: &[u8; 32]) -> [u8; 65] {
     let private = scalar_from_be(private_key).unwrap();
     assert!(compare(private, N) == std::cmp::Ordering::Less);
@@ -585,7 +585,7 @@ pub(crate) fn p256_public_key_for_test(private_key: &[u8; 32]) -> [u8; 65] {
     public_key
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn sign_p256_sha256_for_test(
     message: &[u8],
     private_key: &[u8; 32],

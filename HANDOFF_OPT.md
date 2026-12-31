@@ -76,7 +76,7 @@ WASAPI como `Live` (compilados para x64/ARM64) y WGC como `Detected`.
 | Multistreaming | **Funcional:** dos salidas con lienzos/bitrates/FPS independientes, colas acotadas, descarte, workers, reconexión/backoff y métricas. Test de integración con 16:9 + 9:16 caído + MKV local usando `DropOldest` + resync por keyframe: backoff creciente, 16:9 y MKV reciben los 14 paquetes sin drops, 9:16 reconecta y entrega solo keyframe/resync; MKV válido de 14 bloques. |
 | Doble lienzo | **Funcional:** escalado/recorte/letterbox RGBA de 16:9 a 9:16 con preservación de PTS/DTS. |
 | RTMP | **Contrato TCP loopback probado:** handshake simple v3 completo, connect/createStream/publish confirmados, ID asignado, chunks/AMF0 y cabeceras/paquetes de fixture H.264/AAC, con timestamp AVC DTS. No valida captura/encoder/decodificacion ni ingesta de proveedor. Ver PROGRESO, seccion 22. |
-| RTMPS | **Live en Linux:** `SystemTls` TLS 1.3 fail-closed en `RtmpClient::connect_tls` y `RtmpsSink`; handshake real sin credenciales contra `id.twitch.tv:443` y `oauth2.googleapis.com:443` PASS. Servidor TLS Rust local de fixture con confianza aislada probado (PROGRESO 23); aun sin integrar el sink RTMPS ni ingest completo. |
+| RTMPS | **Live en Linux, contrato local probado:** `SystemTls` TLS 1.3 fail-closed en `RtmpClient::connect_tls` y `RtmpsSink`; handshake real sin credenciales contra `id.twitch.tv:443` y `oauth2.googleapis.com:443` PASS historico. `RtmpsSink` real ingiere cabeceras/paquetes H.264/AAC de fixture sobre TLS autenticado con CA aislada; rechazos de CA y publish probados. Helpers solo con cfg(test)/feature opt-in test-support, sin cambiar confianza productiva. No prueba captura/encoder/decodificacion, proveedores ni flujo sostenido; EMITIR sigue bloqueado. Ver PROGRESO 24. |
 | TLS mínimo | **Live en Linux y compilado en Windows x64/ARM64:** TLS 1.3, X25519, AES-128-GCM-SHA256, SHA-256/HMAC/HKDF, X.509 v3, raíces del sistema (`crypt32` `ROOT` en Windows; archivos Linux), SAN/hostname, fechas, BasicConstraints/pathlen, KeyUsage, EKU y firmas P-256/RSA-SHA256. Fallo cerrado sin texto plano. |
 | OAuth | **Live en Linux:** PKCE/state/loopback, `SystemOAuthClient` exchange/refresh sobre HTTPS verificado, `auth-token` guarda en llavero. No se ejecutó con credenciales reales. HTTP local limitado a loopback. |
 | `hw-probe` | **Funcional:** GPU por PCI, VRAM/PCIe, estados de backend, caché y recomendación. Un `OutputProfile` pasa a `Verified` solo tras un encode real de 3 frames con dimensiones/códec/bitrate/fps/keyframe del perfil y NAL SPS/PPS/IDR/P válidos; si falla queda `ProbeFailed`; si no hay backend live queda `Unverified`. En el host ambos perfiles quedaron `Verified`. |
@@ -501,10 +501,12 @@ reproducibles de la sección 3.
 4. **Secretos y zeroización.** Tokens y claves siguen como `String`/`[u8]`
    ordinarios en memoria; se ocultan en `Debug` y se guardan en llavero, pero no
    hay `mlock`/zeroización. `auth-token` no imprime tokens, solo metadatos.
-5. **RTMPS no se probó contra un ingest.** El cliente escribe handshake, connect
-   y publish sobre TLS y el handshake real de dos endpoints públicos pasa; falta
-   un publish real con credenciales. RTMP/SRT/WHIP no transportan medios reales
-   validados extremo a extremo.
+5. **RTMPS solo se probo contra ingest local de fixture.** `RtmpsSink` completa
+   handshake/connect/publish y envia H.264/AAC de prueba sobre TLS autenticado
+   con CA aislada (PROGRESO 24); el handshake de dos endpoints publicos pasa
+   historicamente. Falta captura/encoder/decodificacion, puente UI, ACK/reconexion
+   sostenida y proveedores. SRT/WHIP no transportan medios reales validados
+   extremo a extremo. Nunca habilitar `test-support` para produccion.
 6. **Captura nativa Linux parcial; Windows sin sesión nativa.** `WaylandPortal`
    + PipeWire y `Alsa` funcionan en el host; `PipeWire` directo requiere un nodo
    explícito y `DrmKms` es un fallback limitado a framebuffer primario lineal

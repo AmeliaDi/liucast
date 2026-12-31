@@ -33,5 +33,9 @@ mod trust;
 mod x25519;
 mod x509;
 
+#[cfg(any(test, feature = "test-support"))]
+#[path = "../../tests/support/tls_server.rs"]
+pub mod test_support;
+
 pub use client::{SystemTls, TlsTransport};
 pub(crate) use random::fill_random;

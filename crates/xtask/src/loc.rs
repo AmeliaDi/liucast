@@ -62,6 +62,7 @@ fn count(source: &str) -> usize {
     for line in source.split_inclusive('\n') {
         let text = line.trim_start();
         if text.starts_with("#[cfg(test)]")
+            || text.starts_with("#[cfg(any(test, feature = \"test-support\"))]")
             || text.starts_with("#[test]")
             || text.starts_with("test \"")
         {
@@ -190,6 +191,7 @@ mod tests {
     #[test]
     fn test_only_import_does_not_hide_production_function() {
         assert_eq!(count("#[cfg(test)]\nuse test_util;\nfn live() {}\n"), 1);
+        assert_eq!(count("#[cfg(any(test, feature = \"test-support\"))]\npub fn fixture() {}\nfn live() {}\n"), 1);
         assert_eq!(
             count("namespace x\ntest \"a\" {\n assert true\n}\npub fn live() {}\n"),
             2

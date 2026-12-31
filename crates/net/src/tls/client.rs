@@ -108,7 +108,7 @@ pub struct TlsTransport {
 mod loopback_tests;
 
 impl TlsTransport {
-    fn handshake(
+    pub(super) fn handshake(
         transport: Box<dyn Transport + Send>,
         host: &str,
         roots: &[Vec<u8>],

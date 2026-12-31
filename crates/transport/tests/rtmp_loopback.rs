@@ -3,7 +3,8 @@ use liucast_codec::{
     VideoCodec, VideoParameters,
 };
 use liucast_encoding::ByteWriter;
-use liucast_net::{NetError, Transport};
+use liucast_net::tls::test_support::{accept_tls, loopback_identity, Fault, LoopbackTlsConnector};
+use liucast_net::{NetError, TlsConnector, Transport};
 use liucast_rtmp::amf::{decode_amf, encode_amf};
 use liucast_rtmp::{
     AmfValue, RtmpChunkDecoder, RtmpChunkWriter, RtmpMessage, MSG_AUDIO, MSG_COMMAND_AMF0,
@@ -65,7 +66,7 @@ fn accept_local(listener: TcpListener) -> TcpStream {
     }
 }
 
-fn respond(transport: &mut ServerTransport, stream_id: u32, values: &[AmfValue]) {
+fn respond<T: Transport>(transport: &mut T, stream_id: u32, values: &[AmfValue]) {
     let mut payload = ByteWriter::new();
     encode_amf(values, &mut payload).unwrap();
     let bytes = RtmpChunkWriter::new(128)
@@ -82,30 +83,36 @@ fn respond(transport: &mut ServerTransport, stream_id: u32, values: &[AmfValue])
     transport.write_all(&bytes).unwrap();
 }
 
-fn ingest(listener: TcpListener) -> Vec<RtmpMessage> {
-    let mut socket = accept_local(listener);
+fn read_exact<T: Transport>(transport: &mut T, mut buffer: &mut [u8]) {
+    while !buffer.is_empty() {
+        let count = transport.read(buffer).unwrap();
+        assert!(count > 0, "local ingest closed before message completion");
+        buffer = &mut buffer[count..];
+    }
+}
+
+fn ingest<T: Transport>(transport: &mut T, reject_publish: bool) -> Vec<RtmpMessage> {
     let mut c0c1 = [0; 1537];
-    socket.read_exact(&mut c0c1).unwrap();
+    read_exact(transport, &mut c0c1);
     assert_eq!(c0c1[0], 3);
     let mut s1 = [0; 1536];
     s1[0..4].copy_from_slice(&7_u32.to_be_bytes());
     s1[8..].fill(0x45);
-    socket.write_all(&[3]).unwrap();
-    socket.write_all(&s1).unwrap();
-    socket.write_all(&c0c1[1..]).unwrap();
+    transport.write_all(&[3]).unwrap();
+    transport.write_all(&s1).unwrap();
+    transport.write_all(&c0c1[1..]).unwrap();
     let mut c2 = [0; 1536];
-    socket.read_exact(&mut c2).unwrap();
+    read_exact(transport, &mut c2);
     assert!(c2 == s1, "C2 must echo the complete S1, excluding S0");
-    let mut transport = ServerTransport(socket);
     let mut decoder = RtmpChunkDecoder::new();
-    let connect = decoder.read_message(&mut transport).unwrap();
+    let connect = decoder.read_message(transport).unwrap();
     let values = decode_amf(&connect.payload).unwrap();
     assert_eq!(values[0], AmfValue::String("connect".into()));
     assert_eq!(values[1], AmfValue::Number(1.0));
     assert_eq!(connect.stream_id, 0);
     assert_eq!(values[2].get("app"), Some(&AmfValue::String("live".into())));
     respond(
-        &mut transport,
+        transport,
         0,
         &[
             AmfValue::String("_result".into()),
@@ -117,7 +124,7 @@ fn ingest(listener: TcpListener) -> Vec<RtmpMessage> {
             )]),
         ],
     );
-    let create = decoder.read_message(&mut transport).unwrap();
+    let create = decoder.read_message(transport).unwrap();
     assert_eq!(
         decode_amf(&create.payload).unwrap(),
         vec![
@@ -128,7 +135,7 @@ fn ingest(listener: TcpListener) -> Vec<RtmpMessage> {
     );
     assert_eq!(create.stream_id, 0);
     respond(
-        &mut transport,
+        transport,
         0,
         &[
             AmfValue::String("_result".into()),
@@ -137,7 +144,7 @@ fn ingest(listener: TcpListener) -> Vec<RtmpMessage> {
             AmfValue::Number(7.0),
         ],
     );
-    let publish = decoder.read_message(&mut transport).unwrap();
+    let publish = decoder.read_message(transport).unwrap();
     assert_eq!(publish.stream_id, 7);
     assert_eq!(
         decode_amf(&publish.payload).unwrap(),
@@ -150,34 +157,48 @@ fn ingest(listener: TcpListener) -> Vec<RtmpMessage> {
         ]
     );
     respond(
-        &mut transport,
+        transport,
         7,
         &[
             AmfValue::String("onStatus".into()),
             AmfValue::Number(0.0),
             AmfValue::Null,
             AmfValue::Object(vec![
-                ("level".into(), AmfValue::String("status".into())),
+                (
+                    "level".into(),
+                    AmfValue::String(if reject_publish { "error" } else { "status" }.into()),
+                ),
                 (
                     "code".into(),
-                    AmfValue::String("NetStream.Publish.Start".into()),
+                    AmfValue::String(
+                        if reject_publish {
+                            "NetStream.Publish.BadName"
+                        } else {
+                            "NetStream.Publish.Start"
+                        }
+                        .into(),
+                    ),
                 ),
             ]),
         ],
     );
-    let chunk_size = decoder.read_message(&mut transport).unwrap();
+    if reject_publish {
+        assert_eq!(
+            transport.read(&mut [0; 1024]).unwrap(),
+            0,
+            "rejected publish must not send chunk configuration or A/V headers"
+        );
+        return Vec::new();
+    }
+    let chunk_size = decoder.read_message(transport).unwrap();
     assert_eq!(chunk_size.type_id, MSG_SET_CHUNK_SIZE);
     assert_eq!(chunk_size.payload, 4096_u32.to_be_bytes());
     (0..4)
-        .map(|_| decoder.read_message(&mut transport).unwrap())
+        .map(|_| decoder.read_message(transport).unwrap())
         .collect()
 }
 
-#[test]
-fn loopback_ingest_receives_negotiated_h264_aac_headers_and_packets() {
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = thread::spawn(move || ingest(listener));
+fn av_fixture(server_url: String) -> (RtmpSinkConfig, EncodedPacket, EncodedPacket) {
     let video = CodecConfig::video(VideoParameters::new(
         VideoCodec::H264,
         16,
@@ -187,7 +208,7 @@ fn loopback_ingest_receives_negotiated_h264_aac_headers_and_packets() {
     .unwrap();
     let audio = CodecConfig::audio(AudioParameters::new(AudioCodec::AacLc, 48_000, 2)).unwrap();
     let config = RtmpSinkConfig {
-        server_url: format!("rtmp://{address}/live"),
+        server_url,
         stream_key: "fixture-local-only".into(),
         timeout: Duration::from_secs(3),
         video: Some(video.clone()),
@@ -204,17 +225,13 @@ fn loopback_ingest_receives_negotiated_h264_aac_headers_and_packets() {
     let audio_packet =
         EncodedPacket::new(Codec::Audio(AudioCodec::AacLc), 21, vec![0x21, 0x10, 0x04])
             .with_format(BitstreamFormat::AacRaw);
-    let result = (|| -> Result<u64, String> {
-        let mut sink = RtmpSink::connect(config).map_err(|error| error.to_string())?;
-        sink.send(&video_packet).map_err(|error| error.message)?;
-        sink.send(&audio_packet).map_err(|error| error.message)?;
-        Ok(sink.bytes_sent())
-    })();
-    let received = server.join().expect("local ingest thread");
-    assert_eq!(
-        result.unwrap(),
-        (video_packet.data.len() + audio_packet.data.len()) as u64
-    );
+    (config, video_packet, audio_packet)
+}
+
+fn assert_av(received: &[RtmpMessage], config: &RtmpSinkConfig) {
+    let video = config.video.as_ref().unwrap();
+    let audio = config.audio.as_ref().unwrap();
+    assert_eq!(received.len(), 4);
     assert!(received.iter().all(|message| message.stream_id == 7));
     assert_eq!(received[0].type_id, MSG_VIDEO);
     assert_eq!(&received[0].payload[..5], &[0x17, 0, 0, 0, 0]);
@@ -229,6 +246,115 @@ fn loopback_ingest_receives_negotiated_h264_aac_headers_and_packets() {
     );
     assert_eq!(received[3].timestamp, 21);
     assert_eq!(received[3].payload, vec![0xaf, 1, 0x21, 0x10, 0x04]);
+}
+
+#[test]
+fn loopback_ingest_receives_negotiated_h264_aac_headers_and_packets() {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || ingest(&mut ServerTransport(accept_local(listener)), false));
+    let (config, video_packet, audio_packet) = av_fixture(format!("rtmp://{address}/live"));
+    let expected_config = config.clone();
+    let result = (|| -> Result<u64, String> {
+        let mut sink = RtmpSink::connect(config).map_err(|error| error.to_string())?;
+        sink.send(&video_packet).map_err(|error| error.message)?;
+        sink.send(&audio_packet).map_err(|error| error.message)?;
+        Ok(sink.bytes_sent())
+    })();
+    let received = server.join().expect("local ingest thread");
+    assert_eq!(
+        result.unwrap(),
+        (video_packet.data.len() + audio_packet.data.len()) as u64
+    );
+    assert_av(&received, &expected_config);
+}
+
+#[test]
+fn trusted_rtmps_ingest_receives_h264_aac_over_authenticated_tls() {
+    let identity = loopback_identity(11);
+    let roots = vec![identity.root.clone()];
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut transport = accept_tls(listener, identity, Fault::None).unwrap();
+        let received = ingest(&mut transport, false);
+        transport.assert_encrypted(b"fixture-local-only");
+        received
+    });
+    let (config, video_packet, audio_packet) = av_fixture(format!("rtmps://{address}/live"));
+    let mut sink = RtmpsSink::new(
+        config.clone(),
+        Box::new(LoopbackTlsConnector::new(address.port(), roots)),
+    );
+    let result = sink
+        .send(&video_packet)
+        .and_then(|()| sink.send(&audio_packet));
+    drop(sink);
+    let received = server.join().expect("trusted TLS ingest thread");
+    result.expect("authenticated RTMPS sends fixture packets");
+    assert_av(&received, &config);
+}
+
+#[test]
+fn untrusted_rtmps_ca_rejects_before_rtmp_or_key_disclosure() {
+    let identity = loopback_identity(11);
+    let roots = vec![loopback_identity(12).root];
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || accept_tls(listener, identity, Fault::None));
+    let (config, video_packet, _) = av_fixture(format!("rtmps://{address}/live"));
+    let mut sink = RtmpsSink::new(
+        config,
+        Box::new(LoopbackTlsConnector::new(address.port(), roots)),
+    );
+    let result = sink.send(&video_packet);
+    drop(sink);
+    assert!(
+        server.join().expect("untrusted TLS ingest thread").is_err(),
+        "client must not send Finished or reach RTMP"
+    );
+    let error = result.expect_err("untrusted CA must reject send");
+    assert!(error.message.contains("certificate validation failed"));
+    assert!(!error.message.contains("fixture-local-only"));
+}
+
+#[test]
+fn rtmps_publish_rejection_sends_no_av_headers_or_packets() {
+    let identity = loopback_identity(11);
+    let roots = vec![identity.root.clone()];
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut transport = accept_tls(listener, identity, Fault::None).unwrap();
+        let received = ingest(&mut transport, true);
+        transport.assert_encrypted(b"fixture-local-only");
+        received
+    });
+    let (config, video_packet, _) = av_fixture(format!("rtmps://{address}/live"));
+    let mut sink = RtmpsSink::new(
+        config,
+        Box::new(LoopbackTlsConnector::new(address.port(), roots)),
+    );
+    let result = sink.send(&video_packet);
+    drop(sink);
+    assert!(server
+        .join()
+        .expect("rejected TLS publish thread")
+        .is_empty());
+    let error = result.expect_err("rejected publish must reject send");
+    assert!(error.message.contains("RTMP publication rejected"));
+    assert!(!error.message.contains("fixture-local-only"));
+}
+
+#[test]
+fn fixture_connector_rejects_non_loopback_and_unbound_port_before_connecting() {
+    let connector = LoopbackTlsConnector::new(1, Vec::new());
+    for (host, port) in [("192.0.2.1", 1), ("localhost", 1), ("127.0.0.1", 2)] {
+        assert!(matches!(
+            connector.connect_tls(host, port, Duration::from_secs(3)),
+            Err(NetError::Unsupported(_))
+        ));
+    }
 }
 
 #[test]

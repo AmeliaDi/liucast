@@ -1378,3 +1378,61 @@ ausencia de fugas. Sin push, plataformas reales, tokens/claves de usuario,
 instalaciones ni cambios de confianza del sistema. EMITIR sigue deshabilitado.
 Siguiente: integrar este servidor TLS de pruebas con RtmpsSink y fixtures A/V,
 sin bypass de certificados; despues flujo completo local, nodos y release.
+
+## 24. Ingesta RTMPS H.264/AAC de fixture sobre TLS autenticado
+
+- El servidor TLS y los constructores X.509 se comparten desde tests/support,
+  con cfg(test) o feature opt-in `liucast-net/test-support`. Transport solo la
+  habilita como dev-dependency interna; no se agregan dependencias externas.
+  El arbol normal/build de transport no contiene test-support, y net compila
+  sin features. SystemTls y las raices de produccion no cambian.
+- El conector de fixture admite exclusivamente IP loopback y el puerto previsto,
+  con timeout maximo de tres segundos. La identidad valida localhost, las raices
+  publicas de prueba solo viven en memoria y no se modifican almacenes del OS.
+  Nunca habilitar test-support en produccion: las identidades son inseguras.
+- El servidor devuelve un Transport TLS real reutilizable, con autentificacion
+  reciproca de Finished, cifrado AEAD, lecturas fragmentadas y close_notify.
+  Conserva los cuatro contratos TLS anteriores, incluido eco de 22.000 bytes,
+  ausencia del prefijo plano, rechazos de confianza/hostname/firma/Finished y
+  buffer intacto ante AEAD corrupto. No se borra ni relaja ninguna assertion.
+- RtmpsSink real completa handshake RTMP, connect/createStream/publish e ID 7
+  sobre TLS, sin NoTls ni simulacion TCP. El receptor compartido mantiene las
+  comprobaciones RTMP anteriores y recibe las cuatro cabeceras/paquetes H.264/AAC:
+  avcC, ASC, conversion AnnexB/AVCC, chunks 4096, DTS 20/CTS 20 y audio 21.
+  La clave publica de fixture no aparece en ciphertext.
+- Otra CA valida no confiable impide Finished/RTMP; el error no muestra la clave.
+  Publish rechazado despues de autenticar TLS produce error y cierre sin enviar
+  configuracion de chunks, cabeceras ni paquetes A/V. El conector rechaza IP no
+  local, nombre DNS y puerto distinto antes de conectar. Se unen todos los threads.
+- Cuatro contratos nuevos en transport; sus seis pruebas locales pasan en varias
+  rondas, incluidas dos consecutivas finales. La primera ronda detecto un texto
+  esperado incorrecto en el test nuevo; se alineo con el error sanitizado existente
+  `RTMP publication rejected`, sin cambiar ni relajar el comportamiento.
+- El contador lexico excluye tambien los guards exactos de test-support, con
+  regresion en el test existente: compartir helpers no cuenta como codigo Blood
+  productivo ni mejora artificialmente su cuota.
+
+| Estado | Evidencia |
+|---|---|
+| Hecho y probado | `verify` PASS en el worktree: **707 Rust pasan, 0 fallan, 14 ignoradas**; fmt/Clippy/self-test PASS; Blood check/test/lint PASS, **14 compartidas** con cache |
+| Hecho y probado | `matrix` **4/4**, check y Clippy estricto; no enlace/runtime cruzado |
+| Hecho y probado | **6 contratos transport loopback**, incluidos RTMP previo, HTTP plano, RTMPS positivo, CA no confiable, publish rechazado y conector acotado; **4 contratos TLS previos** conservados |
+| Hecho sin probar | Captura/encoder/decodificacion de estos fixtures, interoperabilidad con otro servidor TLS/RTMP, proveedores y ventanas nativas |
+| Pendiente | Puente paquetes UI/transporte, ACK/control y reconexion sostenida antes de EMITIR; paridad de nodos/transiciones, release/soak y migracion Blood |
+
+`cargo run -p xtask -- loc` en el worktree verificado: Rust **71.176**, Blood
+**550**, Assembly **0**; Blood **0,766807 %**. **50 % sigue incumplido**.
+Es conteo lexico, no certificacion AST; excluye pruebas, generados, terceros y
+helpers de test-support. Hay cambios adicionales del motor Blood y su adaptador,
+ajenos a este incremento, preservados sin incluirlos en el commit RTMPS. Estas
+cifras y los totales de QA corresponden al worktree combinado, no solo al commit.
+El primer verify detecto formato pendiente en esos cambios; rustfmt lo normalizo
+sin cambios de comportamiento y verify/matrix se repitieron con resultado PASS.
+
+Linux x64 ejecuta sockets/TLS/Rust/Blood locales. Linux ARM64 y Windows x64/ARM64
+solo check/Clippy; runtime Blood no host y DLL Windows omitidos. No hay nuevas
+mediciones release/memoria ni evidencia de dual 1080p30 estable o ausencia de fugas.
+La UI no cambia en este incremento: no se generan ni abren capturas. Sin .ok,
+push, emision externa, secretos reales, instalaciones ni confianza productiva nueva.
+EMITIR sigue deshabilitado. Siguiente: flujo local sostenido/control/ACK y puente
+UI antes de activar emision, despues paridad y optimizacion medida.
