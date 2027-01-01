@@ -9,7 +9,7 @@
 ## 0. Alcance, regla de stack y convención de estados
 
 LiuCast es una aplicación de streaming y grabación escrita **únicamente en
-Blood 0.0.23, Rust y Assembly**, sin dependencias externas de terceros. Todo lo
+Blood 0.0.30, Rust y Assembly**, sin dependencias externas de terceros. Todo lo
 que necesite un contenedor, protocolo, codec, parser, handshake o utilidad de
 sistema se implementa dentro del workspace (`crates/*`, `blood/*`). Las rutas
 del sistema operativo (`libva`, `libpipewire`, `libdbus`, `libasound`, `libX11`,
@@ -743,8 +743,8 @@ Símbolos y ABI actuales:
   Flag único `LIOCAST_BLOOD_SKIP_BUILD` (`1/true/yes/on`, otros valores fallan
   el build); `xtask matrix` lo activa en cross-target y `xtask package` en los
   `.exe`.
-- Paquetes: `blood/probe` (Linux, toolchain 0.0.23, compiler `#304e45c1`,
-  toolchain sha256 `22bc7b48…`), `blood/probe-win` (Windows cdylib sin
+- Paquetes: `blood/probe` (Linux, toolchain 0.0.30, compiler `#b47e811c`,
+  binario sha256 `40aa1063…`), `blood/probe-win` (Windows cdylib sin
   callbacks) y `blood/core` (reglas puras de layout con tests, sin ABI de
   negocio aún).
 - Evolución ABI de negocio prevista (contrato): `abi_version`, `create`,

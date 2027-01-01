@@ -19,10 +19,24 @@ Fecha de corte: 2027-01-01. Estado: **Fase 0 terminada; Fases 1–3 parcialmente
   reutilizar la estética de las interfaces actuales: nada de pixel art,
   tipografía pixelada, scanlines ni retro. No cambia los filtros de vídeo.
 - **50 % en Blood: pendiente.** `xtask loc --require-half` no cumple:
-  2.241 de 75.640 líneas léxicas de producción (2,963 %).
-- En este corte: `xtask verify` y `xtask matrix` pasaron en los cuatro targets
-  de compilación (`check` y Clippy; no runtime cruzado). `runtime-test` y ambas
-  rutas headless pasaron en Linux x64.
+  2.426 de 77.031 líneas léxicas de producción (3,149 %).
+- Corte UI 1:1 + ABI Blood v5/v11/v12 (2027-01-01): Studio Lite presenta a
+  resolución física, sin reescalado ni bilineal. Blood posee snap de grafo y
+  el catálogo de paleta. `probe-win` sigue sin `liucast_host_emit`. El motor
+  no se tocó. El árbol de este corte está sin commit a la espera de aprobación.
+- Corte diagnóstico v13/v14 (2027-01-01): Blood clasifica el ciclo de
+  periféricos, aplica mocks deterministas y posee el catálogo de presets.
+  `liucast diagnose` sondea portal/PipeWire/DRM/ALSA/GPU/VA-API sin abrir
+  sesión de portal por defecto. Toolchain instalado: Blood 0.0.23
+  `#304e45c1`. El árbol sigue sin commit.
+- Alineación Blood 0.0.30 (2027-01-01): el host tenía 0.0.23 `#304e45c1`;
+  la última disponible e instalada es 0.0.30 `#b47e811c`. `workspace.blood`,
+  CI y la frontera ABI quedan en 0.0.30. Blood posee la política de módulos
+  v15 y de plataforma v16 (macOS `Pending`). `liucast diagnose` etiqueta
+  `target_os`, `target_arch` y `backend_state`. El árbol sigue sin commit.
+- En este corte: `cargo test --workspace`, `xtask verify` y `xtask matrix`
+  pasaron en los cuatro targets de compilación (`check` y Clippy; no runtime
+  cruzado). `blood check/test/lint` pasó en core, probe, probe-win y engine.
 
 Las secciones numeradas conservan el historial, no el estado vigente.
 

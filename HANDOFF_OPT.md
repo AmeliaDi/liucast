@@ -3,8 +3,11 @@
 Usar [PROGRESO.md](PROGRESO.md#estado-actual-y-siguientes-pasos) como punto de
 partida. El shell operativo es Studio Lite; `--blood-design` es una maqueta
 funcional separada. El **rediseño definitivo** queda pendiente: desde cero,
-sin pixel art, tipografía pixelada ni estética retro. Los datos, rutas y
-mediciones de las secciones siguientes corresponden a fases históricas.
+sin pixel art, tipografía pixelada ni estética retro. Corte vigente: UI 1:1,
+ABI Blood v5/v11–v16, Blood al 3,149 %, toolchain 0.0.30 `#b47e811c`,
+`probe-win` sin `liucast_host_emit`. Sonda continua: `liucast diagnose`.
+Los datos, rutas y mediciones de las secciones siguientes corresponden a
+fases históricas.
 
 ## 1. Árbol de módulos y estado funcional
 
@@ -55,7 +58,7 @@ liucast/
 `legacy/` sigue fuera del workspace. No se añadieron dependencias externas de
 Rust ni C/C++/GTK/GStreamer al workspace. Los únicos binarios/herramientas
 externas son las APIs del sistema operativo y las herramientas de build
-(`rustc/cargo`, Blood 0.0.23 y `cargo-xwin` para Windows cruzado). No hay
+(`rustc/cargo`, Blood 0.0.30 y `cargo-xwin` para Windows cruzado). No hay
 Assembly nuevo todavía: las candidatas están priorizadas en la sección 3.
 
 `liucast capture` en Windows expone los backends DXGI Desktop Duplication y

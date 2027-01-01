@@ -19,7 +19,7 @@ jobs:
       - shell: bash
         run: |
           curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o "$RUNNER_TEMP/blood-install.sh"
-          sh "$RUNNER_TEMP/blood-install.sh" --version 0.0.23
+          sh "$RUNNER_TEMP/blood-install.sh" --version 0.0.30
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           rustup target add '${{ matrix.target }}'
           cargo install cargo-xwin --locked
@@ -56,7 +56,7 @@ jobs:
         shell: bash
         run: |
           curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o "$RUNNER_TEMP/blood-install.sh"
-          sh "$RUNNER_TEMP/blood-install.sh" --version 0.0.23
+          sh "$RUNNER_TEMP/blood-install.sh" --version 0.0.30
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Build and execute (Linux)
         if: runner.os == 'Linux'

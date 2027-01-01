@@ -39,7 +39,7 @@ debe obligar a reescribir el dominio.
 - `blood/engine`: DAG, pacing, políticas de replay y widgets, y tratamiento
   de cabeceras EBML e ISO BMFF. Véanse el [DAG](phase1-dag-obs.md) y los
   [widgets nativos](phase3-native-widgets.md).
-- `blood/workspace.blood`: raíz común y versión de toolchain 0.0.23.
+- `blood/workspace.blood`: raíz común y versión de toolchain 0.0.30.
 
 ### Geometría del estudio, ABI v1
 
@@ -56,9 +56,11 @@ Este mensaje mantiene compatibilidad de ABI; no alimenta Studio Lite.
 Entrada `[5, ancho_físico, alto_físico, escala_pct, izquierda, derecha, monitores]`.
 Respuesta `[5, ancho_físico, alto_físico, escala_efectiva_pct, ancho_lógico,
 alto_lógico, izquierda, derecha, monitores, ancho_grafo, alto_grafo]`, todo
-en `u32`. Blood limita dimensiones, escala y paneles; Rust valida la respuesta
-antes de rasterizar. No hay fallback de geometría: se requiere una biblioteca
-Blood que admita v5. No cruzan píxeles ni audio.
+en `u32`. Blood limita dimensiones y paneles y presenta siempre a escala 100
+con tamaño lógico igual al físico. La escala pedida 125/150 se acepta y se
+descarta para que el anfitrión no reescale el framebuffer. Rust valida la
+respuesta antes de rasterizar. No hay fallback de geometría: se requiere una
+biblioteca Blood que admita v5. No cruzan píxeles ni audio.
 
 Ambas interfaces headless, incluido el fallback al no poder abrir una ventana,
 usan un controlador offline: no sondean dispositivos de captura ni codificación.
@@ -94,6 +96,32 @@ Studio Lite v10 recibe `[10, divisor, extensión, cursor]` en coordenadas
 lógicas y devuelve `[10, tamaño]`. Blood aplica los límites de la bandeja
 izquierda, el inspector derecho o los monitores. Rust solo reemplaza el
 tamaño del divisor activo. Ya no se calculan límites para la UI retirada.
+
+Studio Lite v11 recibe `[11, valor, máximo, snap]` y devuelve `[11, coordenada]`.
+Blood recorta al máximo y, si snap es 1, redondea a la rejilla de 24 px.
+`UiCore` usa esa coordenada al mover o añadir nodos.
+
+Studio Lite v12 recibe `[12, categoría]` (0 entrada, 1 filtro, 2 widget,
+3 salida) y devuelve `[12, cuenta, índices...]`. Blood posee el catálogo
+tipado de la paleta; Rust solo traduce cada índice a `NodeKind`.
+
+Diagnóstico v13 recibe 24 palabras enteras: ciclo, mock, huella previa y
+estado de portal, PipeWire, DRM, ALSA, GPU, VA-API, DXGI, WGC y WASAPI.
+Devuelve `[13, overall, changed, fingerprint, retry_ms, portal, drm, alsa,
+vaapi, pipewire, mock, cycle]`. Blood clasifica, aplica los mocks
+deterministas y decide el intervalo. Rust solo recoge enteros del SO.
+No cruzan frames, tokens ni claves.
+
+Catálogo v14 recibe `[14]` y devuelve `[14, 3, 0, 1, 2]`. Blood posee los
+índices de los presets de grafo; Rust traduce cada índice a `PRESETS`.
+
+Módulos v15 recibe `[15, estado]` (0 no disponible, 1 contrato, 2 live) y
+devuelve `[15, puede_activar]`. Solo el estado live puede activarse.
+`[EMITIR]` sigue bloqueado hasta el puente audiovisual.
+
+Plataforma v16 recibe `[16, so]` (1 Linux, 2 Windows, 3 macOS, 4 otro) y
+devuelve `[16, estado]` (0 no soportado, 1 pendiente, 2 anfitrión). macOS
+queda pendiente hasta tener backend real.
 
 El motor v25 inspecciona hasta 16 bytes de cabecera fMP4 y recibe el
 tamaño restante del contenedor. Blood valida el alcance de cada caja;
@@ -260,7 +288,7 @@ La sonda de Fase 0 ejercita las dos direcciones de llamada:
 - Blood devuelve el payload invertido para demostrar que no es una simple
   llamada local dentro de Rust.
 
-El paquete de la sonda se compila con `toolchain: "0.0.23"`. Linux usa un
+El paquete de la sonda se compila con `toolchain: "0.0.30"`. Linux usa un
 `staticlib` para los objetivos nativo y ARM64 (gnu o musl). Windows usa un
 `cdylib` cargado mediante `LoadLibraryW` y `GetProcAddress`, porque el backend
 actual de Blood no emite `staticlib` para Windows. En Windows se usa el paquete
@@ -306,9 +334,11 @@ el ejecutable informa Blood no disponible en runtime. No se simula la DLL ni se
 afirma ejecución nativa Windows si solo se ejecutó `cargo check`. Los paquetes
 Linux sí enlazan la staticlib real de Blood.
 
-El compilador instalado corresponde a `compiler #304e45c1` y el archivo de
-toolchain tiene SHA-256
-`22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a`.
+El compilador instalado corresponde a Blood 0.0.30 `compiler #b47e811c`
+(store vintage `#0a10e4f8`). El binario del toolchain tiene SHA-256
+`40aa10632fa7fbcbbbd40fef9c830db6f9e4e7b67546ec5d76a7f82db5a077d4`.
+El archivo de release `blood-0.0.30-linux-x86_64.tar.gz` tiene SHA-256
+`634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab`.
 
 No debe afirmarse que la DLL de Windows o la biblioteca de Linux/ARM64 se han
 validado en ejecución si solo se ejecutó `cargo check`. La entrada `probe` es la

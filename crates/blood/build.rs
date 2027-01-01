@@ -21,6 +21,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../../blood/probe-win/package.blood");
     println!("cargo:rerun-if-changed=../../blood/core/core.blood");
     println!("cargo:rerun-if-changed=../../blood/core/studio.blood");
+    println!("cargo:rerun-if-changed=../../blood/core/diagnose.blood");
+    println!("cargo:rerun-if-env-changed=BLOOD_TOOLCHAIN");
     println!("cargo:rerun-if-changed=../../blood/core/package.blood");
     println!("cargo:rerun-if-changed=../../blood/workspace.blood");
 
