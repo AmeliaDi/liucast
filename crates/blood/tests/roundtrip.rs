@@ -326,6 +326,83 @@ fn video_pacing_rejects_bad_metadata_and_overflow_without_fallback() {
 }
 
 #[test]
+fn studio_snap_and_palette_catalog_cross_the_layout_abi() {
+    assert_eq!(
+        liucast_blood::studio_graph_snap(100, 4096, false).unwrap(),
+        100
+    );
+    assert_eq!(
+        liucast_blood::studio_graph_snap(100, 4096, true).unwrap(),
+        96
+    );
+    assert_eq!(
+        liucast_blood::studio_graph_snap(77, 4096, true).unwrap(),
+        72
+    );
+    assert_eq!(
+        liucast_blood::studio_palette_catalog(0).unwrap(),
+        vec![0, 1, 2, 3, 4]
+    );
+    assert_eq!(
+        liucast_blood::studio_palette_catalog(1).unwrap(),
+        vec![0, 1, 2, 3]
+    );
+    assert_eq!(liucast_blood::studio_palette_catalog(2).unwrap().len(), 9);
+    assert!(liucast_blood::studio_palette_catalog(4).is_err());
+    let studio = liucast_blood::studio_lite_geometry(1440, 675, 150, [180, 220, 160]).unwrap();
+    assert_eq!(studio.scale, 100);
+    assert_eq!(studio.logical, [1440, 675]);
+}
+
+#[test]
+fn diagnose_policy_and_preset_catalog_cross_the_layout_abi() {
+    let live = liucast_blood::DiagnoseSnapshot {
+        cycle: 1,
+        mock: 0,
+        prev_fingerprint: 0,
+        portal: 1,
+        portal_width: 0,
+        portal_height: 0,
+        portal_stride: 0,
+        portal_format: 0,
+        pipewire: 2,
+        drm: 1,
+        drm_width: 0,
+        drm_height: 0,
+        drm_stride: 0,
+        alsa: 2,
+        alsa_rate: 48_000,
+        alsa_channels: 2,
+        alsa_xruns: 0,
+        gpus: 1,
+        vaapi: 2,
+        dxgi: 0,
+        wgc: 0,
+        wasapi: 0,
+    };
+    let first = liucast_blood::diagnose_cycle(live).unwrap();
+    assert_eq!(first.overall, 2);
+    assert!(!first.changed);
+    let denied = liucast_blood::diagnose_cycle(liucast_blood::DiagnoseSnapshot {
+        mock: 4,
+        prev_fingerprint: first.fingerprint,
+        ..live
+    })
+    .unwrap();
+    assert_eq!(denied.overall, 4);
+    assert_eq!(denied.portal, 4);
+    assert!(denied.changed);
+    assert_eq!(
+        liucast_blood::graph_preset_catalog().unwrap(),
+        vec![0, 1, 2]
+    );
+    assert!(liucast_blood::module_can_enable(2).unwrap());
+    assert!(!liucast_blood::module_can_enable(1).unwrap());
+    assert_eq!(liucast_blood::platform_capture_state(1).unwrap(), 2);
+    assert_eq!(liucast_blood::platform_capture_state(3).unwrap(), 1);
+}
+
+#[test]
 fn video_pacing_worker_threads_keep_independent_deadlines() {
     let workers: Vec<_> = [24, 30, 60]
         .into_iter()

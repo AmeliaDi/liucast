@@ -13,6 +13,7 @@ liucast-graph = { path = "../graph" }
 liucast-platform = { path = "../platform" }
 liucast-transport = { path = "../transport" }
 liucast-widget = { path = "../widget" }
+liucast-blood = { path = "../blood" }
 
 [lib]
 name = "liucast_ui_core"

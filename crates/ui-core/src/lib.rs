@@ -1,6 +1,7 @@
 //! Platform-independent studio UI state built on `StudioController` and
 //! `liucast-widget`. Native backends consume snapshots and never own media,
-//! credentials, network sessions, or Blood runtime state.
+//! credentials, or network sessions. Graph snap and the typed palette catalog
+//! are Blood rules; this crate only maps the returned indices onto `NodeKind`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -277,6 +278,25 @@ impl PaletteCategory {
 
     /// Node kinds offered by this category in deterministic order.
     pub fn kinds(self) -> Vec<NodeKind> {
+        let category = match self {
+            Self::Entrada => 0,
+            Self::Filtro => 1,
+            Self::Widget => 2,
+            Self::Salida => 3,
+        };
+        if let Ok(indices) = liucast_blood::studio_palette_catalog(category) {
+            let mapped: Vec<NodeKind> = indices
+                .into_iter()
+                .filter_map(|index| self.kind_at(index))
+                .collect();
+            if !mapped.is_empty() {
+                return mapped;
+            }
+        }
+        self.kinds_local()
+    }
+
+    fn kinds_local(self) -> Vec<NodeKind> {
         match self {
             Self::Entrada => vec![
                 NodeKind::Capture(CaptureNodeKind::WaylandPortal),
@@ -300,6 +320,10 @@ impl PaletteCategory {
                 .map(|kind| NodeKind::Output(*kind))
                 .collect(),
         }
+    }
+
+    fn kind_at(self, index: u8) -> Option<NodeKind> {
+        self.kinds_local().get(index as usize).copied()
     }
 }
 
@@ -2710,6 +2734,9 @@ impl UiCore {
 
     /// Rounds a graph coordinate to the 24px lattice when snapping is on.
     fn snap_axis(&self, value: i32, max: i32) -> i32 {
+        if let Ok(snapped) = liucast_blood::studio_graph_snap(value, max, self.snap_enabled) {
+            return snapped;
+        }
         let value = value.clamp(0, max);
         if !self.snap_enabled {
             return value;
@@ -4127,7 +4154,14 @@ impl UiCore {
             .iter()
             .find(|module| module.kind == kind)
             .map(|module| module.state);
-        if state != Some(UiModuleState::Live) {
+        let state_code = match state {
+            Some(UiModuleState::Live) => 2,
+            Some(UiModuleState::Contract) => 1,
+            Some(UiModuleState::Unavailable) | None => 0,
+        };
+        let allowed = liucast_blood::module_can_enable(state_code)
+            .unwrap_or(state == Some(UiModuleState::Live));
+        if !allowed {
             let label = state.map(UiModuleState::label_es).unwrap_or("NO DISP.");
             self.status = format!("{}: {} — no se puede activar", kind.name(), label);
             return false;
@@ -4146,9 +4180,15 @@ impl UiCore {
     /// True when at least one `Live` output is enabled so `[EMITIR]` may act.
     /// Recording locally never blocks emitting: MKV keeps running in parallel.
     pub fn can_emit(&self) -> bool {
-        self.enabled_modules
-            .iter()
-            .any(|kind| self.module_state(*kind) == Some(UiModuleState::Live))
+        self.enabled_modules.iter().any(|kind| {
+            let state = self.module_state(*kind);
+            let code = match state {
+                Some(UiModuleState::Live) => 2,
+                Some(UiModuleState::Contract) => 1,
+                Some(UiModuleState::Unavailable) | None => 0,
+            };
+            liucast_blood::module_can_enable(code).unwrap_or(state == Some(UiModuleState::Live))
+        })
     }
 
     pub fn module_state(&self, kind: UiModuleKind) -> Option<UiModuleState> {

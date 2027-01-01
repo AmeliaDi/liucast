@@ -711,11 +711,9 @@ pub fn studio_lite_geometry(
     if version != 5
         || !(960..=3840).contains(&width)
         || !(540..=2160).contains(&height)
-        || !(100..=150).contains(&scale)
-        || !(960..=3840).contains(&w)
-        || !(540..=2160).contains(&h)
-        || w != (width * 100).div_ceil(scale)
-        || h != (height * 100).div_ceil(scale)
+        || scale != 100
+        || w != width
+        || h != height
         || !(120..=w / 4).contains(&left)
         || !(140..=w / 3).contains(&right)
         || !(100..=h / 2).contains(&monitors)
@@ -734,6 +732,184 @@ pub fn studio_lite_geometry(
         canvas: [left as i32 + 4, monitors as i32 + 79, cw as i32, ch as i32],
     })
 }
+
+pub fn studio_graph_snap(value: i32, max: i32, enabled: bool) -> Result<i32, BloodError> {
+    if max <= 0 {
+        return Err(BloodError::BloodStatus(2));
+    }
+    let mut reply = [0; 2];
+    global_runtime()?.studio_layout(
+        &[11, value.max(0) as u32, max as u32, u32::from(enabled)],
+        &mut reply,
+    )?;
+    match reply {
+        [11, snapped] if snapped <= max as u32 => Ok(snapped as i32),
+        _ => Err(BloodError::BloodStatus(-1)),
+    }
+}
+
+pub fn studio_palette_catalog(category: u8) -> Result<Vec<u8>, BloodError> {
+    if category > 3 {
+        return Err(BloodError::BloodStatus(2));
+    }
+    let mut reply = [0; 11];
+    global_runtime()?.studio_layout(&[12, u32::from(category)], &mut reply)?;
+    let count = reply[1] as usize;
+    if reply[0] != 12 || count == 0 || count > 9 || 2 + count > reply.len() {
+        return Err(BloodError::BloodStatus(-1));
+    }
+    let mut indices = Vec::with_capacity(count);
+    for (expected, index) in reply[2..2 + count].iter().copied().enumerate() {
+        if index != expected as u32 {
+            return Err(BloodError::BloodStatus(-1));
+        }
+        indices.push(index as u8);
+    }
+    Ok(indices)
+}
+
+/// Packed peripheral snapshot for ABI v13. Integers only.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiagnoseSnapshot {
+    pub cycle: u32,
+    pub mock: u32,
+    pub prev_fingerprint: u32,
+    pub portal: u32,
+    pub portal_width: u32,
+    pub portal_height: u32,
+    pub portal_stride: u32,
+    pub portal_format: u32,
+    pub pipewire: u32,
+    pub drm: u32,
+    pub drm_width: u32,
+    pub drm_height: u32,
+    pub drm_stride: u32,
+    pub alsa: u32,
+    pub alsa_rate: u32,
+    pub alsa_channels: u32,
+    pub alsa_xruns: u32,
+    pub gpus: u32,
+    pub vaapi: u32,
+    pub dxgi: u32,
+    pub wgc: u32,
+    pub wasapi: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiagnoseDecision {
+    pub overall: u32,
+    pub changed: bool,
+    pub fingerprint: u32,
+    pub retry_ms: u32,
+    pub portal: u32,
+    pub drm: u32,
+    pub alsa: u32,
+    pub vaapi: u32,
+    pub pipewire: u32,
+    pub mock: u32,
+    pub cycle: u32,
+}
+
+pub fn diagnose_cycle(snapshot: DiagnoseSnapshot) -> Result<DiagnoseDecision, BloodError> {
+    if snapshot.mock > 4 {
+        return Err(BloodError::BloodStatus(2));
+    }
+    let input = [
+        13,
+        snapshot.cycle,
+        snapshot.mock,
+        snapshot.prev_fingerprint,
+        snapshot.portal,
+        snapshot.portal_width,
+        snapshot.portal_height,
+        snapshot.portal_stride,
+        snapshot.portal_format,
+        snapshot.pipewire,
+        snapshot.drm,
+        snapshot.drm_width,
+        snapshot.drm_height,
+        snapshot.drm_stride,
+        snapshot.alsa,
+        snapshot.alsa_rate,
+        snapshot.alsa_channels,
+        snapshot.alsa_xruns,
+        snapshot.gpus,
+        snapshot.vaapi,
+        snapshot.dxgi,
+        snapshot.wgc,
+        snapshot.wasapi,
+        0,
+    ];
+    let mut reply = [0; 12];
+    global_runtime()?.studio_layout(&input, &mut reply)?;
+    match reply {
+        [13, overall, changed, fingerprint, retry_ms, portal, drm, alsa, vaapi, pipewire, mock, cycle]
+            if overall <= 5
+                && changed <= 1
+                && retry_ms > 0
+                && portal <= 5
+                && drm <= 5
+                && alsa <= 5
+                && vaapi <= 5
+                && pipewire <= 5
+                && mock == snapshot.mock
+                && cycle == snapshot.cycle =>
+        {
+            Ok(DiagnoseDecision {
+                overall,
+                changed: changed == 1,
+                fingerprint,
+                retry_ms,
+                portal,
+                drm,
+                alsa,
+                vaapi,
+                pipewire,
+                mock,
+                cycle,
+            })
+        }
+        _ => Err(BloodError::BloodStatus(-1)),
+    }
+}
+
+pub fn graph_preset_catalog() -> Result<Vec<u8>, BloodError> {
+    let mut reply = [0; 5];
+    global_runtime()?.studio_layout(&[14], &mut reply)?;
+    if reply[0] != 14 || reply[1] != 3 || reply[2] != 0 || reply[3] != 1 || reply[4] != 2 {
+        return Err(BloodError::BloodStatus(-1));
+    }
+    Ok(vec![0, 1, 2])
+}
+
+/// Module state codes for ABI v15: 0 unavailable, 1 contract, 2 live.
+pub fn module_can_enable(state: u32) -> Result<bool, BloodError> {
+    if state > 2 {
+        return Err(BloodError::BloodStatus(2));
+    }
+    let mut reply = [0; 2];
+    global_runtime()?.studio_layout(&[15, state], &mut reply)?;
+    match reply {
+        [15, 0] => Ok(false),
+        [15, 1] => Ok(true),
+        _ => Err(BloodError::BloodStatus(-1)),
+    }
+}
+
+/// Platform codes for ABI v16: 1 linux, 2 windows, 3 macos, 4 other.
+/// Returns 0 unsupported, 1 pending, 2 host backend present.
+pub fn platform_capture_state(os: u32) -> Result<u32, BloodError> {
+    if os == 0 || os > 4 {
+        return Err(BloodError::BloodStatus(2));
+    }
+    let mut reply = [0; 2];
+    global_runtime()?.studio_layout(&[16, os], &mut reply)?;
+    match reply {
+        [16, state] if state <= 2 => Ok(state),
+        _ => Err(BloodError::BloodStatus(-1)),
+    }
+}
+
 #[cfg(all(not(blood_stub), target_os = "windows"))]
 mod windows {
     use super::*;

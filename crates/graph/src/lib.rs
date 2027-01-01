@@ -148,6 +148,18 @@ pub const LCG_VERSION: u32 = 2;
 /// Built-in presets accepted by [`Graph::preset`], in stable order.
 pub const PRESETS: &[&str] = &["16:9-twitch", "dual-16x9-9x16", "local-mkv-1min"];
 
+/// Returns the built-in preset names after Blood validates the typed catalog.
+/// If the Blood runtime is unavailable the host table is used unchanged.
+pub fn preset_catalog() -> Vec<&'static str> {
+    match liucast_blood::graph_preset_catalog() {
+        Ok(indices) => indices
+            .into_iter()
+            .filter_map(|index| PRESETS.get(index as usize).copied())
+            .collect(),
+        Err(_) => PRESETS.to_vec(),
+    }
+}
+
 /// Node box size in graph-local pixels (relative to the graph panel origin).
 pub const NODE_WIDTH: i32 = 104;
 pub const NODE_HEIGHT: i32 = 34;
@@ -1063,9 +1075,9 @@ fn capture_availability(kind: CaptureNodeKind) -> NodeAvailability {
         if info.kind == kind.backend() {
             return match info.availability {
                 CaptureAvailability::Live => NodeAvailability::Live,
-                CaptureAvailability::Detected | CaptureAvailability::Contract => {
-                    NodeAvailability::Contract
-                }
+                CaptureAvailability::Detected
+                | CaptureAvailability::Contract
+                | CaptureAvailability::Pending => NodeAvailability::Contract,
                 CaptureAvailability::Unavailable => NodeAvailability::Unavailable,
             };
         }

@@ -258,6 +258,7 @@ dependencies = [
 name = "liucast-ui-core"
 version = "0.2.0"
 dependencies = [
+ "liucast-blood",
  "liucast-control",
  "liucast-core",
  "liucast-encoding",

@@ -1,0 +1,219 @@
+namespace liucast_diagnose
+
+// Peripheral diagnose ABI. Integers only: no frames, secrets or tokens.
+// Status: 0 unavailable, 1 detected, 2 live, 3 error, 4 denied, 5 timeout.
+// Mock: 0 live host snapshot, 1 monitor-change, 2 audio-disconnect,
+// 3 portal-fail, 4 permission-denied.
+
+priv fn mix(hash: u32, value: u32) -> u32 {
+    let wide = hash.to_u64() * 16777619
+    let wrapped = wide % 4294967296
+    wrapped.to_u32() ^ value
+}
+
+priv fn class_or_error(state: u32) -> u32 {
+    if state > 5 { 3 } else { state }
+}
+
+// v13 input (24 words):
+// [13, cycle, mock, prev_fp,
+//  portal, pw, ph, pstride, pformat,
+//  pipewire, drm, dw, dh, dstride,
+//  alsa, rate, channels, xruns,
+//  gpus, vaapi, dxgi, wgc, wasapi, reserved]
+// v13 output (12 words):
+// [13, overall, changed, fingerprint, retry_ms,
+//  portal, drm, alsa, vaapi, pipewire, mock, cycle]
+pub fn cycle(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 24 || output.len() != 12 || input[0] != 13 { return 2 }
+    let cycle = input[1]
+    let mock = input[2]
+    if mock > 4 { return 2 }
+    let prev = input[3]
+    let portal = input[4]
+    let pw = input[5]
+    let ph = input[6]
+    let pstride = input[7]
+    let pformat = input[8]
+    let pipewire = input[9]
+    let drm = input[10]
+    let dw = input[11]
+    let dh = input[12]
+    let dstride = input[13]
+    let alsa = input[14]
+    let rate = input[15]
+    let channels = input[16]
+    let xruns = input[17]
+    let gpus = input[18]
+    let vaapi = input[19]
+    let dxgi = input[20]
+    let wgc = input[21]
+    let wasapi = input[22]
+
+    if mock == 1 {
+        if cycle % 2 == 0 {
+            pw = 1280
+            ph = 720
+            pstride = 5120
+            dw = 1280
+            dh = 720
+            dstride = 5120
+        } else {
+            pw = 1920
+            ph = 1080
+            pstride = 7680
+            dw = 1920
+            dh = 1080
+            dstride = 7680
+        }
+        portal = 2
+        drm = 2
+    }
+    if mock == 2 {
+        if cycle > 1 {
+            alsa = 3
+            rate = 0
+            channels = 0
+        } else {
+            alsa = 2
+            rate = 48000
+            channels = 2
+        }
+    }
+    if mock == 3 {
+        portal = 5
+        pw = 0
+        ph = 0
+        pstride = 0
+    }
+    if mock == 4 {
+        portal = 4
+        pw = 0
+        ph = 0
+    }
+
+    let portal_class = class_or_error(portal)
+    let drm_class = class_or_error(drm)
+    let alsa_class = class_or_error(alsa)
+    let vaapi_class = class_or_error(vaapi)
+    let pipewire_class = class_or_error(pipewire)
+
+    let overall = 2
+    if portal_class == 3 || portal_class == 4 || portal_class == 5 { overall = portal_class }
+    if drm_class == 3 && overall == 2 { overall = 3 }
+    if alsa_class == 3 && overall == 2 { overall = 3 }
+    if vaapi_class == 0 && gpus == 0 && overall == 2 { overall = 1 }
+    if portal_class == 1 && drm_class <= 1 && alsa_class <= 1 && overall == 2 { overall = 1 }
+
+    let hash = 2166136261
+    hash = mix(hash, portal_class)
+    hash = mix(hash, pw)
+    hash = mix(hash, ph)
+    hash = mix(hash, pstride)
+    hash = mix(hash, pformat)
+    hash = mix(hash, pipewire_class)
+    hash = mix(hash, drm_class)
+    hash = mix(hash, dw)
+    hash = mix(hash, dh)
+    hash = mix(hash, dstride)
+    hash = mix(hash, alsa_class)
+    hash = mix(hash, rate)
+    hash = mix(hash, channels)
+    hash = mix(hash, xruns)
+    hash = mix(hash, gpus)
+    hash = mix(hash, vaapi_class)
+    hash = mix(hash, dxgi)
+    hash = mix(hash, wgc)
+    hash = mix(hash, wasapi)
+
+    output[0] = 13
+    output[1] = overall
+    output[2] = if prev == 0 || prev == hash { 0 } else { 1 }
+    output[3] = hash
+    output[4] = if output[2] == 1 { 500 } else { 2000 }
+    output[5] = portal_class
+    output[6] = drm_class
+    output[7] = alsa_class
+    output[8] = vaapi_class
+    output[9] = pipewire_class
+    output[10] = mock
+    output[11] = cycle
+    0
+}
+
+test "diagnose classifies live idle and mock faults without rewriting invalid input" {
+    let out = Vec.filled<u32>(12, 99)
+    let live: [u32] = [13, 1, 0, 0, 1, 0, 0, 0, 0, 2, 1, 0, 0, 0, 2, 48000, 2, 0, 1, 2, 0, 0, 0, 0]
+    assert cycle(live, mut out) == 0 && out[0] == 13 && out[1] == 2 && out[2] == 0
+    let changed: [u32] = [13, 2, 1, out[3], 1, 0, 0, 0, 0, 2, 1, 0, 0, 0, 2, 48000, 2, 0, 1, 2, 0, 0, 0, 0]
+    assert cycle(changed, mut out) == 0 && out[2] == 1 && out[4] == 500
+    let denied: [u32] = [13, 1, 4, 0, 1, 0, 0, 0, 0, 2, 1, 0, 0, 0, 2, 48000, 2, 0, 1, 2, 0, 0, 0, 0]
+    assert cycle(denied, mut out) == 0 && out[1] == 4 && out[5] == 4
+    let timeout: [u32] = [13, 1, 3, 0, 1, 0, 0, 0, 0, 2, 1, 0, 0, 0, 2, 48000, 2, 0, 1, 2, 0, 0, 0, 0]
+    assert cycle(timeout, mut out) == 0 && out[1] == 5 && out[5] == 5
+    let audio: [u32] = [13, 2, 2, 0, 1, 0, 0, 0, 0, 2, 1, 0, 0, 0, 2, 48000, 2, 0, 1, 2, 0, 0, 0, 0]
+    assert cycle(audio, mut out) == 0 && out[7] == 3
+    let bad: [u32] = [13, 1, 9, 0, 1, 0, 0, 0, 0, 2, 1, 0, 0, 0, 2, 48000, 2, 0, 1, 2, 0, 0, 0, 0]
+    out[1] = 77
+    assert cycle(bad, mut out) == 2 && out[1] == 77
+}
+
+// v14 typed preset catalog. Indices: 0 16:9-twitch, 1 dual-16x9-9x16, 2 local-mkv-1min.
+pub fn preset_catalog(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 1 || input[0] != 14 { return 2 }
+    if output.len() < 5 { return 1 }
+    output[0] = 14
+    output[1] = 3
+    output[2] = 0
+    output[3] = 1
+    output[4] = 2
+    0
+}
+
+test "preset catalog returns the three built-in indices" {
+    let out = Vec.filled<u32>(5, 99)
+    assert preset_catalog([14], mut out) == 0 && out[1] == 3 && out[2] == 0 && out[4] == 2
+    assert preset_catalog([15], mut out) == 2 && out[1] == 3
+}
+
+// v15 module enable policy. State: 0 unavailable, 1 contract, 2 live.
+// Only Live outputs may be toggled. EMITIR stays blocked here.
+pub fn module_enable(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 2 || output.len() != 2 || input[0] != 15 { return 2 }
+    if input[1] > 2 { return 2 }
+    output[0] = 15
+    output[1] = if input[1] == 2 { 1 } else { 0 }
+    0
+}
+
+test "only live modules can be enabled" {
+    let out = Vec.filled<u32>(2, 99)
+    assert module_enable([15, 2], mut out) == 0 && out[1] == 1
+    assert module_enable([15, 1], mut out) == 0 && out[1] == 0
+    assert module_enable([15, 0], mut out) == 0 && out[1] == 0
+    out[1] = 77
+    assert module_enable([15, 3], mut out) == 2 && out[1] == 77
+}
+
+// v16 platform capture policy. OS: 1 linux, 2 windows, 3 macos, 4 other.
+// State: 0 unsupported, 1 pending, 2 host backend present.
+pub fn platform_capture(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 2 || output.len() != 2 || input[0] != 16 { return 2 }
+    if input[1] == 0 || input[1] > 4 { return 2 }
+    output[0] = 16
+    if input[1] == 1 || input[1] == 2 { output[1] = 2 }
+    else {
+        if input[1] == 3 { output[1] = 1 } else { output[1] = 0 }
+    }
+    0
+}
+
+test "macos stays pending until a real backend exists" {
+    let out = Vec.filled<u32>(2, 99)
+    assert platform_capture([16, 1], mut out) == 0 && out[1] == 2
+    assert platform_capture([16, 2], mut out) == 0 && out[1] == 2
+    assert platform_capture([16, 3], mut out) == 0 && out[1] == 1
+    assert platform_capture([16, 4], mut out) == 0 && out[1] == 0
+    out[1] = 77
+    assert platform_capture([16, 0], mut out) == 2 && out[1] == 77
+}
