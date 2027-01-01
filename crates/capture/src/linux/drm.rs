@@ -530,6 +530,152 @@ pub(crate) fn open_drm_kms_video(
     })
 }
 
+/// Non-invasive DRM/KMS inspect: GETRESOURCES/GETCRTC/GETFB2 without mapping
+/// pixels or taking DRM master. Missing framebuffer handles are reported as
+/// an explicit no-master/permission failure.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DrmInspect {
+    pub path: String,
+    pub crtcs: u32,
+    pub connectors: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: u32,
+    pub master: bool,
+    pub error: String,
+}
+
+pub(crate) fn inspect_cards() -> Vec<DrmInspect> {
+    let mut cards: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
+        .ok()
+        .into_iter()
+        .flat_map(|entries| entries.filter_map(Result::ok))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.strip_prefix("card").is_some_and(|suffix| {
+                        !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit())
+                    })
+                })
+        })
+        .collect();
+    cards.sort();
+    cards.iter().map(|card| inspect_card(card)).collect()
+}
+
+fn inspect_card(path: &Path) -> DrmInspect {
+    let mut report = DrmInspect {
+        path: path.display().to_string(),
+        crtcs: 0,
+        connectors: 0,
+        width: 0,
+        height: 0,
+        stride: 0,
+        format: 0,
+        master: false,
+        error: String::new(),
+    };
+    let file = match File::options()
+        .read(true)
+        .write(true)
+        .open(path)
+        .or_else(|_| File::options().read(true).open(path))
+    {
+        Ok(file) => file,
+        Err(error) => {
+            report.error = format!("open {}: {error}", path.display());
+            return report;
+        }
+    };
+    let fd = file.as_raw_fd();
+    let mut resources = zeroed_card_res();
+    let status = unsafe { ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut resources) };
+    if status < 0 {
+        report.error = format!(
+            "GETRESOURCES on {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+        return report;
+    }
+    report.crtcs = resources.count_crtcs;
+    report.connectors = resources.count_connectors;
+    if resources.count_crtcs == 0 {
+        report.error = format!("{} has no CRTCs", path.display());
+        return report;
+    }
+    let mut crtc_ids = vec![0_u32; resources.count_crtcs as usize];
+    let mut fb_ids = vec![0_u32; resources.count_fbs as usize];
+    let mut connector_ids = vec![0_u32; resources.count_connectors as usize];
+    let mut encoder_ids = vec![0_u32; resources.count_encoders as usize];
+    let fb_count = resources.count_fbs;
+    let crtc_count = resources.count_crtcs;
+    let connector_count = resources.count_connectors;
+    let encoder_count = resources.count_encoders;
+    let mut resources = zeroed_card_res();
+    resources.fb_id_ptr = fb_ids.as_mut_ptr();
+    resources.crtc_id_ptr = crtc_ids.as_mut_ptr();
+    resources.connector_id_ptr = connector_ids.as_mut_ptr();
+    resources.encoder_id_ptr = encoder_ids.as_mut_ptr();
+    resources.count_fbs = fb_count;
+    resources.count_crtcs = crtc_count;
+    resources.count_connectors = connector_count;
+    resources.count_encoders = encoder_count;
+    let status = unsafe { ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut resources) };
+    if status < 0 {
+        report.error = format!(
+            "GETRESOURCES(arrays) on {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+        return report;
+    }
+    for &crtc_id in crtc_ids.iter().take(resources.count_crtcs as usize) {
+        let mut crtc = zeroed_crtc();
+        crtc.crtc_id = crtc_id;
+        let status = unsafe { ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &mut crtc) };
+        if status < 0 {
+            report.error = format!("GETCRTC {crtc_id}: {}", std::io::Error::last_os_error());
+            continue;
+        }
+        if crtc.fb_id == 0 || crtc.mode_valid == 0 {
+            continue;
+        }
+        let mut fb = zeroed_fb2();
+        fb.fb_id = crtc.fb_id;
+        let status = unsafe { ioctl(fd, DRM_IOCTL_MODE_GETFB2, &mut fb) };
+        if status < 0 {
+            report.error = format!(
+                "GETFB2 {}: {} (no DRM master or permission denied)",
+                crtc.fb_id,
+                std::io::Error::last_os_error()
+            );
+            continue;
+        }
+        report.width = fb.width;
+        report.height = fb.height;
+        report.stride = fb.pitches[0];
+        report.format = fb.pixel_format;
+        if fb.handles.iter().all(|&handle| handle == 0) {
+            report.error = format!(
+                "CRTC {crtc_id} fb {}: DRM framebuffer handles unavailable (compositor holds DRM master or caller lacks permission)",
+                crtc.fb_id
+            );
+            return report;
+        }
+        report.master = true;
+        report.error.clear();
+        return report;
+    }
+    if report.error.is_empty() {
+        report.error = format!("{} has no active CRTC framebuffer", path.display());
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

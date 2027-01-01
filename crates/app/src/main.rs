@@ -1,5 +1,6 @@
 use std::env;
 mod blood_studio;
+mod diagnose;
 mod lut_editor;
 mod oauth_renewal;
 mod oauth_session;
@@ -137,6 +138,7 @@ fn run(arguments: Vec<String>) -> Result<(), String> {
         [command] if command == "codecs" => list_codecs(),
         [command] if command == "encoders" => list_encoders(),
         [command] if command == "capture" => list_capture(),
+        [command, rest @ ..] if command == "diagnose" => diagnose::run(rest),
         [command] if command == "transports" => list_transports(),
         [command, rest @ ..] if command == "hw-probe" => hw_probe(rest),
         [command] if command == "platforms" => list_platforms(),
@@ -164,9 +166,9 @@ fn run(arguments: Vec<String>) -> Result<(), String> {
         [command] if command == "runtime-test" => {
             let studio = liucast_blood::studio_lite_geometry(1440, 675, 150, [180, 220, 160])
                 .map_err(|error| format!("runtime-test: Studio Lite geometry: {error}"))?;
-            if studio.scale != 125
-                || studio.logical != [1152, 540]
-                || studio.canvas != [184, 239, 744, 277]
+            if studio.scale != 100
+                || studio.logical != [1440, 675]
+                || studio.canvas != [184, 239, 1032, 412]
             {
                 return Err("runtime-test: unexpected Studio Lite geometry".into());
             }
@@ -408,7 +410,10 @@ Usage:\n\
   liucast probe                 Inspect target, GPU, Blood and capabilities\n\
   liucast codecs                List codecs, profiles and generated headers\n\
   liucast encoders              List encoder backends and live/detected state\n\
-  liucast capture               List capture backends and live/detected state\n\
+  liucast capture               List capture backends and live/detected state
+  liucast diagnose [--cycles N] [--watch] [--mock NAME]
+                                 [--snapshot PATH] [--portal-session]
+                                 Repeatable peripheral/display/audio/GPU probe\n\
   liucast transports            List RTMP/RTMPS/SRT/WHIP availability\n\
   liucast hw-probe [--refresh] [--json] [--apply]\n\
   liucast hw-probe [--cache PATH] [--select-composition PCI]\n\
@@ -1663,7 +1668,7 @@ fn graph_command(arguments: &[String]) -> Result<(), String> {
     let usage = "usage: liucast graph list-presets | preset NAME --output PATH | validate PATH | migrate INPUT [--output PATH]";
     match arguments {
         [action] if action == "list-presets" => {
-            for name in liucast_graph::PRESETS {
+            for name in liucast_graph::preset_catalog() {
                 let graph = Graph::preset(name).map_err(|error| error.to_string())?;
                 let outputs = graph
                     .nodes
@@ -1920,6 +1925,7 @@ fn parse_record_options(arguments: &[String]) -> Result<RecordOptions, String> {
                     "nvenc" => Some(EncoderBackendKind::Nvenc),
                     "amf" => Some(EncoderBackendKind::Amf),
                     "qsv" => Some(EncoderBackendKind::Qsv),
+                    "videotoolbox" => Some(EncoderBackendKind::VideoToolbox),
                     _ => return Err("unknown --encoder".into()),
                 }
             }
@@ -4405,9 +4411,36 @@ mod tests {
     }
 
     #[test]
+    fn diagnose_mock_permission_denied_is_deterministic() {
+        let snapshot = std::env::temp_dir().join("liucast-diagnose-denied.snap");
+        assert!(run(vec![
+            "diagnose".into(),
+            "--mock".into(),
+            "permission-denied".into(),
+            "--cycles".into(),
+            "1".into(),
+            "--snapshot".into(),
+            snapshot.to_string_lossy().into_owned(),
+        ])
+        .is_ok());
+        let text = std::fs::read_to_string(&snapshot).unwrap();
+        assert!(text.contains("mock=permission-denied"), "{text}");
+        assert!(text.contains("overall=Denied"), "{text}");
+        assert!(text.contains("target_os="), "{text}");
+        assert!(text.contains("target_arch="), "{text}");
+        assert!(text.contains("backend_state="), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("token"), "{text}");
+        let _ = std::fs::remove_file(snapshot);
+    }
+
+    #[test]
     fn graph_commands_list_write_validate_and_migrate_lcg() {
         use liucast_graph::{CaptureNodeKind, NodeKind};
         assert!(run(vec!["graph".into(), "list-presets".into()]).is_ok());
+        assert_eq!(
+            liucast_graph::preset_catalog(),
+            vec!["16:9-twitch", "dual-16x9-9x16", "local-mkv-1min"]
+        );
         assert!(run(vec!["graph".into()]).is_err());
         assert!(run(vec!["graph".into(), "nope".into()]).is_err());
 

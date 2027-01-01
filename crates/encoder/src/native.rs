@@ -285,7 +285,19 @@ mod platform {
     use super::*;
 
     pub(crate) fn backends() -> Vec<Box<dyn EncoderBackend>> {
-        Vec::new()
+        vec![Box::new(NativeProbeBackend {
+            info: EncoderBackendInfo {
+                kind: EncoderBackendKind::VideoToolbox,
+                name: "VideoToolbox".into(),
+                hardware: true,
+                supported_codecs: vec![
+                    liucast_codec::Codec::Video(liucast_codec::VideoCodec::H264),
+                    liucast_codec::Codec::Video(liucast_codec::VideoCodec::H265),
+                ],
+                availability: Availability::Pending,
+                reason: "Pending: macOS VideoToolbox backend is not implemented".into(),
+            },
+        })]
     }
 }
 

@@ -1711,6 +1711,7 @@ fn availability_name(availability: Availability) -> &'static str {
         Availability::Live => "live",
         Availability::Detected => "detected",
         Availability::Contract => "contract",
+        Availability::Pending => "pending",
         Availability::Unavailable => "unavailable",
     }
 }
@@ -1720,6 +1721,7 @@ fn parse_availability(value: &str) -> Option<Availability> {
         "live" => Some(Availability::Live),
         "detected" => Some(Availability::Detected),
         "contract" => Some(Availability::Contract),
+        "pending" => Some(Availability::Pending),
         "unavailable" => Some(Availability::Unavailable),
         _ => None,
     }
@@ -1736,6 +1738,7 @@ fn parse_backend_kind(value: &str) -> Option<EncoderBackendKind> {
         "nvenc" => Some(EncoderBackendKind::Nvenc),
         "amf" => Some(EncoderBackendKind::Amf),
         "qsv" => Some(EncoderBackendKind::Qsv),
+        "videotoolbox" => Some(EncoderBackendKind::VideoToolbox),
         _ => None,
     }
 }

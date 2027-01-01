@@ -24,6 +24,7 @@ pub enum EncoderBackendKind {
     Nvenc,
     Amf,
     Qsv,
+    VideoToolbox,
 }
 
 impl EncoderBackendKind {
@@ -38,6 +39,7 @@ impl EncoderBackendKind {
             Self::Nvenc => "nvenc",
             Self::Amf => "amf",
             Self::Qsv => "qsv",
+            Self::VideoToolbox => "videotoolbox",
         }
     }
 
@@ -56,6 +58,8 @@ pub enum Availability {
     /// A protocol/session contract exists for this platform without a local
     /// runtime claim.
     Contract,
+    /// Platform backend is planned but not implemented.
+    Pending,
     /// The runtime or hardware was not found.
     Unavailable,
 }
@@ -506,7 +510,11 @@ impl EncoderRegistry {
             .filter(|(_, info)| {
                 required.iter().all(|codec| info.supports(*codec))
                     && (info.availability.is_live()
-                        || (allow_contract && info.availability != Availability::Unavailable))
+                        || (allow_contract
+                            && matches!(
+                                info.availability,
+                                Availability::Detected | Availability::Contract
+                            )))
             })
             .collect();
         if candidates.is_empty() {
@@ -526,7 +534,8 @@ impl EncoderRegistry {
                 Availability::Live => 0,
                 Availability::Detected => 1,
                 Availability::Contract => 2,
-                Availability::Unavailable => 3,
+                Availability::Pending => 3,
+                Availability::Unavailable => 4,
             };
             (
                 if info.availability.is_live() { 0 } else { 1 },

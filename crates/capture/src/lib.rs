@@ -1,3 +1,4 @@
+mod inspect;
 #[cfg(target_os = "linux")]
 mod linux;
 mod native;
@@ -12,6 +13,10 @@ use std::time::Instant;
 
 use liucast_codec::{AudioSampleFormat, PixelFormat, RawAudioBuffer, RawVideoFrame};
 
+pub use inspect::{
+    inspect_peripherals, AudioInspect, DisplayInspect, DrmCardInspect, PeripheralInspect,
+};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CaptureBackendKind {
     Synthetic,
@@ -23,6 +28,8 @@ pub enum CaptureBackendKind {
     WindowsGraphicsCapture,
     Alsa,
     Wasapi,
+    ScreenCaptureKit,
+    CoreAudio,
 }
 
 impl CaptureBackendKind {
@@ -37,6 +44,8 @@ impl CaptureBackendKind {
             Self::WindowsGraphicsCapture => "windows-graphics-capture",
             Self::Alsa => "alsa",
             Self::Wasapi => "wasapi",
+            Self::ScreenCaptureKit => "screencapturekit",
+            Self::CoreAudio => "coreaudio",
         }
     }
 }
@@ -46,6 +55,8 @@ pub enum CaptureAvailability {
     Live,
     Detected,
     Contract,
+    /// Platform backend is planned but not implemented.
+    Pending,
     Unavailable,
 }
 

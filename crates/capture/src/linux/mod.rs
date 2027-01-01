@@ -299,6 +299,91 @@ pub(crate) fn backends() -> Vec<Box<dyn CaptureBackend>> {
     backends
 }
 
+pub(crate) fn inspect_drm() -> Vec<drm::DrmInspect> {
+    drm::inspect_cards()
+}
+
+pub(crate) fn inspect_alsa() -> alsa::AlsaInspect {
+    alsa::inspect_default()
+}
+
+pub(crate) fn inspect_pipewire() -> (bool, bool) {
+    let library = dl::library_available(
+        "libpipewire-0.3.so.0",
+        &[
+            "pw_init",
+            "pw_stream_new_simple",
+            "pw_context_connect_fd",
+            "pw_stream_dequeue_buffer",
+        ],
+    );
+    let socket = std::env::var_os("PIPEWIRE_REMOTE").is_some() || runtime_file("pipewire-0");
+    (library, socket)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PortalInspect {
+    pub wayland: bool,
+    pub session_bus: bool,
+    pub dbus: bool,
+    pub pipewire: bool,
+    pub session: bool,
+    pub timeout_ms: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: u32,
+    pub error: String,
+}
+
+pub(crate) fn inspect_portal_idle() -> PortalInspect {
+    let (wayland, session_bus, dbus, pipewire) = inspect_portal();
+    PortalInspect {
+        wayland,
+        session_bus,
+        dbus,
+        pipewire,
+        session: false,
+        timeout_ms: 60_000,
+        width: 0,
+        height: 0,
+        stride: 0,
+        format: 0,
+        error: String::new(),
+    }
+}
+
+pub(crate) fn inspect_portal_session() -> PortalInspect {
+    let mut report = inspect_portal_idle();
+    match dbus::PortalSession::open() {
+        Ok(session) => {
+            report.session = true;
+            report.width = session.stream.width;
+            report.height = session.stream.height;
+            report
+        }
+        Err(error) => {
+            report.error = error.to_string();
+            report
+        }
+    }
+}
+
+pub(crate) fn inspect_portal() -> (bool, bool, bool, bool) {
+    let dbus = dl::library_available(
+        "libdbus-1.so.3",
+        &[
+            "dbus_bus_get_private",
+            "dbus_connection_send_with_reply_and_block",
+            "dbus_bus_add_match",
+        ],
+    );
+    let pipewire = inspect_pipewire().0;
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some() || runtime_file("wayland-0");
+    let session_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() || runtime_file("bus");
+    (wayland, session_bus, dbus, pipewire)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

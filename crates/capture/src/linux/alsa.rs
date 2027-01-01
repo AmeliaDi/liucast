@@ -394,3 +394,86 @@ pub(crate) fn open_alsa_audio(
         last_start_instant: None,
     }))
 }
+
+/// Opens the default capture PCM, applies 48 kHz / stereo / 100 ms latency,
+/// then closes it. This records device, rate, channels, recover availability
+/// and open/set_params failures without starting the capture thread.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AlsaInspect {
+    pub library: bool,
+    pub device: String,
+    pub rate: u32,
+    pub channels: u16,
+    pub latency_us: u32,
+    pub recover: bool,
+    pub error: String,
+}
+
+pub(crate) fn inspect_default() -> AlsaInspect {
+    let device = std::env::var("LIOCAST_ALSA_DEVICE")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "default".into());
+    let mut report = AlsaInspect {
+        library: false,
+        device: device.clone(),
+        rate: 0,
+        channels: 0,
+        latency_us: ALSA_LATENCY_US,
+        recover: false,
+        error: String::new(),
+    };
+    let api = match AlsaApi::load() {
+        Ok(api) => api,
+        Err(error) => {
+            report.error = error;
+            return report;
+        }
+    };
+    report.library = true;
+    report.recover = true;
+    if !std::path::Path::new("/dev/snd").is_dir() {
+        report.error = "/dev/snd not found".into();
+        return report;
+    }
+    let device_c = match CString::new(device.as_str()) {
+        Ok(name) => name,
+        Err(_) => {
+            report.error = "ALSA device contains NUL".into();
+            return report;
+        }
+    };
+    let mut pcm: *mut c_void = ptr::null_mut();
+    let status = unsafe { (api.open)(&mut pcm, device_c.as_ptr(), SND_PCM_STREAM_CAPTURE, 0) };
+    if status < 0 || pcm.is_null() {
+        report.error = format!("snd_pcm_open({device}) failed: {}", api.error_text(status));
+        return report;
+    }
+    let status = unsafe {
+        (api.set_params)(
+            pcm,
+            SND_PCM_FORMAT_S16_LE,
+            SND_PCM_ACCESS_RW_INTERLEAVED,
+            2,
+            48_000,
+            1,
+            ALSA_LATENCY_US,
+        )
+    };
+    if status < 0 {
+        report.error = format!(
+            "snd_pcm_set_params({device}) failed: {}",
+            api.error_text(status)
+        );
+        unsafe {
+            (api.close)(pcm);
+        }
+        return report;
+    }
+    unsafe {
+        (api.close)(pcm);
+    }
+    report.rate = 48_000;
+    report.channels = 2;
+    report
+}
