@@ -10,6 +10,7 @@ liucast-codec = { path = "../codec" }
 liucast-container = { path = "../container" }
 liucast-core = { path = "../core" }
 liucast-mkv = { path = "../mkv" }
+liucast-log = { path = "../log" }
 
 [lib]
 name = "liucast_media"

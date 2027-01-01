@@ -219,12 +219,25 @@ Cambios por versión en [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Ejecutar
 
-### Nuevo estudio independiente en Blood
+### Studio Lite y rediseño pendiente
 
-`cargo run -p liucast-app -- ui --blood-design` abre el nuevo diseño separado
-de la lógica del motor. Su geometría, textos, catálogo de nodos, navegación y estados locales
-se calculan en `blood/core/design.blood`; Rust rasteriza los comandos y adapta
-la entrada X11/Win32. La UI anterior sigue disponible con `ui`, sin el flag.
+`cargo run -p liucast-app -- ui` abre Studio Lite, el [editor nodal operativo](docs/phase2-nodal-editor.md).
+El [DAG tipado y su integración con Blood](docs/phase1-dag-obs.md) y los
+[widgets, simulcast y recuperación](docs/phase3-native-widgets.md) tienen sus
+propias guías. La referencia a OBS no implica integrar `libobs` ni sus plugins.
+
+**Pendiente: diseñar desde cero la interfaz definitiva.** No reutilizar la
+estética de Studio Lite ni de la maqueta Blood: sin pixel art, tipografía
+pixelada, scanlines ni ornamentos retro. Esta condición es visual; no elimina
+el procesamiento de imagen, el dithering de vídeo ni los monitores. El objetivo
+de 50 % de Blood en producción también sigue pendiente (2,963 % en el corte actual).
+
+### Maqueta funcional independiente en Blood
+
+`cargo run -p liucast-app -- ui --blood-design` abre la maqueta de integración,
+no el rediseño definitivo. Su geometría, textos, catálogo de nodos, navegación
+y estados locales se calculan en `blood/core/design.blood`; Rust rasteriza los
+comandos y adapta la entrada X11/Win32.
 
 PREVIEW y PROGRAMA usan buffers independientes del motor; editar PREVIEW no
 cambia PROGRAM hasta CORTAR. La captura independiente corre en Linux cuando

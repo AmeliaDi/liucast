@@ -7,6 +7,23 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
+mod engine;
+pub use engine::{
+    compile_fragment, dag_branch_masks, dag_branch_targets, dag_bypass_scope, dag_classify_rewires,
+    dag_compile, dag_degradation, dag_macro_budget, dag_order, dag_plan, dag_primary_route,
+    dag_primary_source_route, dag_reachability, dag_reaches, dag_rgb_stages, dag_solo_scope,
+    dag_validate_rewires, ebml_append_track_entry, ebml_block, ebml_cluster_prefix,
+    ebml_document_prefix, ebml_element_prefix, ebml_header, ebml_read_element,
+    ebml_streaming_header, ebml_track, ebml_track_kind, ebml_track_media, ebml_uint, mask_rgba,
+    mp4_box, mp4_fragment_fields, mp4_movie_init, mp4_run_samples, mp4_sample_entry,
+    mp4_track_init, pace_video, replay_start, shade_rgba, widget_branch, widget_events,
+    widget_metrics, widget_profile_order, widget_raster, widget_theme, DagAvailability, DagBypass,
+    DagDependency, DagEffectiveness, DagMedia, DagOrderError, DagRewireMode, DagStep, EbmlElement,
+    EbmlHeader, EbmlTrackKind, EbmlTrackMedia, FragmentLanguage, Mp4Box, Mp4FragmentBox,
+    Mp4FragmentFields, Mp4Sample, Mp4TrackInit, RgbStage, RgbStages, VideoPacing,
+    WidgetEventTarget, WidgetMetric, WidgetProfileNode, WIDGET_PROFILE_LIMIT,
+};
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CallbackSnapshot {
     pub calls: usize,
@@ -539,6 +556,7 @@ pub fn studio_geometry(
             "invalid studio layout ABI reply".into(),
         ));
     }
+
     Ok(StudioGeometry {
         left_width: output[1] as u16,
         right_width: output[2] as u16,
@@ -547,6 +565,175 @@ pub fn studio_geometry(
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StudioLiteGeometry {
+    pub physical: [usize; 2],
+    pub logical: [usize; 2],
+    pub scale: usize,
+    pub panels: [i32; 3],
+    pub canvas: [i32; 4],
+}
+
+pub const STUDIO_SCOPE_SAMPLES: usize = 256;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StudioMonitorFit {
+    pub image: [i32; 4],
+    pub insets: [[i32; 2]; 2],
+}
+
+pub fn studio_monitor_fit(
+    viewport: [u32; 2],
+    source: [u32; 2],
+) -> Result<StudioMonitorFit, BloodError> {
+    let [w, h] = viewport;
+    if w > i32::MAX as u32 || h > i32::MAX as u32 {
+        return Err(BloodError::BloodStatus(2));
+    }
+    let mut output = [0; 9];
+    global_runtime()?.studio_layout(&[7, w, h, source[0], source[1]], &mut output)?;
+    let [version, x, y, fw, fh, ax, ay, tx, ty] = output;
+    if version != 7
+        || !(1..=w).contains(&fw)
+        || !(1..=h).contains(&fh)
+        || x != (w - fw) / 2
+        || y != (h - fh) / 2
+        || ax > fw / 4
+        || ay > fh / 4
+        || tx > fw / 4
+        || ty > fh / 4
+        || ax > tx
+        || ay > ty
+    {
+        return Err(BloodError::BloodStatus(-1));
+    }
+    Ok(StudioMonitorFit {
+        image: [x, y, fw, fh].map(|value| value as i32),
+        insets: [[ax as i32, ay as i32], [tx as i32, ty as i32]],
+    })
+}
+
+pub fn studio_graph_zoom(
+    previous: u16,
+    steps: i32,
+    cursor_offset: [i32; 2],
+    pan: [i32; 2],
+) -> Result<(u16, [i32; 2]), BloodError> {
+    let [x, y] = cursor_offset.map(|v| v as u32);
+    let [pan_x, pan_y] = pan.map(|v| v as u32);
+    let mut reply = [0; 4];
+    global_runtime()?.studio_layout(
+        &[8, u32::from(previous), steps as u32, x, y, pan_x, pan_y],
+        &mut reply,
+    )?;
+    let [8, zoom, x, y] = reply else {
+        return Err(BloodError::BloodStatus(-1));
+    };
+    if !(25..=200).contains(&zoom) {
+        return Err(BloodError::BloodStatus(-1));
+    }
+    Ok((zoom as u16, [x as i32, y as i32]))
+}
+
+pub enum GraphPointerTransform {
+    Point([i32; 2]),
+    Delta,
+    Pan([i32; 2]),
+}
+
+pub fn studio_graph_pointer(
+    transform: GraphPointerTransform,
+    zoom: u16,
+    position: [i32; 2],
+    origin: [i32; 2],
+) -> Result<[i32; 2], BloodError> {
+    let (mode, pan) = match transform {
+        GraphPointerTransform::Point(pan) => (0, pan),
+        GraphPointerTransform::Delta => (1, [0; 2]),
+        GraphPointerTransform::Pan(pan) => (2, pan),
+    };
+    let [x, y] = position.map(|value| value as u32);
+    let [ox, oy] = origin.map(|value| value as u32);
+    let [px, py] = pan.map(|value| value as u32);
+    let mut reply = [0; 3];
+    global_runtime()?.studio_layout(
+        &[9, mode, u32::from(zoom), x, y, ox, oy, px, py],
+        &mut reply,
+    )?;
+    let [9, x, y] = reply else {
+        return Err(BloodError::BloodStatus(-1));
+    };
+    Ok([x as i32, y as i32])
+}
+
+pub fn studio_panel_resize(axis: u8, extent: u32, cursor: u32) -> Result<u16, BloodError> {
+    let bounds = match axis {
+        0 => 120..=320,
+        1 => 140..=360,
+        2 => 100..=280,
+        _ => return Err(BloodError::BloodStatus(2)),
+    };
+    let mut reply = [0; 2];
+    global_runtime()?.studio_layout(&[10, u32::from(axis), extent, cursor], &mut reply)?;
+    match reply {
+        [10, size] if bounds.contains(&size) => Ok(size as u16),
+        _ => Err(BloodError::BloodStatus(-1)),
+    }
+}
+
+pub fn studio_luma_scope(samples: &[u32]) -> Result<[u32; 16], BloodError> {
+    if samples.is_empty() || samples.len() > STUDIO_SCOPE_SAMPLES {
+        return Err(BloodError::BloodStatus(2));
+    }
+    let mut input = [6; STUDIO_SCOPE_SAMPLES + 1];
+    input[1..=samples.len()].copy_from_slice(samples);
+    let mut output = [0; 17];
+    global_runtime()?.studio_layout(&input[..=samples.len()], &mut output)?;
+    let mut bins = [0; 16];
+    bins.copy_from_slice(&output[1..]);
+    if output[0] != 6 || bins.iter().copied().map(u64::from).sum::<u64>() != samples.len() as u64 {
+        return Err(BloodError::BloodStatus(-1));
+    }
+    Ok(bins)
+}
+
+pub fn studio_lite_geometry(
+    width: u32,
+    height: u32,
+    scale: u16,
+    panels: [u16; 3],
+) -> Result<StudioLiteGeometry, BloodError> {
+    let [left, right, monitors] = panels.map(u32::from);
+    let input = [5, width, height, u32::from(scale), left, right, monitors];
+    let mut output = [0; 11];
+    global_runtime()?.studio_layout(&input, &mut output)?;
+    let [version, width, height, scale, w, h, left, right, monitors, cw, ch] = output;
+    if version != 5
+        || !(960..=3840).contains(&width)
+        || !(540..=2160).contains(&height)
+        || !(100..=150).contains(&scale)
+        || !(960..=3840).contains(&w)
+        || !(540..=2160).contains(&h)
+        || w != (width * 100).div_ceil(scale)
+        || h != (height * 100).div_ceil(scale)
+        || !(120..=w / 4).contains(&left)
+        || !(140..=w / 3).contains(&right)
+        || !(100..=h / 2).contains(&monitors)
+        || cw != w - left - right - 8
+        || ch != h - 103 - monitors
+    {
+        return Err(BloodError::Unavailable(
+            "invalid Studio Lite geometry reply".into(),
+        ));
+    }
+    Ok(StudioLiteGeometry {
+        physical: [width as usize, height as usize],
+        logical: [w as usize, h as usize],
+        scale: scale as usize,
+        panels: [left as i32, right as i32, monitors as i32],
+        canvas: [left as i32 + 4, monitors as i32 + 79, cw as i32, ch as i32],
+    })
+}
 #[cfg(all(not(blood_stub), target_os = "windows"))]
 mod windows {
     use super::*;
@@ -555,6 +742,7 @@ mod windows {
 
     type ProbeFn = unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> i32;
     type StudioLayoutFn = unsafe extern "C" fn(*const u32, usize, *mut u32, usize) -> i32;
+    type VideoPacingFn = unsafe extern "C" fn(*const u64, usize, *mut u64, usize) -> i32;
     type TrapCodeFn = unsafe extern "C" fn() -> i32;
     type TrapMessageFn = unsafe extern "C" fn() -> *const c_char;
     type ThreadEnterFn = unsafe extern "C" fn() -> i32;
@@ -574,6 +762,8 @@ mod windows {
         module: *mut c_void,
         pub(super) probe: ProbeFn,
         pub(super) studio_layout: StudioLayoutFn,
+        pub(super) dag_order: Option<StudioLayoutFn>,
+        pub(super) video_pacing: VideoPacingFn,
         pub(super) trap_code: TrapCodeFn,
         pub(super) trap_message: TrapMessageFn,
         pub(super) thread_enter: ThreadEnterFn,
@@ -608,24 +798,31 @@ mod windows {
             macro_rules! symbol {
                 ($name:literal, $ty:ty) => {{
                     // SAFETY: `module` is valid; the symbol names include a NUL.
-                    let raw = unsafe { GetProcAddress(module, concat!($name, "\0").as_ptr()) }
-                        .ok_or_else(|| {
-                            BloodError::Unavailable(format!("missing Blood symbol {}", $name))
-                        })?;
-                    // SAFETY: Blood's generated header defines this exact ABI.
-                    unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(raw) }
+                    unsafe { GetProcAddress(module, concat!($name, "\0").as_ptr()) }.map(|raw| {
+                        // SAFETY: Blood's generated header defines this exact ABI.
+                        unsafe {
+                            std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(raw)
+                        }
+                    })
                 }};
+                (required $name:literal, $ty:ty) => {
+                    symbol!($name, $ty).ok_or_else(|| {
+                        BloodError::Unavailable(format!("missing Blood symbol {}", $name))
+                    })?
+                };
             }
 
             let loaded = (|| {
                 Ok(Self {
                     module,
-                    probe: symbol!("liucast_blood_probe_pure", ProbeFn),
-                    studio_layout: symbol!("liucast_blood_studio_layout_v1", StudioLayoutFn),
-                    trap_code: symbol!("blood_last_trap_code", TrapCodeFn),
-                    trap_message: symbol!("blood_last_trap_msg", TrapMessageFn),
-                    thread_enter: symbol!("blood_thread_enter", ThreadEnterFn),
-                    thread_leave: symbol!("blood_thread_leave", ThreadLeaveFn),
+                    probe: symbol!(required "liucast_blood_probe_pure", ProbeFn),
+                    studio_layout: symbol!(required "liucast_blood_studio_layout_v1", StudioLayoutFn),
+                    dag_order: symbol!("liucast_blood_dag_order_v1", StudioLayoutFn),
+                    video_pacing: symbol!(required "liucast_blood_video_pacing_v1", VideoPacingFn),
+                    trap_code: symbol!(required "blood_last_trap_code", TrapCodeFn),
+                    trap_message: symbol!(required "blood_last_trap_msg", TrapMessageFn),
+                    thread_enter: symbol!(required "blood_thread_enter", ThreadEnterFn),
+                    thread_leave: symbol!(required "blood_thread_leave", ThreadLeaveFn),
                 })
             })();
             if loaded.is_err() {

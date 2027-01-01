@@ -1,9 +1,10 @@
 # Fase 3: RTMP/RTMPS manual + grabación simultánea
 
 > **Documento histórico.** Describe la implementación GStreamer archivada en
-> `legacy/gstreamer-gtk`. El workspace portable tiene un cliente RTMP interno
-> para pruebas de protocolo, pero RTMPS, la codificación multimedia y la emisión
-> real no están disponibles.
+> `legacy/gstreamer-gtk`. Para el workspace portable actual, consultar
+> [simulcast y recuperación](phase3-native-widgets.md#simulcast-y-pruebas-de-resiliencia).
+> La grabación nativa y el simulcast RTMPS se probaron con receptores locales;
+> eso no acredita emisión real a proveedores.
 
 ## Arquitectura
 

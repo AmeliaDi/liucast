@@ -2,9 +2,11 @@
 //! VA-API H.264 + PCM through `liucast-stream` into a local MKV.
 
 use crate::outln;
+use crate::widget_runtime::{widget_for_output, widget_sources, OverlayWorker};
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_int;
+use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -25,6 +27,10 @@ use liucast_encoder::{
     Availability, EncoderBackend as _, EncoderSession, EncoderSettings, RateControl,
     SoftwareBackend, VaapiBackend,
 };
+use liucast_graph::realtime::{
+    frame_exchange, Backend, FrameControl, FrameState, Kernel, NodeId, NodeStatus, Plan, Prepared,
+    Step, TickError, Wire,
+};
 use liucast_graph::{
     BranchPlan, DegradeReason, FilterKind, Graph, GraphNode, NodeAvailability, NodeKind,
     NodeThumbnail, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH,
@@ -37,10 +43,9 @@ use liucast_stream::{
 };
 use liucast_ui_core::{RecordingMetrics, CANVAS_LANDSCAPE, CANVAS_PORTRAIT};
 use liucast_video::{
-    apply_chroma_key, apply_lut_frame, apply_lut_frame_with_effects, blend_layer_into,
-    expand_padding_byte, parse_cube, solid_frame, BayerSize, ChromaKeyConfig, ColorInfo,
-    ColorSpace, CompositeConfig, Compositor, LumaKeyConfig, Lut, LutSpace, NoiseConfig,
-    PixelEffects, TransferFunction,
+    apply_chroma_key, apply_lut_frame, apply_lut_frame_with_effects, flatten_keyed_frame,
+    BayerSize, ChromaKeyConfig, ColorInfo, ColorSpace, CompositeConfig, Compositor, LumaKeyConfig,
+    Lut, LutSpace, NoiseConfig, PixelEffects, TransferFunction,
 };
 
 const TIMELINE_TIMEBASE_NUM: u32 = 1;
@@ -51,9 +56,39 @@ const TIMELINE_TIMEBASE_DEN: u32 = 1_000_000_000;
 /// portrait canvas (modelled as the TikTok output node, recorded locally).
 const GRAPH_RECORD_NODE: u64 = 4;
 const GRAPH_PORTRAIT_NODE: u64 = 6;
+const SIMULCAST_TWITCH_ID: u64 = 10;
+const SIMULCAST_YOUTUBE_ID: u64 = 11;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RecoveryProbe {
+    #[default]
+    Disabled,
+    Injected,
+    ObserveDeviceError,
+}
+
+impl RecoveryProbe {
+    fn verify(self, switch_frame: Option<usize>, encoded_frames: usize) -> Result<(), String> {
+        if self == Self::Disabled {
+            return Ok(());
+        }
+        match switch_frame {
+            None => {
+                Err("GPU recovery harness did not observe a switch to the spare encoder".into())
+            }
+            Some(frame) if encoded_frames.saturating_sub(frame) < 2 => {
+                Err("GPU recovery harness did not emit another frame after the fallback IDR".into())
+            }
+            Some(_) => Ok(()),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct RecordLiveOptions {
+    recovery_probe: RecoveryProbe,
+    simulcast: bool,
+    require_simulcast_delivery: bool,
     output: Option<PathBuf>,
     duration: Duration,
     fps: u32,
@@ -69,6 +104,7 @@ struct RecordLiveOptions {
     pipewire_target: Option<String>,
     audio_device: Option<String>,
     device: Option<PathBuf>,
+    fallback_device: Option<PathBuf>,
     queue_capacity: usize,
     dual_output: Option<PathBuf>,
     dual_width: u32,
@@ -81,6 +117,8 @@ struct RecordLiveOptions {
     graph: Option<PathBuf>,
     /// Owned PROGRAM graph supplied by the UI, without an intermediate file.
     program_graph: Option<Graph>,
+    widget_profile: Option<PathBuf>,
+    widget_events: Option<PathBuf>,
     // --- Video filters (LUT / chroma-luma key / color-dither-noise) -------
     /// `--lut PATH`: `.cube` LUT applied to 4-byte frames (validated at parse).
     lut: Option<PathBuf>,
@@ -124,6 +162,9 @@ struct RecordLiveOptions {
 impl Default for RecordLiveOptions {
     fn default() -> Self {
         Self {
+            recovery_probe: RecoveryProbe::Disabled,
+            simulcast: false,
+            require_simulcast_delivery: false,
             output: None,
             duration: Duration::from_secs(10),
             fps: 30,
@@ -139,6 +180,7 @@ impl Default for RecordLiveOptions {
             pipewire_target: None,
             audio_device: None,
             device: None,
+            fallback_device: None,
             queue_capacity: 2_048,
             dual_output: None,
             dual_width: 1_080,
@@ -150,6 +192,8 @@ impl Default for RecordLiveOptions {
             solo_nodes: Vec::new(),
             graph: None,
             program_graph: None,
+            widget_profile: None,
+            widget_events: None,
             lut: None,
             lut_intensity: None,
             lut_space_in: None,
@@ -181,6 +225,16 @@ fn parse_record_live_options(arguments: &[String]) -> Result<RecordLiveOptions, 
     let mut index = 0;
     while index < arguments.len() {
         let option = arguments[index].as_str();
+        if option == "--simulcast" {
+            options.simulcast = true;
+            index += 1;
+            continue;
+        }
+        if option == "--require-simulcast-delivery" {
+            options.require_simulcast_delivery = true;
+            index += 1;
+            continue;
+        }
         let value = arguments
             .get(index + 1)
             .ok_or_else(|| format!("missing value for {option}"))?;
@@ -234,11 +288,13 @@ fn parse_record_live_options(arguments: &[String]) -> Result<RecordLiveOptions, 
             "--mute-node" => options.mute_nodes.push(parse_number(value, option)?),
             "--solo-node" => options.solo_nodes.push(parse_number(value, option)?),
             "--graph" => options.graph = Some(PathBuf::from(value)),
+            "--fallback-device" => options.fallback_device = Some(PathBuf::from(value)),
+            "--widgets" => options.widget_profile = Some(PathBuf::from(value)),
+            "--widget-events" => options.widget_events = Some(PathBuf::from(value)),
             "--lut" => {
                 let path = PathBuf::from(value);
-                let text = std::fs::read_to_string(&path)
+                liucast_video::lut::read_cube(&path)
                     .map_err(|error| format!("--lut {}: {error}", path.display()))?;
-                parse_cube(&text).map_err(|error| format!("--lut {}: {error}", path.display()))?;
                 options.lut = Some(path);
             }
             "--lut-intensity" => {
@@ -338,6 +394,14 @@ fn parse_record_live_options(arguments: &[String]) -> Result<RecordLiveOptions, 
     }
     if options.sample_rate == 0 || options.channels == 0 || options.channels > 8 {
         return Err("--sample-rate must be non-zero and --channels must be 1..=8".into());
+    }
+    if options.require_simulcast_delivery && !options.simulcast {
+        return Err("--require-simulcast-delivery requires --simulcast".into());
+    }
+    if options.simulcast
+        && (options.audio_codec != AudioCodec::AacLc || options.video_source == "synthetic")
+    {
+        return Err("--simulcast requires real video capture and AAC-LC audio".into());
     }
     if options.audio_codec == AudioCodec::AacLc {
         if !matches!(options.sample_rate, 44_100 | 48_000) {
@@ -637,6 +701,46 @@ fn broadcast(stream: &Arc<Mutex<MultiStream>>, packet: &EncodedPacket) -> Result
     Ok(())
 }
 
+#[derive(Clone)]
+enum PacketDispatch {
+    Queued(mpsc::SyncSender<EncodedPacket>),
+    #[cfg(test)]
+    Direct(Arc<Mutex<MultiStream>>),
+}
+
+impl PacketDispatch {
+    fn start(
+        stream: &Arc<Mutex<MultiStream>>,
+        capacity: usize,
+    ) -> Result<(Self, JoinHandle<Result<(), String>>), String> {
+        let (tx, rx) = mpsc::sync_channel::<EncodedPacket>(capacity);
+        let stream = Arc::clone(stream);
+        let join = thread::Builder::new()
+            .name("liucast-packet-dispatch".into())
+            .spawn(move || {
+                while let Ok(packet) = rx.recv() {
+                    broadcast(&stream, &packet)?;
+                }
+                Ok(())
+            })
+            .map_err(|error| format!("spawn packet dispatch: {error}"))?;
+        Ok((Self::Queued(tx), join))
+    }
+
+    fn send(&self, packet: EncodedPacket) -> Result<(), String> {
+        match self {
+            Self::Queued(tx) => tx.try_send(packet).map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => {
+                    "packet dispatch full; cannot preserve MKV continuity".into()
+                }
+                mpsc::TrySendError::Disconnected(_) => "packet dispatch stopped".into(),
+            }),
+            #[cfg(test)]
+            Self::Direct(stream) => broadcast(stream, &packet),
+        }
+    }
+}
+
 fn record_error(
     slot: &Arc<Mutex<Option<String>>>,
     stop: &Arc<AtomicBool>,
@@ -736,6 +840,8 @@ impl PreviewSlot {
 /// Latest preview frames, audio peak levels and node thumbnails drained by the
 /// UI thread.
 pub(crate) struct PreviewUpdate {
+    pub health: liucast_ui_core::PreviewHealth,
+    pub widget_thumbnails: Arc<BTreeMap<u64, NodeThumbnail>>,
     /// `(canvas, seq, width, height, pixels)` per changed monitor.
     pub frames: Vec<(u64, u64, u32, u32, Vec<u32>)>,
     /// `(node, thumbnail)` pairs changed since the previous drain.
@@ -757,6 +863,11 @@ pub(crate) struct PreviewUpdate {
 // SIMD downscale/color kernel or a DMA-BUF/VA-API surface import so the
 // capture thread never touches preview pixels.
 pub(crate) struct PreviewSink {
+    preview_saturated: AtomicBool,
+    preview_stalled: AtomicBool,
+    filters_bypassed: AtomicBool,
+    widgets_degraded: AtomicBool,
+    widget_thumbnails: Mutex<Arc<BTreeMap<u64, NodeThumbnail>>>,
     landscape: Mutex<PreviewSlot>,
     portrait: Mutex<PreviewSlot>,
     thumbnails: Mutex<BTreeMap<u64, NodeThumbnail>>,
@@ -786,6 +897,11 @@ pub(crate) struct PreviewSink {
 impl PreviewSink {
     pub(crate) fn new() -> Self {
         Self {
+            preview_saturated: AtomicBool::new(false),
+            preview_stalled: AtomicBool::new(false),
+            filters_bypassed: AtomicBool::new(false),
+            widgets_degraded: AtomicBool::new(false),
+            widget_thumbnails: Mutex::default(),
             landscape: Mutex::new(PreviewSlot::new()),
             portrait: Mutex::new(PreviewSlot::new()),
             thumbnails: Mutex::new(BTreeMap::new()),
@@ -844,14 +960,20 @@ impl PreviewSink {
         if let Some(label) = self.encoder.get() {
             metrics.encoder = label;
         }
-        if let Ok(mut guard) = self.live_metrics.lock() {
+        if let Ok(mut guard) = self.live_metrics.try_lock() {
             *guard = metrics;
         }
     }
 
     /// Publishes the last captured/composed frame for `canvas`. Never blocks
-    /// the recording workers: a poisoned mutex simply skips the preview.
+    /// the recording workers: an occupied or poisoned slot skips the preview.
     pub(crate) fn publish_frame(&self, canvas: u64, frame: &RawVideoFrame, now_ns: u64) {
+        if self.publish_monitor(canvas, frame, now_ns) && canvas == CANVAS_LANDSCAPE {
+            self.store_thumbnail(PREVIEW_SCREEN_NODE, frame);
+        }
+    }
+
+    fn publish_monitor(&self, canvas: u64, frame: &RawVideoFrame, now_ns: u64) -> bool {
         let (slot, target_width, target_height) = match canvas {
             CANVAS_LANDSCAPE => (
                 &self.landscape,
@@ -863,18 +985,29 @@ impl PreviewSink {
                 PREVIEW_PORTRAIT_WIDTH,
                 PREVIEW_PORTRAIT_HEIGHT,
             ),
-            _ => return,
+            _ => return false,
         };
-        let published = match slot.lock() {
-            Ok(mut guard) => guard.publish(target_width, target_height, frame, now_ns),
-            Err(_) => false,
-        };
-        if published && canvas == CANVAS_LANDSCAPE {
-            self.store_thumbnail(PREVIEW_SCREEN_NODE, frame);
+        match slot.try_lock() {
+            Ok(mut guard) => {
+                let overwritten = guard.pending;
+                let published = guard.publish(target_width, target_height, frame, now_ns);
+                if overwritten && published {
+                    self.preview_saturated.store(true, Ordering::Relaxed);
+                }
+                published
+            }
+            Err(_) => {
+                self.preview_saturated.store(true, Ordering::Relaxed);
+                false
+            }
         }
     }
 
     fn store_thumbnail(&self, node: u64, frame: &RawVideoFrame) {
+        let Ok(mut guard) = self.thumbnails.try_lock() else {
+            self.preview_saturated.store(true, Ordering::Relaxed);
+            return;
+        };
         let mut pixels = Vec::new();
         if !downscale_frame_to_rgb(frame, THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT, &mut pixels) {
             return;
@@ -888,10 +1021,8 @@ impl PreviewSink {
         else {
             return;
         };
-        if let Ok(mut guard) = self.thumbnails.lock() {
-            guard.insert(node, thumbnail);
-            self.thumbs_dirty.store(true, Ordering::Release);
-        }
+        guard.insert(node, thumbnail);
+        self.thumbs_dirty.store(true, Ordering::Release);
     }
 
     /// Publishes the microphone level as three bit bars (node `MIC ALSA`),
@@ -930,7 +1061,7 @@ impl PreviewSink {
         let Some(thumbnail) = NodeThumbnail::new(seq, width, height, pixels) else {
             return;
         };
-        if let Ok(mut guard) = self.thumbnails.lock() {
+        if let Ok(mut guard) = self.thumbnails.try_lock() {
             guard.insert(PREVIEW_MIC_NODE, thumbnail);
             self.thumbs_dirty.store(true, Ordering::Release);
         }
@@ -966,6 +1097,18 @@ impl PreviewSink {
             .map(|guard| *guard)
             .unwrap_or_default();
         PreviewUpdate {
+            health: liucast_ui_core::PreviewHealth {
+                saturated: self.preview_saturated.swap(false, Ordering::Relaxed),
+                stalled: self.preview_stalled.load(Ordering::Relaxed),
+                filters_bypassed: self.filters_bypassed.load(Ordering::Relaxed),
+                widgets_degraded: self.widgets_degraded.load(Ordering::Relaxed),
+            },
+            widget_thumbnails: Arc::clone(
+                &self
+                    .widget_thumbnails
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
             frames,
             thumbnails,
             mic_level,
@@ -1182,8 +1325,8 @@ fn downscale_frame_to_rgb(
 
 #[derive(Clone)]
 struct WorkerShared {
-    stream: Arc<Mutex<MultiStream>>,
-    portrait_stream: Option<Arc<Mutex<MultiStream>>>,
+    stream: PacketDispatch,
+    portrait_stream: Option<PacketDispatch>,
     metrics: Arc<Mutex<PipelineMetrics>>,
     stop: Arc<AtomicBool>,
     error_slot: Arc<Mutex<Option<String>>>,
@@ -1200,12 +1343,15 @@ impl WorkerShared {
     /// Records the first 9:16 failure without stopping the pipeline: the
     /// optional portrait lane degrades while the 16:9 MKV recording continues.
     fn portrait_error(&self, message: impl Into<String>) {
-        let message = message.into();
-        if let Ok(mut slot) = self.portrait_error.lock() {
-            if slot.is_none() {
-                liucast_log::error!("app::record_live", "9:16 lane degraded: {message}");
-                *slot = Some(message);
-            }
+        record_portrait_error(&self.portrait_error, message.into());
+    }
+}
+
+fn record_portrait_error(slot: &Mutex<Option<String>>, message: String) {
+    if let Ok(mut slot) = slot.try_lock() {
+        if slot.is_none() {
+            liucast_log::error!("app::record_live", "9:16 lane degraded: {message}");
+            *slot = Some(message);
         }
     }
 }
@@ -1213,16 +1359,15 @@ impl WorkerShared {
 /// Audio packets are shared by both MKV recorders (track 2), so every audio
 /// packet is broadcast to the landscape stream and, when enabled, to the
 /// portrait stream.
-fn broadcast_all(shared: &WorkerShared, packet: &EncodedPacket) -> Result<(), String> {
-    broadcast(&shared.stream, packet)?;
+fn broadcast_all(shared: &WorkerShared, packet: EncodedPacket) -> Result<(), String> {
     if let Some(stream) = &shared.portrait_stream {
-        if let Err(error) = broadcast(stream, packet) {
+        if let Err(error) = stream.send(packet.clone()) {
             // The 9:16 lane is optional: a slow or failed portrait sink must
             // never stop the 16:9 recording.
             shared.portrait_error(format!("portrait audio broadcast: {error}"));
         }
     }
-    Ok(())
+    shared.stream.send(packet)
 }
 
 /// Compiles the `local-mkv-1min` preset with the CLI `--bypass-node`,
@@ -1314,8 +1459,14 @@ struct LutStage {
 /// effects are disabled for that session; `antes` keeps effects fused.
 #[derive(Clone, Debug)]
 struct FilterChain {
+    lut_rejected: bool,
+    runtime_lut_bypassed: bool,
+    runtime_key_bypassed: bool,
+    plan: Option<Prepared<(), FilterFailure>>,
     lut: Option<LutStage>,
     key: Option<ChromaKeyConfig>,
+    key_node: Option<u64>,
+    lut_node: Option<u64>,
     effects: PixelEffects,
     lut_order_after: bool,
     color_info: ColorInfo,
@@ -1324,6 +1475,121 @@ struct FilterChain {
     /// fused effects stay on the conversion path.
     rgb_filters_supported: bool,
     warned_non_4byte: bool,
+}
+
+type FilterTap<'a> = &'a dyn Fn(Kernel, &RawVideoFrame);
+
+#[derive(Clone, Copy, Debug)]
+enum FilterFailure {
+    MissingKey,
+    MissingLut,
+    KeyFrame,
+    LutFrame,
+    UnexpectedKernel,
+}
+
+struct LiveFilterBackend<'a> {
+    frame: &'a mut RawVideoFrame,
+    key: Option<&'a ChromaKeyConfig>,
+    lut: Option<&'a LutStage>,
+    effects: PixelEffects,
+    lut_order_after: bool,
+    tap: Option<FilterTap<'a>>,
+}
+
+impl Backend<(), FilterFailure> for LiveFilterBackend<'_> {
+    fn evaluate(
+        &mut self,
+        _pts_ns: u64,
+        step: &Step,
+        _upstream: &[Option<()>],
+    ) -> Result<Option<()>, FilterFailure> {
+        if step.kernel == Kernel::VideoSource {
+            return Ok(Some(()));
+        }
+        match step.kernel {
+            Kernel::KeyAlpha => {
+                let key = self.key.ok_or(FilterFailure::MissingKey)?;
+                apply_chroma_key(self.frame, key).map_err(|_| FilterFailure::KeyFrame)?;
+            }
+            Kernel::Lut1d | Kernel::Lut3d => {
+                let stage = self.lut.ok_or(FilterFailure::MissingLut)?;
+                if self.lut_order_after {
+                    apply_lut_frame_with_effects(
+                        self.frame,
+                        &stage.lut,
+                        stage.intensity,
+                        stage.space_in,
+                        stage.space_out,
+                        stage.tetrahedral,
+                        self.effects,
+                        true,
+                    )
+                } else {
+                    apply_lut_frame(
+                        self.frame,
+                        &stage.lut,
+                        stage.intensity,
+                        stage.space_in,
+                        stage.space_out,
+                        stage.tetrahedral,
+                    )
+                }
+                .map_err(|_| FilterFailure::LutFrame)?;
+            }
+            _ => return Err(FilterFailure::UnexpectedKernel),
+        }
+        if let Some(tap) = self.tap {
+            tap(step.kernel, self.frame);
+        }
+        Ok(Some(()))
+    }
+}
+
+fn compile_live_chain(kernels: impl IntoIterator<Item = Kernel>) -> Result<Plan, String> {
+    let id = |local| NodeId {
+        scene: Vec::new(),
+        local,
+    };
+    let mut nodes = BTreeMap::new();
+    let mut wires = Vec::new();
+    for (index, kernel) in kernels.into_iter().enumerate() {
+        let local = index as u64;
+        nodes.insert(id(local), kernel);
+        if local > 0 {
+            wires.push(Wire {
+                from: id(local - 1),
+                to: id(local),
+                port: 0,
+            });
+        }
+    }
+    Plan::compile(&nodes, &wires).map_err(|error| format!("plan DAG: {error:?}"))
+}
+
+fn compile_live_filters(
+    key: bool,
+    lut: Option<&LutStage>,
+    lut_first: bool,
+) -> Result<Option<Plan>, String> {
+    if !key && lut.is_none() {
+        return Ok(None);
+    }
+    let lut_kernel = lut.map(|stage| {
+        if stage.lut.is_3d() {
+            Kernel::Lut3d
+        } else {
+            Kernel::Lut1d
+        }
+    });
+    let key_kernel = key.then_some(Kernel::KeyAlpha);
+    let stages = if lut_first {
+        [lut_kernel, key_kernel]
+    } else {
+        [key_kernel, lut_kernel]
+    };
+    compile_live_chain(std::iter::once(Kernel::VideoSource).chain(stages.into_iter().flatten()))
+        .map(Some)
 }
 
 fn node_bool(node: &GraphNode, key: &str, default: bool) -> bool {
@@ -1363,16 +1629,34 @@ impl FilterChain {
         active: &[u64],
         rgb_filters_supported: bool,
     ) -> Result<Self, String> {
-        let active_node = |wanted: NodeKind| -> Option<&GraphNode> {
-            active
-                .iter()
-                .rev()
-                .filter_map(|id| graph.node(*id))
-                .find(|node| node.kind == wanted)
-        };
-        let lut_node = active_node(NodeKind::Filter(FilterKind::Lut));
-        let key_node = active_node(NodeKind::Filter(FilterKind::ChromaKey));
-        let color_node = active_node(NodeKind::Filter(FilterKind::ColorDitherNoise));
+        Self::build_with_order(options, graph, active, rgb_filters_supported, false)
+    }
+
+    fn build_with_order(
+        options: &RecordLiveOptions,
+        graph: &Graph,
+        active: &[u64],
+        rgb_filters_supported: bool,
+        follow_wires: bool,
+    ) -> Result<Self, String> {
+        use liucast_blood::RgbStage;
+        let kinds: Vec<_> = active
+            .iter()
+            .map(|id| match graph.node(*id).map(|node| node.kind) {
+                Some(NodeKind::Filter(FilterKind::Lut)) => RgbStage::Lut,
+                Some(NodeKind::Filter(FilterKind::ChromaKey)) => RgbStage::Key,
+                Some(NodeKind::Filter(FilterKind::ColorDitherNoise)) => RgbStage::Color,
+                _ => RgbStage::Other,
+            })
+            .collect();
+        let selected = liucast_blood::dag_rgb_stages(&kinds)
+            .map_err(|error| format!("etapas RGB del DAG: {error:?}"))?;
+        let stage_node = |slot: Option<usize>| slot.and_then(|slot| graph.node(active[slot]));
+        let (lut_node, key_node, color_node) = (
+            stage_node(selected.lut),
+            stage_node(selected.key),
+            stage_node(selected.color),
+        );
 
         // --- LUT ---------------------------------------------------------
         let lut_path = match &options.lut {
@@ -1383,28 +1667,40 @@ impl FilterChain {
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from),
         };
-        let lut = match lut_path {
-            Some(path) => {
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|error| format!("lut {}: {error}", path.display()))?;
-                let lut = parse_cube(&text)
-                    .map_err(|error| format!("lut {}: {error}", path.display()))?;
-                let intensity = options
-                    .lut_intensity
-                    .unwrap_or_else(|| {
-                        lut_node.map_or(100, |node| node_u8(node, "lut_intensity", 100))
-                    })
-                    .min(100);
-                let space_in = LutSpace::from_index(options.lut_space_in.unwrap_or_else(|| {
+        let mut lut_rejected = false;
+        let lut = if let Some(path) = lut_path {
+            let lut = match liucast_video::lut::read_cube(&path) {
+                Ok(lut) => Some(lut),
+                Err(error) if options.lut.is_some() => {
+                    return Err(format!("lut {}: {error}", path.display()))
+                }
+                Err(error) => {
+                    lut_rejected = true;
+                    liucast_log::warn!(
+                        "app::record_live",
+                        "LUT omitida ({}): {error}",
+                        path.display()
+                    );
+                    None
+                }
+            };
+            let intensity = options
+                .lut_intensity
+                .unwrap_or_else(|| lut_node.map_or(100, |node| node_u8(node, "lut_intensity", 100)))
+                .min(100);
+            let space_in =
+                LutSpace::from_index(options.lut_space_in.unwrap_or_else(|| {
                     lut_node.map_or(1, |node| node_u8(node, "lut_space_in", 1))
                 }));
-                let space_out = LutSpace::from_index(options.lut_space_out.unwrap_or_else(|| {
+            let space_out =
+                LutSpace::from_index(options.lut_space_out.unwrap_or_else(|| {
                     lut_node.map_or(1, |node| node_u8(node, "lut_space_out", 1))
                 }));
-                let tetrahedral = options.lut_tetrahedral.unwrap_or_else(|| {
-                    lut_node.is_none_or(|node| node_bool(node, "lut_tetrahedral", true))
-                });
-                Some((
+            let tetrahedral = options.lut_tetrahedral.unwrap_or_else(|| {
+                lut_node.is_none_or(|node| node_bool(node, "lut_tetrahedral", true))
+            });
+            lut.map(|lut| {
+                (
                     path,
                     LutStage {
                         lut,
@@ -1413,9 +1709,10 @@ impl FilterChain {
                         space_out,
                         tetrahedral,
                     },
-                ))
-            }
-            None => None,
+                )
+            })
+        } else {
+            None
         };
         let lut_order_after = options
             .lut_order_after
@@ -1508,10 +1805,13 @@ impl FilterChain {
         let bayer_index = options
             .bayer
             .unwrap_or_else(|| color_node.map_or(0, |node| node_u8(node, "bayer", 0)));
-        let dither_enabled = options.dither.unwrap_or(color_node.is_some());
-        let noise_enabled = options
-            .noise
-            .unwrap_or_else(|| color_node.is_some_and(|node| node_bool(node, "noise", true)));
+        let dither_enabled = options.dither.unwrap_or_else(|| {
+            color_node
+                .is_some_and(|node| node_bool(node, "dither", options.program_graph.is_none()))
+        });
+        let noise_enabled = options.noise.unwrap_or_else(|| {
+            color_node.is_some_and(|node| node_bool(node, "noise", options.program_graph.is_none()))
+        });
         let mut effects = PixelEffects::NONE;
         if dither_enabled {
             effects.dither = Some(if bayer_index == 1 {
@@ -1527,9 +1827,22 @@ impl FilterChain {
             };
         }
 
+        let lut = lut.map(|(_, stage)| stage);
+        let lut_first = follow_wires && selected.lut_first;
+        let plan = if rgb_filters_supported {
+            compile_live_filters(key.is_some(), lut.as_ref(), lut_first)?
+        } else {
+            None
+        };
         let chain = Self {
-            lut: lut.map(|(_, stage)| stage),
+            lut_rejected,
+            runtime_lut_bypassed: false,
+            runtime_key_bypassed: false,
+            plan: plan.map(Prepared::new),
+            lut,
             key,
+            key_node: key_node.map(|node| node.id),
+            lut_node: lut_node.map(|node| node.id),
             effects,
             lut_order_after,
             color_info,
@@ -1558,10 +1871,31 @@ impl FilterChain {
         self.key.is_some() || self.lut.is_some() || self.effects != PixelEffects::NONE
     }
 
+    fn filter_tap<'a>(&self, sink: &'a PreviewSink) -> impl Fn(Kernel, &RawVideoFrame) + use<'a> {
+        let (key, lut) = (self.key_node, self.lut_node);
+        move |kernel, frame| {
+            let node = match kernel {
+                Kernel::KeyAlpha => key,
+                Kernel::Lut1d | Kernel::Lut3d => lut,
+                _ => None,
+            };
+            if let Some(node) = node {
+                sink.store_thumbnail(node, frame);
+            }
+        }
+    }
+
+    fn degraded(&self, frame: &RawVideoFrame) -> bool {
+        self.lut_rejected
+            || self.runtime_lut_bypassed
+            || self.runtime_key_bypassed
+            || (!frame.format.is_4byte() && (self.lut.is_some() || self.key.is_some()))
+    }
+
     /// True when the key stage produced straight alpha that must be flattened
     /// onto an opaque background before NV12 conversion (not in mask view).
     fn key_active(&self) -> bool {
-        self.key.as_ref().is_some_and(|key| !key.mask_view)
+        !self.runtime_key_bypassed && self.key.as_ref().is_some_and(|key| !key.mask_view)
     }
 
     /// Effects handed to the encoder's RGB->NV12 conversion. Disabled when the
@@ -1577,6 +1911,16 @@ impl FilterChain {
 
     /// Applies key and LUT in place on packed 4-byte frames.
     fn apply(&mut self, frame: &mut RawVideoFrame) -> Result<(), String> {
+        self.apply_with_tap(frame, None)
+    }
+
+    fn apply_with_tap(
+        &mut self,
+        frame: &mut RawVideoFrame,
+        tap: Option<FilterTap<'_>>,
+    ) -> Result<(), String> {
+        let lut_was_bypassed = std::mem::take(&mut self.runtime_lut_bypassed);
+        let key_was_bypassed = std::mem::take(&mut self.runtime_key_bypassed);
         if !frame.format.is_4byte() || !self.rgb_filters_supported {
             if !self.warned_non_4byte {
                 self.warned_non_4byte = true;
@@ -1588,35 +1932,38 @@ impl FilterChain {
             }
             return Ok(());
         }
-        if self.key.is_some() && frame.format.has_padding_byte() {
-            *frame = expand_padding_byte(frame).map_err(|error| error.to_string())?;
-        }
-        if let Some(key) = &self.key {
-            apply_chroma_key(frame, key).map_err(|error| error.to_string())?;
-        }
-        if let Some(stage) = &self.lut {
-            if self.lut_order_after {
-                apply_lut_frame_with_effects(
-                    frame,
-                    &stage.lut,
-                    stage.intensity,
-                    stage.space_in,
-                    stage.space_out,
-                    stage.tetrahedral,
-                    self.effects,
-                    true,
-                )
-                .map_err(|error| error.to_string())?;
-            } else {
-                apply_lut_frame(
-                    frame,
-                    &stage.lut,
-                    stage.intensity,
-                    stage.space_in,
-                    stage.space_out,
-                    stage.tetrahedral,
-                )
-                .map_err(|error| error.to_string())?;
+        let Some(plan) = &mut self.plan else {
+            return Ok(());
+        };
+        let pts = frame.pts.max(0) as u64;
+        let mut backend = LiveFilterBackend {
+            frame,
+            key: self.key.as_ref(),
+            lut: self.lut.as_ref(),
+            effects: self.effects,
+            lut_order_after: self.lut_order_after,
+            tap,
+        };
+        plan.tick(pts, &mut backend);
+        for (step, status) in plan.diagnostics() {
+            if let NodeStatus::Failed { error, dry } = status {
+                if !dry {
+                    return Err(format!("filtro DAG {:?}: {error:?}", step.kernel));
+                }
+                let was_bypassed = if step.kernel == Kernel::KeyAlpha {
+                    self.runtime_key_bypassed = true;
+                    key_was_bypassed
+                } else {
+                    self.runtime_lut_bypassed = true;
+                    lut_was_bypassed
+                };
+                if !was_bypassed {
+                    liucast_log::warn!(
+                        "app::record_live",
+                        "filtro DAG {:?} omitido: {error:?}",
+                        step.kernel
+                    );
+                }
             }
         }
         Ok(())
@@ -1624,17 +1971,11 @@ impl FilterChain {
 
     /// Flattens a keyed frame onto an opaque black background so the encoder
     /// never receives transparent pixels.
-    fn flatten_keyed(&self, frame: &RawVideoFrame) -> Result<RawVideoFrame, String> {
+    fn flatten_keyed(&self, frame: &mut RawVideoFrame) -> Result<(), String> {
         if !self.key_active() || !frame.format.is_4byte() || !self.rgb_filters_supported {
-            return Ok(frame.clone());
+            return Ok(());
         }
-        let mut background = solid_frame(frame.width, frame.height, frame.format, [0, 0, 0, 255]);
-        background.pts = frame.pts;
-        background.dts = frame.dts;
-        background.timebase_num = frame.timebase_num;
-        background.timebase_den = frame.timebase_den;
-        blend_layer_into(frame, 255, 0, 0, &mut background).map_err(|error| error.to_string())?;
-        Ok(background)
+        flatten_keyed_frame(frame).map_err(|error| error.to_string())
     }
 }
 
@@ -1809,8 +2150,8 @@ impl PortraitVideoLane {
                 let mut send_error = None;
                 match &shared.portrait_stream {
                     Some(stream) => {
-                        for packet in &packets {
-                            if let Err(error) = broadcast(stream, packet) {
+                        for packet in packets {
+                            if let Err(error) = stream.send(packet) {
                                 send_error = Some(error);
                                 break;
                             }
@@ -1833,8 +2174,8 @@ impl PortraitVideoLane {
         match self.session.flush() {
             Ok(packets) => {
                 if let Some(stream) = &shared.portrait_stream {
-                    for packet in &packets {
-                        broadcast(stream, packet)?;
+                    for packet in packets {
+                        stream.send(packet)?;
                     }
                 }
                 Ok(())
@@ -1878,7 +2219,7 @@ impl PortraitVideoWorker {
         match sender.try_send((frame, pts, captured)) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(_)) => {
-                if let Ok(mut metrics) = self.metrics.lock() {
+                if let Ok(mut metrics) = self.metrics.try_lock() {
                     metrics.capture_skipped += 1;
                     if metrics.capture_skipped == 1 {
                         liucast_log::warn!(
@@ -1888,7 +2229,9 @@ impl PortraitVideoWorker {
                     }
                 }
             }
-            Err(mpsc::TrySendError::Disconnected(_)) => self.finish(),
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.sender.take();
+            }
         }
     }
 
@@ -1909,6 +2252,91 @@ impl Drop for PortraitVideoWorker {
     }
 }
 
+#[derive(Default)]
+struct VideoStages {
+    filters: Option<FrameState<Option<FilterChain>>>,
+    overlay: Option<OverlayWorker>,
+    spare: Option<SpareEncoder>,
+    recovery_probe: RecoveryProbe,
+}
+
+struct SpareEncoder {
+    session: Box<dyn EncoderSession>,
+    expected: CodecConfig,
+}
+
+impl SpareEncoder {
+    fn resume(&mut self, frame: &RawVideoFrame) -> Result<Vec<EncodedPacket>, String> {
+        let packets = self
+            .session
+            .encode_video(frame)
+            .map_err(|error| error.to_string())?;
+        validate_spare_start(&packets, &self.expected)?;
+        Ok(packets)
+    }
+}
+
+fn encode_with_recovery(
+    primary: &mut Box<dyn EncoderSession>,
+    spare: &mut Option<SpareEncoder>,
+    frame: &RawVideoFrame,
+    simulated_loss: bool,
+) -> Result<(Vec<EncodedPacket>, bool), String> {
+    let result = if simulated_loss {
+        Err(liucast_encoder::EncoderError::Backend(
+            "injected GPU device loss".into(),
+        ))
+    } else {
+        primary.encode_video(frame)
+    };
+    match result {
+        Ok(packets) => Ok((packets, false)),
+        Err(error) => {
+            let Some(mut fallback) = spare.take() else {
+                return Err(format!("VA-API encode: {error}"));
+            };
+            let packets = fallback.resume(frame).map_err(|fallback| {
+                format!("VA-API encode: {error}; fallback rejected: {fallback}")
+            })?;
+            liucast_log::warn!(
+                "app::record_live",
+                "primary encoder failed; switched to compatible VA-API fallback: {error}"
+            );
+            *primary = fallback.session;
+            Ok((packets, true))
+        }
+    }
+}
+
+fn validate_spare_start(packets: &[EncodedPacket], expected: &CodecConfig) -> Result<(), String> {
+    let first = packets
+        .first()
+        .filter(|packet| {
+            packet.keyframe
+                && packet.codec == Codec::Video(VideoCodec::H264)
+                && packet.validate().is_ok()
+        })
+        .ok_or("fallback did not start with a valid H.264 keyframe")?;
+    let nals =
+        liucast_codec::bitstream::split_annex_b(&first.data).map_err(|error| error.to_string())?;
+    if ![5, 7, 8].into_iter().all(|kind| {
+        nals.iter()
+            .any(|nal| nal.first().is_some_and(|header| header & 0x9f == kind))
+    }) {
+        return Err("fallback keyframe lacks IDR/SPS/PPS".into());
+    }
+    let params = expected
+        .video
+        .clone()
+        .ok_or("missing active video parameters")?;
+    let config = liucast_codec::video::h264_config_from_keyframe(params, &first.data)
+        .map_err(|error| error.to_string())?;
+    if config.codec_private != expected.codec_private {
+        return Err("fallback changed H.264 decoder configuration; start a new segment".into());
+    }
+    Ok(())
+}
+
 fn video_worker(
     mut source: Box<dyn liucast_capture::VideoCaptureSource>,
     mut session: Box<dyn EncoderSession>,
@@ -1916,8 +2344,22 @@ fn video_worker(
     initial_due_ns: Option<i64>,
     shared: WorkerShared,
     fps: u32,
-    mut chain: Option<FilterChain>,
+    stages: VideoStages,
 ) -> Result<(), String> {
+    let VideoStages {
+        filters: mut chain,
+        mut overlay,
+        mut spare,
+        recovery_probe,
+    } = stages;
+    let mut switch_frame = None;
+    let mut emitted_frames = 0;
+    let mut probe_ready = false;
+    let mut next_due_ns = initial_due_ns
+        .map(u64::try_from)
+        .transpose()
+        .map_err(|error| format!("Blood video pacing deadline: {error}"))?;
+    liucast_blood::global_runtime().map_err(|error| format!("Blood video pacing: {error}"))?;
     let mut portrait = portrait.and_then(|lane| match PortraitVideoWorker::start(lane, &shared) {
         Ok(worker) => Some(worker),
         Err(error) => {
@@ -1926,9 +2368,9 @@ fn video_worker(
         }
     });
     let period_ns = 1_000_000_000_u64 / u64::from(fps.max(1));
-    let mut next_due_ns: Option<i64> = initial_due_ns;
     let mut last_pts_ns: Option<i64> = None;
     let mut encoded_frames = 0_u64;
+    let mut filters_disabled = false;
     liucast_log::debug!(
         "app::record_live",
         "video worker started fps={fps} period_ns={period_ns}"
@@ -1956,47 +2398,43 @@ fn video_worker(
             .saturating_duration_since(shared.origin)
             .as_nanos()
             .min(i64::MAX as u128) as i64;
-        // The portal screencast source may deliver at monitor refresh (60/144 Hz)
-        // even when the encoder is configured for 24-60 fps. Subsample to the
-        // requested cadence while keeping real wall-clock PTS.
-        if let Some(due) = next_due_ns {
-            let early_margin = (period_ns / 8) as i64;
-            if pts_ns + early_margin < due {
-                if let Ok(mut metrics) = shared.metrics.lock() {
-                    metrics.capture_skipped += 1;
-                }
-                continue;
+        let pacing = liucast_blood::pace_video(fps.max(1), pts_ns as u64, next_due_ns)
+            .map_err(|error| format!("Blood video pacing: {error}"))?;
+        next_due_ns = Some(pacing.next_due_ns);
+        if !pacing.accept {
+            if let Ok(mut metrics) = shared.metrics.try_lock() {
+                metrics.capture_skipped += 1;
             }
-            let mut next = due + period_ns as i64;
-            while next <= pts_ns + (period_ns / 2) as i64 {
-                next += period_ns as i64;
-            }
-            next_due_ns = Some(next);
-        } else {
-            next_due_ns = Some(pts_ns + period_ns as i64);
+            continue;
         }
         frame.pts = pts_ns;
         frame.dts = pts_ns;
         frame.timebase_num = TIMELINE_TIMEBASE_NUM;
         frame.timebase_den = TIMELINE_TIMEBASE_DEN;
-        if let Some(filters) = chain.as_mut() {
-            if let Err(error) = filters.apply(&mut frame) {
-                liucast_log::warn!("app::record_live", "filtro desactivado: {error}");
-                chain = None;
+        if let Some(frames) = chain.as_mut() {
+            if frames.begin_frame() {
+                filters_disabled = false;
             }
         }
-        if let Some(filters) = chain.as_ref() {
-            if filters.key_active() {
-                match filters.flatten_keyed(&frame) {
-                    Ok(flat) => frame = flat,
-                    Err(error) => {
-                        liucast_log::warn!(
-                            "app::record_live",
-                            "llave desactivada al aplanar: {error}"
-                        );
-                        chain = None;
-                    }
-                }
+        let filters = chain
+            .as_mut()
+            .and_then(|frames| frames.active_mut().as_mut());
+        if let Some(filters) = filters.filter(|_| !filters_disabled) {
+            let result = filters.apply(&mut frame);
+            shared.preview.filters_bypassed.store(
+                filters.degraded(&frame) || result.is_err(),
+                Ordering::Relaxed,
+            );
+            if let Err(error) = result {
+                liucast_log::warn!("app::record_live", "filtro desactivado: {error}");
+                filters_disabled = true;
+            } else if let Err(error) = filters.flatten_keyed(&mut frame) {
+                liucast_log::warn!("app::record_live", "llave desactivada al aplanar: {error}");
+                shared
+                    .preview
+                    .filters_bypassed
+                    .store(true, Ordering::Relaxed);
+                filters_disabled = true;
             }
         }
         if let Some(last) = last_pts_ns {
@@ -2009,7 +2447,18 @@ fn video_worker(
             }
         }
         last_pts_ns = Some(pts_ns);
-        if let Ok(mut metrics) = shared.metrics.lock() {
+        let mut clean_portrait = (portrait.is_some() && overlay.is_some()).then(|| frame.clone());
+        if let Some(overlay) = &mut overlay {
+            let mut degraded = overlay.composite(&mut frame, false);
+            if let Some(frame) = &mut clean_portrait {
+                degraded |= overlay.composite(frame, true);
+            }
+            shared
+                .preview
+                .widgets_degraded
+                .store(degraded, Ordering::Relaxed);
+        }
+        if let Ok(mut metrics) = shared.metrics.try_lock() {
             metrics.register(1, pts_ns, capture_instant);
         }
         let elapsed_ns = capture_instant
@@ -2019,8 +2468,25 @@ fn video_worker(
         shared
             .preview
             .publish_frame(CANVAS_LANDSCAPE, &frame, elapsed_ns);
-        match session.encode_video(&frame) {
-            Ok(packets) => {
+        let inject_now = recovery_probe == RecoveryProbe::Injected && encoded_frames == 3;
+        let packets = encode_with_recovery(&mut session, &mut spare, &frame, inject_now);
+        match packets {
+            Ok((packets, switched)) => {
+                if switched {
+                    shared.preview.set_encoder("VAAPI FALLBACK");
+                    if recovery_probe == RecoveryProbe::ObserveDeviceError && !probe_ready {
+                        return Err(
+                            "primary encoder failed before the GPU recovery harness was ready"
+                                .into(),
+                        );
+                    }
+                    if inject_now || recovery_probe == RecoveryProbe::ObserveDeviceError {
+                        switch_frame = Some(emitted_frames);
+                        if let Some(idr) = packets.first() {
+                            outln!("gpu-recovery-test: fallback IDR pts_ms={}", idr.pts_ms());
+                        }
+                    }
+                }
                 if encoded_frames == 0 {
                     liucast_log::info!(
                         "app::record_live",
@@ -2032,17 +2498,24 @@ fn video_worker(
                         packets.len()
                     );
                 }
+                let emitted = !packets.is_empty();
                 for packet in packets {
-                    broadcast(&shared.stream, &packet)?;
+                    shared.stream.send(packet)?;
+                }
+                if emitted {
+                    emitted_frames += 1;
+                    if recovery_probe == RecoveryProbe::ObserveDeviceError && !probe_ready {
+                        probe_ready = true;
+                        outln!("gpu-recovery-test: ready; primary encoder emitted a video frame");
+                    }
                 }
                 if let Some(worker) = portrait.as_mut() {
-                    worker.submit(frame, pts_ns, capture_instant);
+                    worker.submit(clean_portrait.unwrap_or(frame), pts_ns, capture_instant);
                 }
                 encoded_frames += 1;
                 shared.preview.record_encoded_frame();
             }
-            Err(error) => {
-                let message = format!("VA-API encode: {error}");
+            Err(message) => {
                 shared.error(message.clone());
                 return Err(message);
             }
@@ -2054,13 +2527,64 @@ fn video_worker(
     );
     if let Ok(packets) = session.flush() {
         for packet in packets {
-            broadcast(&shared.stream, &packet)?;
+            shared.stream.send(packet)?;
         }
     }
     if let Some(worker) = portrait.as_mut() {
         worker.finish();
     }
-    Ok(())
+    recovery_probe.verify(switch_frame, emitted_frames)
+}
+
+struct LiveAudioBackend<'a> {
+    pipeline: &'a mut AudioPipeline,
+    output: &'a mut RawAudioBuffer,
+    frames: usize,
+    pts_ns: i64,
+}
+
+impl Backend<(), String> for LiveAudioBackend<'_> {
+    fn evaluate(
+        &mut self,
+        _pts: u64,
+        step: &Step,
+        upstream: &[Option<()>],
+    ) -> Result<Option<()>, String> {
+        if step.kernel == Kernel::AudioSource {
+            return Ok(Some(()));
+        }
+        if !matches!(step.inputs.as_ref(), [slot] if upstream.get(*slot) == Some(&Some(()))) {
+            return Err("audio DAG sin entrada PCM".into());
+        }
+        match step.kernel {
+            Kernel::AudioMix { channels, .. }
+                if usize::from(channels.get()) == self.pipeline.channels() =>
+            {
+                self.pipeline
+                    .process_into(self.frames, self.output, self.pts_ns)
+                    .map_err(|error| format!("audio pipeline process: {error}"))?;
+            }
+            Kernel::AudioBus => {}
+            _ => return Err("nodo o canales invalidos en DAG de audio".into()),
+        }
+        Ok(Some(()))
+    }
+}
+
+fn compile_live_audio(channels: u16) -> Result<Plan, String> {
+    let channels = u8::try_from(channels)
+        .ok()
+        .and_then(NonZeroU8::new)
+        .filter(|channels| usize::from(channels.get()) <= liucast_audio::MAX_CHANNELS)
+        .ok_or("canales invalidos para DAG de audio")?;
+    compile_live_chain([
+        Kernel::AudioSource,
+        Kernel::AudioMix {
+            inputs: NonZeroU8::MIN,
+            channels,
+        },
+        Kernel::AudioBus,
+    ])
 }
 
 fn audio_worker(
@@ -2070,8 +2594,10 @@ fn audio_worker(
     mut pending_audio: Option<(RawAudioBuffer, Instant)>,
     shared: WorkerShared,
     sample_rate: u32,
-    channels: u16,
+    plan: Plan,
 ) -> Result<(), String> {
+    let channels = u16::try_from(pipeline.channels())
+        .map_err(|error| format!("canales del mezclador: {error}"))?;
     // Audio timeline anchor: instant of the first sample of the stream. Output
     // blocks are emitted strictly on the monotonic clock cadence counted from
     // this anchor, while the pipeline resamples the capture clock onto it.
@@ -2157,9 +2683,17 @@ fn audio_worker(
             .dsp_mut()
             .gain_mut()
             .set_all_gains(channels, master_gain);
-        pipeline
-            .process_into(due as usize, &mut mixed, pts_ns)
-            .map_err(|error| format!("audio pipeline process: {error}"))?;
+        let mut backend = LiveAudioBackend {
+            pipeline: &mut pipeline,
+            output: &mut mixed,
+            frames: due as usize,
+            pts_ns,
+        };
+        plan.tick(pts_ns as u64, &mut backend, &mut [None; 3])
+            .map_err(|error| match error {
+                TickError::SlotCount => "cantidad de slots incorrecta en DAG de audio".into(),
+                TickError::Backend { source, .. } => source,
+            })?;
         if let Some(last) = last_pts_ns {
             let delta = pts_ns - last;
             if delta <= 0 || delta > 1_000_000_000 {
@@ -2174,7 +2708,7 @@ fn audio_worker(
             + Duration::from_nanos(
                 (emitted_frames as u128 * 1_000_000_000 / u128::from(sample_rate.max(1))) as u64,
             );
-        if let Ok(mut metrics) = shared.metrics.lock() {
+        if let Ok(mut metrics) = shared.metrics.try_lock() {
             metrics.register(2, pts_ns, capture_instant);
         }
         let elapsed_ns = capture_instant
@@ -2197,7 +2731,7 @@ fn audio_worker(
                     );
                 }
                 for packet in packets {
-                    broadcast_all(&shared, &packet)?;
+                    broadcast_all(&shared, packet)?;
                 }
                 encoded_buffers += 1;
             }
@@ -2231,7 +2765,7 @@ fn audio_worker(
         Ok(packets) => {
             let count = packets.len();
             for packet in packets {
-                broadcast_all(&shared, &packet)?;
+                broadcast_all(&shared, packet)?;
             }
             if count > 0 {
                 liucast_log::info!("app::record_live", "audio flush emitted {count} packet(s)");
@@ -2475,6 +3009,49 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
     run_pipeline(&options, &output, &cancel).map(|_| ())
 }
 
+pub(crate) fn gpu_recovery_test(
+    primary: &str,
+    spare: &str,
+    output: &str,
+    observe_ms: Option<u64>,
+) -> Result<(), String> {
+    let (probe, duration_ms, evidence) = match observe_ms {
+        None => (RecoveryProbe::Injected, 3000, "injected encoder error"),
+        Some(ms @ 1_000..=120_000) => (RecoveryProbe::ObserveDeviceError, ms, "real encoder error"),
+        Some(_) => return Err("--observe-device-error-ms must be between 1000 and 120000".into()),
+    };
+    let duration_ms = duration_ms.to_string();
+    let arguments = [
+        "--device",
+        primary,
+        "--fallback-device",
+        spare,
+        "--output",
+        output,
+        "--video-source",
+        "synthetic",
+        "--audio-capture",
+        "synthetic",
+        "--audio-codec",
+        "pcm",
+        "--width",
+        "640",
+        "--height",
+        "360",
+        "--duration-ms",
+        &duration_ms,
+    ];
+    let mut options = parse_record_live_options(&arguments.map(String::from))?;
+    options.recovery_probe = probe;
+    let output = Path::new(output);
+    if output.try_exists().map_err(|error| error.to_string())? {
+        return Err("gpu-recovery-test requires a new output path".into());
+    }
+    run_pipeline(&options, output, &Arc::new(AtomicBool::new(false)))?;
+    outln!("gpu-recovery-test: ok ({evidence}, VA-API failover, validated MKV)");
+    Ok(())
+}
+
 /// Set by `SIGINT`/`SIGTERM` so the capture loop can stop on a signal without
 /// killing the process mid-write. The handler itself only stores a flag: it
 /// touches no locks, allocations or file descriptors, so it is async-signal safe.
@@ -2562,21 +3139,159 @@ pub(crate) fn install_signal_handlers_for_ui() {
 pub(crate) struct LivePreviewHandle {
     cancel: Arc<AtomicBool>,
     sink: Arc<PreviewSink>,
+    edits: mpsc::SyncSender<Graph>,
+    edit_errors: mpsc::Receiver<String>,
     join: Option<JoinHandle<Result<(), String>>>,
+}
+
+type PreviewOverlayBindings = [(Option<u64>, Vec<u64>); 2];
+
+fn prepare_preview_chain(
+    graph: &Graph,
+    options: &RecordLiveOptions,
+    source: u64,
+    overlay: &PreviewOverlayBindings,
+) -> Result<FilterChain, String> {
+    let plan = graph
+        .compile_with_availability(|_| NodeAvailability::Live)
+        .map_err(|error| format!("preview graph: {error}"))?;
+    if !plan.active_order.contains(&source) {
+        return Err("el recableado no conserva la fuente activa del preview".into());
+    }
+    if &preview_overlay_bindings(graph, &plan)? != overlay {
+        return Err("el recableado cambia las conexiones de widgets del preview".into());
+    }
+    build_preview_chain(options, graph, &plan, source)
+}
+
+fn build_preview_chain(
+    options: &RecordLiveOptions,
+    graph: &Graph,
+    plan: &BranchPlan,
+    source: u64,
+) -> Result<FilterChain, String> {
+    for output in [GRAPH_RECORD_NODE, GRAPH_PORTRAIT_NODE] {
+        if let Some(route) = primary_video_route(graph, plan, output, Some(source))? {
+            return FilterChain::build_with_order(options, graph, &route[1..], true, true);
+        }
+    }
+    FilterChain::build(options, graph, &[], true)
+}
+
+// Includes the capture node and excludes the output node.
+fn primary_video_route(
+    graph: &Graph,
+    plan: &BranchPlan,
+    output: u64,
+    required_source: Option<u64>,
+) -> Result<Option<Vec<u64>>, String> {
+    let Some(branch) = plan
+        .branches
+        .iter()
+        .find(|branch| branch.active && branch.output_node == Some(output))
+    else {
+        return Ok(None);
+    };
+    let positions: BTreeMap<_, _> = branch
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(slot, step)| (step.node, slot as u32))
+        .collect();
+    let Some(&end) = positions.get(&output) else {
+        return Err(format!("ruta DAG: falta la salida {output} en su rama"));
+    };
+    let slots: Vec<_> = branch
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(slot, step)| {
+            let upstream = step.inputs.first().and_then(|input| {
+                let (producer, 0) = input.from? else {
+                    return None;
+                };
+                positions
+                    .get(&producer)
+                    .copied()
+                    .filter(|&producer| (producer as usize) < slot)
+            });
+            let eligible = required_source.is_none_or(|id| id == step.node)
+                && graph.node(step.node).is_some_and(|node| {
+                    matches!(node.kind,
+                    NodeKind::Capture(kind) if kind != liucast_graph::CaptureNodeKind::AlsaAudio)
+                });
+            (upstream, eligible)
+        })
+        .collect();
+    let mut route = liucast_blood::dag_primary_source_route(end, &slots)
+        .map_err(|error| format!("ruta DAG de video: {error:?}"))?;
+    Ok(route.pop().map(|_| {
+        route
+            .into_iter()
+            .map(|slot| branch.steps[slot as usize].node)
+            .collect()
+    }))
+}
+
+fn program_video_route(gate: &PipelineGraphGate, portrait: bool) -> Result<Vec<u64>, String> {
+    let route = primary_video_route(&gate.graph, &gate.plan, GRAPH_RECORD_NODE, None)?
+        .ok_or("PROGRAM no tiene una ruta de video compatible hacia 16:9")?;
+    if portrait
+        && primary_video_route(&gate.graph, &gate.plan, GRAPH_PORTRAIT_NODE, None)?.as_ref()
+            != Some(&route)
+    {
+        return Err("PROGRAM no admite rutas RGB distintas para las dos ramas de grabacion".into());
+    }
+    Ok(route)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProgramVideoBinding {
+    node: u64,
+    backend: &'static str,
+    target: Option<String>,
+}
+
+fn program_video_binding(graph: &Graph, id: u64) -> Result<ProgramVideoBinding, String> {
+    use liucast_graph::CaptureNodeKind::*;
+    let node = graph
+        .node(id)
+        .ok_or_else(|| format!("falta la fuente {id}"))?;
+    let backend = match node.kind {
+        NodeKind::Capture(WaylandPortal) => "portal",
+        NodeKind::Capture(PipeWire) => "pipewire",
+        NodeKind::Capture(DrmKms) => "drm",
+        _ => return Err(format!("fuente {id} no compatible con PROGRAM en vivo")),
+    };
+    let target = node
+        .param("source")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok(ProgramVideoBinding {
+        node: id,
+        backend,
+        target,
+    })
+}
+fn preview_overlay_bindings(
+    graph: &Graph,
+    plan: &BranchPlan,
+) -> Result<PreviewOverlayBindings, String> {
+    let binding = |output| {
+        widget_sources(graph, plan, output)
+            .map(|sources| (widget_for_output(plan, output), sources))
+    };
+    Ok([binding(GRAPH_RECORD_NODE)?, binding(GRAPH_PORTRAIT_NODE)?])
 }
 
 impl LivePreviewHandle {
     pub(crate) fn start(
+        source: u64,
         kind: CaptureBackendKind,
         target: Option<String>,
         graph: Graph,
-        arguments: &[String],
     ) -> Result<Self, String> {
-        let options = parse_record_live_options(arguments)?;
-        let plan = graph
-            .compile_with_availability(|_| NodeAvailability::Live)
-            .map_err(|error| format!("preview graph: {error}"))?;
-        let chain = FilterChain::build(&options, &graph, &plan.active_order, true)?;
         if !matches!(
             kind,
             CaptureBackendKind::WaylandPortal
@@ -2589,9 +3304,22 @@ impl LivePreviewHandle {
         let sink = Arc::new(PreviewSink::new());
         let worker_cancel = Arc::clone(&cancel);
         let worker_sink = Arc::clone(&sink);
+        let (edits, requests) = mpsc::sync_channel::<Graph>(1);
+        let (errors, edit_errors) = mpsc::sync_channel(1);
         let join = thread::Builder::new()
             .name("liucast-live-preview".into())
             .spawn(move || {
+                if worker_cancel.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let options = parse_record_live_options(&[])?;
+                let plan = graph
+                    .compile_with_availability(|_| NodeAvailability::Live)
+                    .map_err(|error| format!("preview graph: {error}"))?;
+                let source_node = source;
+                let chain = build_preview_chain(&options, &graph, &plan, source_node)?;
+                let overlay_bindings = preview_overlay_bindings(&graph, &plan);
+                let mut overlay = start_overlay(&options, &graph, &plan, &worker_sink, true);
                 if worker_cancel.load(Ordering::Acquire) {
                     return Ok(());
                 }
@@ -2600,18 +3328,83 @@ impl LivePreviewHandle {
                 let source = CaptureRegistry::platform()
                     .open_video(kind, &settings)
                     .map_err(|error| format!("open {kind:?} preview: {error}"))?;
-                capture_preview(source, &worker_cancel, &worker_sink, Some(chain))
+                let (mut control, frames) = frame_exchange(chain);
+                let edit_cancel = Arc::clone(&worker_cancel);
+                let compiler = thread::Builder::new()
+                    .name("liucast-preview-dag".into())
+                    .spawn(move || {
+                        let mut pending = None;
+                        while !edit_cancel.load(Ordering::Acquire) {
+                            control.reclaim();
+                            match requests.recv_timeout(Duration::from_millis(20)) {
+                                Ok(graph) => {
+                                    let graph = requests.try_recv().unwrap_or(graph);
+                                    pending = match overlay_bindings
+                                        .as_ref()
+                                        .map_err(Clone::clone)
+                                        .and_then(|bindings| {
+                                            prepare_preview_chain(
+                                                &graph,
+                                                &options,
+                                                source_node,
+                                                bindings,
+                                            )
+                                        }) {
+                                        Ok(chain) => Some(Box::new(chain)),
+                                        Err(error) => {
+                                            liucast_log::warn!("app::record_live", "{error}");
+                                            let _ = errors.try_send(error);
+                                            None
+                                        }
+                                    };
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                            if let Some(candidate) = pending.take() {
+                                pending = control.publish(candidate).err();
+                            }
+                        }
+                    })
+                    .map_err(|error| format!("spawn preview DAG compiler: {error}"))?;
+                let result = capture_preview(
+                    source,
+                    &worker_cancel,
+                    &worker_sink,
+                    frames,
+                    source_node,
+                    overlay.as_mut(),
+                );
+                worker_cancel.store(true, Ordering::Release);
+                compiler
+                    .join()
+                    .map_err(|_| "preview DAG compiler panicked")?;
+                result
             })
             .map_err(|error| format!("spawn preview thread: {error}"))?;
         Ok(Self {
             cancel,
             sink,
+            edits,
+            edit_errors,
             join: Some(join),
         })
     }
 
     pub(crate) fn sink(&self) -> Arc<PreviewSink> {
         Arc::clone(&self.sink)
+    }
+
+    pub(crate) fn try_edit(&self, graph: Graph) -> Result<bool, String> {
+        match self.edits.try_send(graph) {
+            Ok(()) => Ok(true),
+            Err(mpsc::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err("preview DAG compiler stopped".into()),
+        }
+    }
+
+    pub(crate) fn take_edit_error(&self) -> Option<String> {
+        self.edit_errors.try_recv().ok()
     }
 
     pub(crate) fn cancel(&self) {
@@ -2642,10 +3435,14 @@ fn capture_preview(
     mut source: Box<dyn VideoCaptureSource>,
     cancel: &AtomicBool,
     sink: &PreviewSink,
-    mut chain: Option<FilterChain>,
+    mut frames: FrameState<FilterChain>,
+    source_node: u64,
+    mut overlay: Option<&mut OverlayWorker>,
 ) -> Result<(), String> {
     let origin = Instant::now();
     let mut last_frame = origin;
+    let mut last_tap = None;
+    let mut filters_failed = false;
     while !cancel.load(Ordering::Acquire) {
         match source.next_frame() {
             Ok(mut frame) => {
@@ -2653,35 +3450,138 @@ fn capture_preview(
                     break;
                 }
                 last_frame = Instant::now();
-                if let Some(filters) = chain.as_mut() {
-                    filters.rgb_filters_supported = frame.format.is_4byte();
-                    filters.apply(&mut frame)?;
-                    if filters.key_active() {
-                        frame = filters.flatten_keyed(&frame)?;
+                sink.preview_stalled.store(false, Ordering::Relaxed);
+                let now_ns = origin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                if frames.begin_frame() {
+                    filters_failed = false;
+                    last_tap = None;
+                    if let Ok(mut images) = sink.thumbnails.try_lock() {
+                        images.retain(|id, _| *id == source_node);
                     }
-                    if filters.encoder_effects() != PixelEffects::NONE && frame.format.is_4byte() {
+                }
+                let chain = frames.active_mut();
+                let sample = last_tap.is_none_or(|last| now_ns - last >= PREVIEW_INTERVAL_NS);
+                if sample {
+                    sink.store_thumbnail(source_node, &frame);
+                    last_tap = Some(now_ns);
+                }
+                let tap = chain.filter_tap(sink);
+                if !filters_failed {
+                    chain.rgb_filters_supported = frame.format.is_4byte();
+                    let result = chain
+                        .apply_with_tap(&mut frame, sample.then_some(&tap))
+                        .and_then(|()| chain.flatten_keyed(&mut frame));
+                    sink.filters_bypassed
+                        .store(chain.degraded(&frame) || result.is_err(), Ordering::Relaxed);
+                    if let Err(error) = result {
+                        liucast_log::warn!(
+                            "app::record_live",
+                            "preview: filtros desactivados: {error}"
+                        );
+                        filters_failed = true;
+                        sink.filters_bypassed.store(true, Ordering::Relaxed);
+                        if let Ok(mut images) = sink.thumbnails.lock() {
+                            images.retain(|id, _| *id == source_node);
+                        }
+                        continue;
+                    }
+                    if chain.encoder_effects() != PixelEffects::NONE && frame.format.is_4byte() {
                         liucast_video::lut::apply_effects_plane_frame(
                             &mut frame,
-                            filters.encoder_effects(),
+                            chain.encoder_effects(),
                         );
                     }
                 }
-                sink.publish_frame(
-                    CANVAS_LANDSCAPE,
-                    &frame,
-                    origin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                );
+                if let Some(overlay) = overlay.as_deref_mut() {
+                    let degraded = overlay.composite(&mut frame, false);
+                    sink.widgets_degraded.store(degraded, Ordering::Relaxed);
+                    if sample {
+                        let images = overlay.thumbnails();
+                        if let Ok(mut slot) = sink.widget_thumbnails.try_lock() {
+                            *slot = images;
+                        }
+                    }
+                }
+                sink.publish_monitor(CANVAS_LANDSCAPE, &frame, now_ns);
                 // Some backends return immediately. Bound polling independently
                 // of encoder pacing, without inventing a frame on timeouts.
                 thread::sleep(Duration::from_millis(10));
             }
+
             Err(CaptureError::Timeout) if last_frame.elapsed() < Duration::from_secs(10) => {
+                sink.preview_stalled.store(
+                    last_frame.elapsed() >= Duration::from_millis(500),
+                    Ordering::Relaxed,
+                );
                 thread::sleep(Duration::from_millis(10));
             }
             Err(error) => return Err(format!("preview capture stopped: {error}")),
         }
     }
     Ok(())
+}
+
+fn start_overlay(
+    options: &RecordLiveOptions,
+    graph: &Graph,
+    plan: &BranchPlan,
+    preview: &PreviewSink,
+    inspect: bool,
+) -> Option<OverlayWorker> {
+    let outputs = [GRAPH_RECORD_NODE, GRAPH_PORTRAIT_NODE];
+    let active = outputs
+        .iter()
+        .any(|&output| widget_for_output(plan, output).is_some());
+    let nodes = outputs
+        .into_iter()
+        .flat_map(|output| match widget_sources(graph, plan, output) {
+            Ok(sources) => sources,
+            Err(error) => {
+                preview.widgets_degraded.store(true, Ordering::Relaxed);
+                liucast_log::warn!("app::widget", "{error}");
+                Vec::new()
+            }
+        });
+    let configured = nodes.filter_map(|id| graph.node(id)).find(|node| {
+        node.param("widget_profile")
+            .is_some_and(|value| !value.trim().is_empty())
+    });
+    let path = |key| {
+        configured
+            .and_then(|node| node.param(key))
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let profile = options
+        .widget_profile
+        .clone()
+        .or_else(|| path("widget_profile"));
+    let events = options
+        .widget_events
+        .clone()
+        .or_else(|| path("widget_events"));
+    match (active, profile) {
+        (true, Some(profile)) => {
+            match OverlayWorker::start(profile, events, graph.clone(), plan, inspect) {
+                Ok(worker) => Some(worker),
+                Err(error) => {
+                    preview.widgets_degraded.store(true, Ordering::Relaxed);
+                    liucast_log::warn!("app::widget", "overlay worker unavailable: {error}");
+                    None
+                }
+            }
+        }
+        (_, profile) => {
+            if profile.is_some() || events.is_some() {
+                preview.widgets_degraded.store(true, Ordering::Relaxed);
+                liucast_log::warn!(
+                    "app::widget",
+                    "overlay requires a profile and an active widget output cable"
+                );
+            }
+            None
+        }
+    }
 }
 
 /// Background recording session started from the native UI. `start` validates
@@ -2692,7 +3592,93 @@ pub(crate) struct RecordLiveHandle {
     cancel: Arc<AtomicBool>,
     output: PathBuf,
     preview: Arc<PreviewSink>,
+    program_ready: mpsc::Receiver<ProgramCut>,
     join: Option<JoinHandle<Result<String, String>>>,
+}
+
+pub(crate) struct ProgramCut {
+    control: FrameControl<Option<FilterChain>>,
+    format: PixelFormat,
+    color: ColorInfo,
+    effects: PixelEffects,
+    lanes: (bool, bool),
+    sources: Vec<u64>,
+    video_binding: ProgramVideoBinding,
+    portrait_enabled: bool,
+    overlay: Result<PreviewOverlayBindings, String>,
+}
+
+pub(crate) struct PreparedCut(FilterChain);
+
+impl ProgramCut {
+    pub(crate) fn can_publish(&self) -> bool {
+        self.control.can_publish()
+    }
+
+    pub(crate) fn reclaim(&mut self) {
+        self.control.reclaim();
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        arguments: &[String],
+        graph: Graph,
+    ) -> Result<PreparedCut, String> {
+        let mut options = parse_record_live_options(arguments)?;
+        options.program_graph = Some(graph);
+        let gate = pipeline_graph_gate(&options)?;
+        if self.lanes != (gate.record_active, gate.portrait_active) {
+            return Err("el CUT cambia las ramas activas de grabacion".into());
+        }
+        if self.sources != active_cut_sources(&gate) {
+            return Err("el CUT cambia las fuentes activas".into());
+        }
+        let overlay = self.overlay.as_ref().map_err(Clone::clone)?;
+        if preview_overlay_bindings(&gate.graph, &gate.plan)? != *overlay {
+            return Err("el CUT cambia las conexiones de widgets".into());
+        }
+
+        let route = program_video_route(&gate, self.portrait_enabled)?;
+        if program_video_binding(&gate.graph, route[0])? != self.video_binding {
+            return Err("el CUT cambia la fuente de video de PROGRAM".into());
+        }
+        let chain = FilterChain::build_with_order(
+            &options,
+            &gate.graph,
+            &route[1..],
+            self.format.is_4byte(),
+            true,
+        )?;
+        if chain.color_info != self.color || chain.encoder_effects() != self.effects {
+            return Err("el CUT requiere reconfigurar el color o los efectos del encoder".into());
+        }
+        if !self.format.is_4byte() && (chain.key.is_some() || chain.lut.is_some()) {
+            return Err("el formato de captura no admite filtros RGB en vivo".into());
+        }
+        Ok(PreparedCut(chain))
+    }
+
+    pub(crate) fn publish(&mut self, candidate: PreparedCut) -> Result<(), String> {
+        self.control
+            .publish(Box::new(Some(candidate.0)))
+            .map_err(|_| "hay un CUT pendiente del siguiente frame".into())
+    }
+}
+
+fn active_cut_sources(gate: &PipelineGraphGate) -> Vec<u64> {
+    let mut sources: Vec<_> = gate
+        .plan
+        .active_order
+        .iter()
+        .copied()
+        .filter(|id| {
+            gate.graph
+                .node(*id)
+                .is_some_and(|node| matches!(node.kind, NodeKind::Capture(_)))
+        })
+        .collect();
+    sources.sort_unstable();
+    sources
 }
 
 impl RecordLiveHandle {
@@ -2719,6 +3705,7 @@ impl RecordLiveHandle {
         let thread_cancel = Arc::clone(&cancel);
         let thread_output = output.clone();
         let thread_preview = Arc::clone(&preview);
+        let (program_tx, program_ready) = mpsc::channel();
         let join = thread::Builder::new()
             .name("liucast-record-live".into())
             .spawn(move || {
@@ -2732,6 +3719,7 @@ impl RecordLiveHandle {
                     &thread_output,
                     &thread_cancel,
                     thread_preview,
+                    Some(program_tx),
                 );
                 match result {
                     Err(error) if thread_cancel.load(Ordering::Acquire) => {
@@ -2783,8 +3771,13 @@ impl RecordLiveHandle {
             cancel,
             output,
             preview,
+            program_ready,
             join: Some(join),
         })
+    }
+
+    pub(crate) fn take_program_cut(&self) -> Option<ProgramCut> {
+        self.program_ready.try_recv().ok()
     }
 
     pub(crate) fn output(&self) -> &std::path::Path {
@@ -2967,7 +3960,54 @@ fn run_pipeline(
     output: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
-    run_pipeline_with_preview(options, output, cancel, Arc::new(PreviewSink::new()))
+    run_pipeline_with_preview(options, output, cancel, Arc::new(PreviewSink::new()), None)
+}
+
+fn ensure_simulcast_delivery(stats: &[OutputStats]) -> Result<(), String> {
+    let mut missing = Vec::new();
+    for (id, name) in [
+        (SIMULCAST_TWITCH_ID, "twitch"),
+        (SIMULCAST_YOUTUBE_ID, "youtube"),
+    ] {
+        if !stats
+            .iter()
+            .any(|output| output.id == id && output.sent_av_on_same_connection)
+        {
+            missing.push(name);
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "simulcast audio and video writes on the same connection not confirmed for {}",
+            missing.join(", ")
+        ))
+    }
+}
+
+fn simulcast_destinations(
+    store: &impl liucast_secrets::SecretStore,
+) -> Result<Vec<(u64, liucast_platform::PlatformKind, &'static str, String)>, String> {
+    use liucast_platform::PlatformKind::{Twitch, YouTube};
+    [
+        (
+            SIMULCAST_TWITCH_ID,
+            Twitch,
+            "rtmps://live.twitch.tv:443/app",
+        ),
+        (
+            SIMULCAST_YOUTUBE_ID,
+            YouTube,
+            "rtmps://a.rtmps.youtube.com:443/live2",
+        ),
+    ]
+    .into_iter()
+    .map(|(id, platform, url)| {
+        crate::preflight::load_platform_credential(store, platform)
+            .map(|key| (id, platform, url, key))
+    })
+    .collect()
 }
 
 fn run_pipeline_with_preview(
@@ -2975,8 +4015,16 @@ fn run_pipeline_with_preview(
     output: &Path,
     cancel: &Arc<AtomicBool>,
     preview: Arc<PreviewSink>,
+    program: Option<mpsc::Sender<ProgramCut>>,
 ) -> Result<String, String> {
     let started = Instant::now();
+    let destinations = if options.simulcast {
+        simulcast_destinations(&liucast_secrets::SystemSecretStore::new(
+            crate::preflight::DEFAULT_KEYRING_SERVICE,
+        ))?
+    } else {
+        Vec::new()
+    };
     let expected_output = output.to_path_buf();
     let graph_gate = pipeline_graph_gate(options)?;
     if !graph_gate.record_active {
@@ -2988,6 +4036,13 @@ fn run_pipeline_with_preview(
             "grafo: la rama de grabacion 16:9 (nodo {GRAPH_RECORD_NODE}) no esta activa: {reason}"
         ));
     }
+    let mut overlay = start_overlay(
+        options,
+        &graph_gate.graph,
+        &graph_gate.plan,
+        &preview,
+        false,
+    );
     let mut portrait_enabled = options.dual_output.is_some();
     if portrait_enabled && !graph_gate.portrait_active {
         let reason = graph_gate
@@ -3011,15 +4066,31 @@ fn run_pipeline_with_preview(
     // packed 4-byte LUT/key work; the first frame below decides it. Build the
     // table/key configuration now so configuration errors abort before any
     // capture device is opened.
-    let mut chain_plan = FilterChain::build(
-        options,
-        &graph_gate.graph,
-        &graph_gate.plan.active_order,
-        true,
-    )?;
+    let program_route = if options.program_graph.is_some() {
+        Some(program_video_route(&graph_gate, portrait_enabled)?)
+    } else {
+        None
+    };
+    let mut chain_plan = if let Some(route) = &program_route {
+        FilterChain::build_with_order(options, &graph_gate.graph, &route[1..], true, true)?
+    } else {
+        FilterChain::build(
+            options,
+            &graph_gate.graph,
+            &graph_gate.plan.active_order,
+            true,
+        )?
+    };
 
+    let video_binding = program_route
+        .as_ref()
+        .map(|route| program_video_binding(&graph_gate.graph, route[0]))
+        .transpose()?;
     let capture_registry = CaptureRegistry::platform();
-    let video_kind = choose_video_backend(&capture_registry, &options.video_source)?;
+    let requested_backend = video_binding
+        .as_ref()
+        .map_or(options.video_source.as_str(), |binding| binding.backend);
+    let video_kind = choose_video_backend(&capture_registry, requested_backend)?;
     let audio_kind = if options.audio_capture == "synthetic" {
         CaptureBackendKind::Synthetic
     } else {
@@ -3042,9 +4113,10 @@ fn run_pipeline_with_preview(
         options.duration.as_millis()
     );
     let mut video_settings = VideoCaptureSettings::new(options.width, options.height, options.fps);
-    if let Some(target) = &options.pipewire_target {
-        video_settings.source = Some(target.clone());
-    }
+    video_settings.source = video_binding.as_ref().map_or_else(
+        || options.pipewire_target.clone(),
+        |binding| binding.target.clone(),
+    );
     let opened_video = capture_registry
         .open_video(video_kind, &video_settings)
         .map_err(|error| {
@@ -3200,6 +4272,8 @@ fn run_pipeline_with_preview(
     video_encoder_settings.low_latency = true;
     video_encoder_settings.color = Some(chain_plan.color_info);
     video_encoder_settings.effects = chain_plan.encoder_effects();
+    let cut_color = chain_plan.color_info;
+    let cut_effects = chain_plan.encoder_effects();
     let vaapi = match &options.device {
         Some(path) => VaapiBackend::with_device(path),
         None => VaapiBackend::new(),
@@ -3278,21 +4352,32 @@ fn run_pipeline_with_preview(
     first_frame.timebase_den = TIMELINE_TIMEBASE_DEN;
     let mut chain = Some(chain_plan);
     if let Some(filters) = chain.as_mut() {
-        if let Err(error) = filters.apply(&mut first_frame) {
+        let result = filters.apply(&mut first_frame);
+        preview.filters_bypassed.store(
+            filters.degraded(&first_frame) || result.is_err(),
+            Ordering::Relaxed,
+        );
+        if let Err(error) = result {
             liucast_log::warn!("app::record_live", "filtro desactivado: {error}");
             chain = None;
         }
     }
-    if let Some(filters) = chain.as_ref() {
-        if filters.key_active() {
-            match filters.flatten_keyed(&first_frame) {
-                Ok(flat) => first_frame = flat,
-                Err(error) => {
-                    liucast_log::warn!("app::record_live", "llave desactivada al aplanar: {error}");
-                    chain = None;
-                }
-            }
+    if let Some(Err(error)) = chain
+        .as_ref()
+        .map(|filters| filters.flatten_keyed(&mut first_frame))
+    {
+        liucast_log::warn!("app::record_live", "llave desactivada al aplanar: {error}");
+        preview.filters_bypassed.store(true, Ordering::Relaxed);
+        chain = None;
+    }
+    let mut clean_portrait =
+        (portrait_setup.is_some() && overlay.is_some()).then(|| first_frame.clone());
+    if let Some(overlay) = &mut overlay {
+        let mut degraded = overlay.composite(&mut first_frame, false);
+        if let Some(frame) = &mut clean_portrait {
+            degraded |= overlay.composite(frame, true);
         }
+        preview.widgets_degraded.store(degraded, Ordering::Relaxed);
     }
     let first_packets = video_session
         .encode_video(&first_frame)
@@ -3305,7 +4390,12 @@ fn run_pipeline_with_preview(
 
     let first_portrait_packets = match portrait_setup.as_mut() {
         Some(setup) => {
-            match encode_first_portrait_frame(setup, &first_frame, first_video_pts_ns, &preview) {
+            match encode_first_portrait_frame(
+                setup,
+                clean_portrait.as_ref().unwrap_or(&first_frame),
+                first_video_pts_ns,
+                &preview,
+            ) {
                 Ok(packets) => packets,
                 Err(error) => {
                     liucast_log::warn!(
@@ -3340,6 +4430,36 @@ fn run_pipeline_with_preview(
                 .map_err(|error| error.to_string())?;
     }
     let audio_config = CodecConfig::audio(audio_params.clone()).map_err(|e| e.to_string())?;
+    let spare = options.fallback_device.as_ref().and_then(|path| {
+        let primary = vaapi
+            .selected_device()
+            .and_then(|path| std::fs::canonicalize(path).ok());
+        if primary.is_some() && primary == std::fs::canonicalize(path).ok() {
+            liucast_log::warn!(
+                "app::record_live",
+                "fallback VA-API device is the primary; ignoring {}",
+                path.display()
+            );
+            return None;
+        }
+        match VaapiBackend::with_device(path).open(&video_encoder_settings) {
+            Ok(session) => Some(SpareEncoder {
+                session,
+                expected: video_config.clone(),
+            }),
+            Err(error) => {
+                liucast_log::warn!(
+                    "app::record_live",
+                    "fallback VA-API unavailable ({}): {error}",
+                    path.display()
+                );
+                None
+            }
+        }
+    });
+    if options.recovery_probe != RecoveryProbe::Disabled && spare.is_none() {
+        return Err("gpu-recovery-test requires two available, distinct VA-API devices".into());
+    }
     let portrait_config = match portrait_setup.as_ref() {
         Some(setup) => {
             let mut config = CodecConfig::video(setup.params.clone()).map_err(|e| e.to_string())?;
@@ -3443,14 +4563,32 @@ fn run_pipeline_with_preview(
     // bounded DropOldest + keyframe/IDR resync policy is reserved for external
     // outputs (`BranchDropPolicy::DropOldestResyncKeyframe` in liucast-graph).
     output_config.drop_policy = DropPolicy::DropNewest;
-    let stream = MultiStream::start(vec![(
-        output_config,
+    let mut outputs: Vec<(OutputConfig, Box<dyn PacketSink>)> = vec![(
+        output_config.clone(),
         Box::new(FilePacketSink {
             recorder: Arc::clone(&recorder),
             metrics: Arc::clone(&metrics),
         }),
-    )])
-    .map_err(|error| {
+    )];
+    for (id, platform, url, key) in destinations {
+        let mut config = output_config.clone();
+        config.id = id;
+        config.name = platform.name().into();
+        config.destination = url.into();
+        config.transport = TransportKind::Rtmps;
+        config.drop_policy = DropPolicy::DropOldest;
+        config.queue_capacity = config.queue_capacity.min(64);
+        let sink =
+            liucast_transport::RtmpsSink::with_system_tls(liucast_transport::RtmpSinkConfig {
+                server_url: config.destination.clone(),
+                stream_key: key,
+                timeout: Duration::from_secs(3),
+                video: Some(video_config.clone()),
+                audio: Some(audio_config.clone()),
+            });
+        outputs.push((config, Box::new(sink)));
+    }
+    let stream = MultiStream::start(outputs).map_err(|error| {
         liucast_log::error!("app::record_live", "start liucast-stream failed: {error}");
         format!("start liucast-stream: {error}")
     })?;
@@ -3557,14 +4695,37 @@ fn run_pipeline_with_preview(
     pipeline
         .add_source(1, 1.0, false)
         .map_err(|error| format!("audio pipeline source: {error}"))?;
+    let audio_plan = compile_live_audio(options.channels)?;
+    let (dispatch, dispatch_worker) = PacketDispatch::start(&stream, options.queue_capacity)?;
+    let (portrait_dispatch, portrait_dispatch_worker) = match &portrait_stream {
+        Some(stream) => {
+            let (dispatch, worker) = PacketDispatch::start(stream, options.queue_capacity)?;
+            (Some(dispatch), Some(worker))
+        }
+        None => (None, None),
+    };
 
+    let (filter_control, filter_frames) = frame_exchange(chain);
+    if let (Some(program), Some(video_binding)) = (program, video_binding) {
+        let _ = program.send(ProgramCut {
+            control: filter_control,
+            format: capture_format,
+            color: cut_color,
+            effects: cut_effects,
+            lanes: (graph_gate.record_active, graph_gate.portrait_active),
+            sources: active_cut_sources(&graph_gate),
+            video_binding,
+            portrait_enabled,
+            overlay: preview_overlay_bindings(&graph_gate.graph, &graph_gate.plan),
+        });
+    }
     let video_handle = {
         let stop = Arc::clone(&stop);
         let error_slot = Arc::clone(&error_slot);
         let portrait_error = Arc::clone(&portrait_error_slot);
         let shared = WorkerShared {
-            stream: Arc::clone(&stream),
-            portrait_stream: portrait_stream.clone(),
+            stream: dispatch.clone(),
+            portrait_stream: portrait_dispatch.clone(),
             metrics: Arc::clone(&metrics),
             stop: Arc::clone(&stop),
             error_slot: Arc::clone(&error_slot),
@@ -3584,6 +4745,7 @@ fn run_pipeline_with_preview(
             _ => None,
         };
         let fps = options.fps;
+        let recovery_probe = options.recovery_probe;
         let period_ns = 1_000_000_000_u64 / u64::from(fps.max(1));
         let initial_due_ns = Some(first_video_pts_ns + period_ns as i64);
         thread::Builder::new()
@@ -3596,7 +4758,12 @@ fn run_pipeline_with_preview(
                     initial_due_ns,
                     shared,
                     fps,
-                    chain,
+                    VideoStages {
+                        filters: Some(filter_frames),
+                        overlay,
+                        spare,
+                        recovery_probe,
+                    },
                 );
                 if let Err(error) = &result {
                     record_error(&error_slot, &stop, error.clone());
@@ -3610,8 +4777,8 @@ fn run_pipeline_with_preview(
         let error_slot = Arc::clone(&error_slot);
         let portrait_error = Arc::clone(&portrait_error_slot);
         let shared = WorkerShared {
-            stream: Arc::clone(&stream),
-            portrait_stream: portrait_stream.clone(),
+            stream: dispatch,
+            portrait_stream: portrait_dispatch,
             metrics: Arc::clone(&metrics),
             stop: Arc::clone(&stop),
             error_slot: Arc::clone(&error_slot),
@@ -3620,7 +4787,6 @@ fn run_pipeline_with_preview(
             origin,
         };
         let sample_rate = options.sample_rate;
-        let channels = options.channels;
         let pending_audio = Some(first_audio);
         thread::Builder::new()
             .name("liucast-record-audio".into())
@@ -3632,7 +4798,7 @@ fn run_pipeline_with_preview(
                     pending_audio,
                     shared,
                     sample_rate,
-                    channels,
+                    audio_plan,
                 );
                 if let Err(error) = &result {
                     record_error(&error_slot, &stop, error.clone());
@@ -3710,6 +4876,14 @@ fn run_pipeline_with_preview(
     if let Err(error) = join_result(audio_handle, "audio") {
         worker_errors.push(error);
     }
+    if let Err(error) = join_result(dispatch_worker, "packet dispatch") {
+        worker_errors.push(error);
+    }
+    if let Some(worker) = portrait_dispatch_worker {
+        if let Err(error) = join_result(worker, "portrait packet dispatch") {
+            record_portrait_error(&portrait_error_slot, error);
+        }
+    }
     if let Ok(error) = error_slot.lock() {
         if let Some(message) = error.as_ref() {
             if !worker_errors.iter().any(|item| item.contains(message)) {
@@ -3723,6 +4897,23 @@ fn run_pipeline_with_preview(
         .into_inner()
         .map_err(|_| "liucast-stream mutex poisoned".to_string())?;
     let stats = stream.stop();
+    for stats in stats.iter().filter(|stats| stats.id != 1) {
+        let platform = if stats.id == SIMULCAST_TWITCH_ID {
+            "twitch"
+        } else {
+            "youtube"
+        };
+        outln!(
+            "simulcast {platform}: sent={} audio={} video={} dropped={} resyncs={} reconnects={} error_seen={}",
+            stats.packets_sent,
+            stats.audio_packets_sent,
+            stats.video_packets_sent,
+            stats.packets_dropped,
+            stats.resyncs,
+            stats.reconnects,
+            stats.last_error.is_some()
+        );
+    }
     let portrait_stats = match portrait_stream {
         Some(portrait_stream) => {
             let stopped = Arc::try_unwrap(portrait_stream)
@@ -3827,6 +5018,15 @@ fn run_pipeline_with_preview(
         &audio_config.codec_private,
         output_stats.packets_sent,
     )?;
+    if options.require_simulcast_delivery {
+        ensure_simulcast_delivery(&stats).map_err(|error| {
+            format!(
+                "{error}; local MKV validated and preserved at {}",
+                expected_output.display()
+            )
+        })?;
+        outln!("simulcast delivery: ok (audio and video written on one connection per destination: twitch, youtube)");
+    }
     let av_offset_ms = validation.av_first_offset_ms();
     let av_last_offset_ms = validation.av_last_offset_ms();
     let av_drift_ms = validation.av_drift_ms();
@@ -4199,6 +5399,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn packet_dispatch_never_waits_on_stream_lock_and_drains_in_order() {
+        let packets = Arc::new(Mutex::new(Vec::new()));
+        let mut config = OutputConfig::new(1, "local", Canvas::new(64, 48, 30));
+        config.transport = TransportKind::File;
+        config.audio_codec = Codec::Audio(AudioCodec::PcmS16Le);
+        let stream = Arc::new(Mutex::new(
+            MultiStream::start(vec![(
+                config,
+                Box::new(CollectAudioSink(Arc::clone(&packets))),
+            )])
+            .unwrap(),
+        ));
+        let held = stream.lock().unwrap();
+        let (dispatch, worker) = PacketDispatch::start(&stream, 2).unwrap();
+        let packet = |pts| {
+            EncodedPacket::new(Codec::Audio(AudioCodec::PcmS16Le), pts, vec![0; 4]).with_track(2)
+        };
+        let (reported, result) = mpsc::sync_channel(1);
+        let producer = thread::spawn(move || {
+            let mut accepted = 0;
+            let error = (0..4).find_map(|pts| match dispatch.send(packet(pts)) {
+                Ok(()) => {
+                    accepted += 1;
+                    None
+                }
+                Err(error) => Some(error),
+            });
+            reported.send((accepted, error)).unwrap();
+        });
+        let outcome = result.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        producer.join().unwrap();
+        worker.join().unwrap().unwrap();
+        assert_eq!(
+            Arc::try_unwrap(stream)
+                .ok()
+                .unwrap()
+                .into_inner()
+                .unwrap()
+                .stop()[0]
+                .packets_dropped,
+            0
+        );
+        let (accepted, error) = outcome.expect("producer blocked on stream lock");
+        assert!((2..=3).contains(&accepted));
+        assert!(error.unwrap().contains("cannot preserve MKV continuity"));
+        assert_eq!(
+            packets
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|p| p.pts)
+                .collect::<Vec<_>>(),
+            (0..accepted).collect::<Vec<_>>()
+        );
+    }
     struct StoppingAudioSink {
         packets: Arc<Mutex<Vec<EncodedPacket>>>,
         stop: Arc<AtomicBool>,
@@ -4251,7 +5508,7 @@ mod tests {
             assert_eq!(preview.audio_mix(), (gain, 1.0));
             let error = Arc::new(Mutex::new(None));
             let shared = WorkerShared {
-                stream: Arc::clone(&stream),
+                stream: PacketDispatch::Direct(Arc::clone(&stream)),
                 portrait_stream: None,
                 metrics: Arc::new(Mutex::new(PipelineMetrics::default())),
                 stop,
@@ -4260,7 +5517,16 @@ mod tests {
                 preview,
                 origin: Instant::now(),
             };
-            audio_worker(source, pipeline, session, None, shared, 48_000, 2).unwrap();
+            audio_worker(
+                source,
+                pipeline,
+                session,
+                None,
+                shared,
+                48_000,
+                compile_live_audio(2).unwrap(),
+            )
+            .unwrap();
             Arc::try_unwrap(stream)
                 .ok()
                 .unwrap()
@@ -4276,6 +5542,37 @@ mod tests {
             assert!(error.lock().unwrap().is_none());
         }
     }
+    #[test]
+    fn live_audio_dag_preserves_six_channel_order_and_timestamps() {
+        let config = AudioPipelineConfig {
+            channels: 6,
+            ..AudioPipelineConfig::default()
+        };
+        let rate = config.sample_rate;
+        let mut direct = AudioPipeline::new(config).unwrap();
+        let mut through_graph = AudioPipeline::new(config).unwrap();
+        let frame = [300i16, -600, 900, -1200, 1500, -1800];
+        let captured = frame.repeat(80);
+        for pipeline in [&mut direct, &mut through_graph] {
+            pipeline.add_source(1, 1.0, false).unwrap();
+            pipeline.push_s16(1, &captured).unwrap();
+        }
+        let mut expected = reusable_audio_buffer(rate, 6, 0);
+        let mut actual = reusable_audio_buffer(rate, 6, 0);
+        direct.process_into(64, &mut expected, 123_000).unwrap();
+        let plan = compile_live_audio(6).unwrap();
+        let mut backend = LiveAudioBackend {
+            pipeline: &mut through_graph,
+            output: &mut actual,
+            frames: 64,
+            pts_ns: 123_000,
+        };
+        plan.tick(123_000, &mut backend, &mut [None; 3]).unwrap();
+        assert!(expected.data.iter().any(|&byte| byte != 0));
+        assert_eq!(actual.data, expected.data);
+        assert_eq!((actual.channels, actual.pts), (6, 123_000));
+    }
+
     #[test]
     fn audio_worker_aac_lc_with_flush_produces_valid_mkv() {
         let sample_rate = 48_000;
@@ -4336,7 +5633,7 @@ mod tests {
         let error_slot = Arc::new(Mutex::new(None));
         let origin = Instant::now();
         let shared = WorkerShared {
-            stream: Arc::clone(&stream),
+            stream: PacketDispatch::Direct(Arc::clone(&stream)),
             portrait_stream: None,
             metrics: Arc::clone(&metrics),
             stop: Arc::clone(&stop),
@@ -4345,17 +5642,10 @@ mod tests {
             preview: Arc::new(PreviewSink::new()),
             origin,
         };
+        let plan = compile_live_audio(channels).unwrap();
         // Feed the synthetic source through the real audio_worker on its own thread.
         let worker = thread::spawn(move || {
-            audio_worker(
-                source,
-                pipeline,
-                session,
-                None,
-                shared,
-                sample_rate,
-                channels,
-            )
+            audio_worker(source, pipeline, session, None, shared, sample_rate, plan)
         });
         thread::sleep(Duration::from_millis(1_050));
         stop.store(true, Ordering::Release);
@@ -4493,6 +5783,174 @@ mod tests {
         let _ = std::fs::remove_file(&broken);
     }
 
+    #[test]
+    fn spare_requires_matching_decoder_configuration_and_idr() {
+        let sps_pps = [0, 0, 1, 0x67, 100, 0, 31, 0, 0, 1, 0x68, 0x80];
+        let idr = [0, 0, 1, 0x65, 0x80];
+        let data = [sps_pps.as_slice(), &idr].concat();
+        let expected = liucast_codec::video::h264_config_from_keyframe(
+            VideoParameters::new(VideoCodec::H264, 64, 36, FrameRate::fps(30)),
+            &data,
+        )
+        .unwrap();
+        let verify = |data| {
+            let first = EncodedPacket::new(Codec::Video(VideoCodec::H264), 0, data)
+                .with_track(1)
+                .with_keyframe(true);
+            validate_spare_start(&[first], &expected)
+        };
+        assert!(verify(data.clone()).is_ok());
+        assert!(verify(idr.to_vec()).unwrap_err().contains("IDR/SPS/PPS"));
+        assert!(verify(sps_pps.to_vec())
+            .unwrap_err()
+            .contains("IDR/SPS/PPS"));
+        let mut incompatible = data;
+        incompatible[6] = 32;
+        assert!(verify(incompatible)
+            .unwrap_err()
+            .contains("decoder configuration"));
+    }
+
+    #[test]
+    fn gpu_probe_requires_a_switch_and_a_second_emitted_frame() {
+        let probe = RecoveryProbe::ObserveDeviceError;
+        assert!(probe
+            .verify(None, 100)
+            .unwrap_err()
+            .contains("did not observe"));
+        assert!(probe
+            .verify(Some(99), 100)
+            .unwrap_err()
+            .contains("after the fallback IDR"));
+        assert!(probe.verify(Some(98), 100).is_ok());
+    }
+
+    #[test]
+    fn injected_gpu_loss_switches_once_and_keeps_frame_timestamps() {
+        struct Spare(Vec<u8>, bool);
+        impl EncoderSession for Spare {
+            fn backend(&self) -> EncoderBackendKind {
+                EncoderBackendKind::Vaapi
+            }
+            fn encode_video(
+                &mut self,
+                frame: &EncoderVideoFrame,
+            ) -> Result<Vec<EncodedPacket>, EncoderError> {
+                let first = !std::mem::replace(&mut self.1, true);
+                let data = if first {
+                    self.0.clone()
+                } else {
+                    vec![0, 0, 1, 0x41, 0x80]
+                };
+                Ok(vec![EncodedPacket::new(
+                    Codec::Video(VideoCodec::H264),
+                    frame.pts,
+                    data,
+                )
+                .with_track(1)
+                .with_keyframe(first)])
+            }
+            fn encode_audio(
+                &mut self,
+                _: &EncoderAudioBuffer,
+            ) -> Result<Vec<EncodedPacket>, EncoderError> {
+                unreachable!()
+            }
+            fn flush(&mut self) -> Result<Vec<EncodedPacket>, EncoderError> {
+                Ok(Vec::new())
+            }
+        }
+        let data = vec![
+            0, 0, 1, 0x67, 100, 0, 31, 0, 0, 1, 0x68, 0x80, 0, 0, 1, 0x65, 0x80,
+        ];
+        let expected = liucast_codec::video::h264_config_from_keyframe(
+            VideoParameters::new(VideoCodec::H264, 64, 36, FrameRate::fps(30)),
+            &data,
+        )
+        .unwrap();
+        let mut primary: Box<dyn EncoderSession> = Box::new(FailingPortraitSession);
+        let mut spare = Some(SpareEncoder {
+            session: Box::new(Spare(data, false)),
+            expected,
+        });
+        let mut frame = preview_frame(64, 36, PixelFormat::Rgba8, [0; 4]);
+        frame.pts = 30;
+        let (packets, switched) =
+            encode_with_recovery(&mut primary, &mut spare, &frame, false).unwrap();
+        assert!(switched && spare.is_none() && packets[0].keyframe);
+        assert_eq!(packets[0].pts, 30);
+        frame.pts = 60;
+        let (packets, switched) =
+            encode_with_recovery(&mut primary, &mut spare, &frame, false).unwrap();
+        assert!(!switched && !packets[0].keyframe);
+        assert_eq!(packets[0].pts, 60);
+    }
+
+    #[test]
+    fn simulcast_delivery_gate_rejects_a_missing_or_idle_destination() {
+        let twitch = OutputStats {
+            id: SIMULCAST_TWITCH_ID,
+            packets_sent: 2,
+            audio_packets_sent: 1,
+            video_packets_sent: 1,
+            sent_av_on_same_connection: true,
+            ..OutputStats::default()
+        };
+        let mut youtube = OutputStats {
+            id: SIMULCAST_YOUTUBE_ID,
+            ..OutputStats::default()
+        };
+        assert!(ensure_simulcast_delivery(std::slice::from_ref(&twitch))
+            .unwrap_err()
+            .contains("youtube"));
+        assert!(ensure_simulcast_delivery(&[twitch.clone(), youtube.clone()]).is_err());
+        youtube.packets_sent = 3;
+        youtube.video_packets_sent = 3;
+        assert!(ensure_simulcast_delivery(&[twitch.clone(), youtube.clone()]).is_err());
+        youtube.packets_sent += 1;
+        youtube.audio_packets_sent = 1;
+        assert!(ensure_simulcast_delivery(&[twitch.clone(), youtube.clone()]).is_err());
+        youtube.sent_av_on_same_connection = true;
+        assert!(ensure_simulcast_delivery(&[twitch, youtube]).is_ok());
+        assert!(
+            parse_record_live_options(&["--require-simulcast-delivery".into()])
+                .unwrap_err()
+                .contains("requires --simulcast")
+        );
+    }
+
+    #[test]
+    fn simulcast_requires_both_keys_and_rejects_raw_or_pcm_inputs() {
+        use liucast_platform::{PlatformCredentialStore, PlatformKind};
+        let store = liucast_secrets::MemorySecretStore::default();
+        let creds = PlatformCredentialStore::new(&store);
+        creds.save(PlatformKind::Twitch, "test-twitch").unwrap();
+        assert!(simulcast_destinations(&store).is_err());
+        creds.save(PlatformKind::YouTube, "test-youtube").unwrap();
+        let destinations = simulcast_destinations(&store).unwrap();
+        assert!(destinations
+            .iter()
+            .all(|(_, _, url, _)| url.starts_with("rtmps://")));
+        assert_eq!(
+            destinations
+                .iter()
+                .map(|(_, _, _, key)| key.as_str())
+                .collect::<Vec<_>>(),
+            ["test-twitch", "test-youtube"]
+        );
+        assert!(parse_args(&["--simulcast", "--audio-codec", "pcm"]).is_err());
+        assert!(parse_args(&[
+            "--simulcast",
+            "--video-source",
+            "synthetic",
+            "--width",
+            "64",
+            "--height",
+            "36"
+        ])
+        .is_err());
+    }
+
     struct FailingPortraitSession;
 
     impl EncoderSession for FailingPortraitSession {
@@ -4573,8 +6031,8 @@ mod tests {
             MultiStream::start(vec![(config, Box::new(CollectAudioSink(packets)))]).unwrap(),
         ));
         let shared = WorkerShared {
-            stream: Arc::clone(&stream),
-            portrait_stream: Some(stream),
+            stream: PacketDispatch::Direct(Arc::clone(&stream)),
+            portrait_stream: Some(PacketDispatch::Direct(stream)),
             metrics: Arc::new(Mutex::new(PipelineMetrics::default())),
             stop: Arc::new(AtomicBool::new(false)),
             error_slot: Arc::new(Mutex::new(None)),
@@ -4709,7 +6167,7 @@ mod tests {
         let error_slot = Arc::new(Mutex::new(None));
         let portrait_error = Arc::new(Mutex::new(None));
         let shared = WorkerShared {
-            stream: Arc::clone(&stream),
+            stream: PacketDispatch::Direct(Arc::clone(&stream)),
             portrait_stream: None,
             metrics: Arc::new(Mutex::new(PipelineMetrics::default())),
             stop: Arc::clone(&stop),
@@ -4720,7 +6178,15 @@ mod tests {
         };
 
         let worker = thread::spawn(move || {
-            video_worker(source, session, Some(portrait), None, shared, fps, None)
+            video_worker(
+                source,
+                session,
+                Some(portrait),
+                None,
+                shared,
+                fps,
+                VideoStages::default(),
+            )
         });
         thread::sleep(Duration::from_millis(200));
         stop.store(true, Ordering::Release);
@@ -4812,6 +6278,30 @@ mod tests {
             timebase_den: 1_000_000_000,
             data,
         }
+    }
+
+    #[test]
+    fn preview_sink_skips_contended_slots_and_recovers_on_the_next_sample() {
+        let sink = PreviewSink::new();
+        let frame = preview_frame(4, 4, PixelFormat::Rgba8, [255, 0, 0, 255]);
+        let guard = sink.landscape.lock().unwrap();
+        sink.publish_frame(CANVAS_LANDSCAPE, &frame, 1);
+        drop(guard);
+        let update = sink.take_latest();
+        assert!(update.frames.is_empty());
+        assert!(update.health.saturated);
+        let guard = sink.thumbnails.lock().unwrap();
+        sink.publish_frame(CANVAS_LANDSCAPE, &frame, 2);
+        sink.publish_audio(0.5, 2);
+        drop(guard);
+        let pending = sink.take_latest();
+        assert_eq!(pending.frames.len(), 1);
+        assert!(pending.thumbnails.is_empty());
+        assert!(pending.health.saturated);
+        sink.publish_frame(CANVAS_LANDSCAPE, &frame, 2 + PREVIEW_INTERVAL_NS);
+        let update = sink.take_latest();
+        assert_eq!(update.thumbnails[0].0, PREVIEW_SCREEN_NODE);
+        assert!(!update.health.saturated);
     }
 
     #[test]
@@ -5032,6 +6522,312 @@ mod tests {
     }
 
     #[test]
+    fn live_filter_dag_keys_before_a_channel_swapping_lut() {
+        let path = temporary_cube(&channel_swap_cube_3d());
+        let mut chain = chain_from_flags(
+            &["--lut", path.to_str().unwrap(), "--chroma-key", "#FF0000"],
+            true,
+        );
+        std::fs::remove_file(path).unwrap();
+        let mut frame = preview_frame(2, 2, PixelFormat::Rgba8, [255, 0, 0, 255]);
+        let sink = PreviewSink::new();
+        sink.store_thumbnail(25, &frame);
+        chain
+            .apply_with_tap(
+                &mut frame,
+                Some(&|kernel, frame| {
+                    let node = match kernel {
+                        Kernel::KeyAlpha => 26,
+                        Kernel::Lut3d => 27,
+                        other => panic!("unexpected preview tap: {other:?}"),
+                    };
+                    sink.store_thumbnail(node, frame);
+                }),
+            )
+            .unwrap();
+        let thumbnails = sink.take_latest().thumbnails;
+        assert_eq!(
+            thumbnails.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [25, 26, 27]
+        );
+        assert_eq!(thumbnails[0].1.pixels[0], 0x00ff_0000);
+        assert!(thumbnails[2].1.pixels[0] & 0xff > thumbnails[2].1.pixels[0] >> 16);
+        assert_eq!(
+            frame.data[3], 0,
+            "red must be keyed before swapping to blue"
+        );
+        assert_eq!(
+            chain
+                .plan
+                .as_ref()
+                .unwrap()
+                .steps()
+                .iter()
+                .map(|step| step.kernel)
+                .collect::<Vec<_>>(),
+            [Kernel::VideoSource, Kernel::KeyAlpha, Kernel::Lut3d]
+        );
+    }
+
+    #[test]
+    fn live_filter_dag_keys_padded_capture_without_replacing_the_buffer() {
+        let mut chain = chain_from_flags(&["--chroma-key", "#FF0000"], true);
+        for (input, output, pixel) in [
+            (PixelFormat::Bgrx8, PixelFormat::Bgra8, [0, 0, 255, 123]),
+            (PixelFormat::Rgbx8, PixelFormat::Rgba8, [255, 0, 0, 123]),
+        ] {
+            let mut frame = preview_frame(2, 2, input, pixel);
+            let allocation = frame.data.as_ptr();
+            chain.apply(&mut frame).unwrap();
+            assert_eq!(frame.data.as_ptr(), allocation);
+            assert_eq!(frame.format, output);
+            assert!(frame
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 0));
+        }
+    }
+
+    #[test]
+    fn live_filter_dag_key_failure_preserves_dry_frame_and_recovers() {
+        let mut chain = chain_from_flags(&["--chroma-key", "#FF0000"], true);
+        let mut frame = preview_frame(2, 2, PixelFormat::Rgbx8, [255, 0, 0, 255]);
+        let dry = frame.data.clone();
+        let stride = frame.stride;
+        frame.stride = 4;
+
+        chain.apply(&mut frame).unwrap();
+        assert!(chain.degraded(&frame));
+        assert!(!chain.key_active());
+        assert_eq!(frame.format, PixelFormat::Rgbx8);
+        assert_eq!(frame.data, dry);
+        chain.flatten_keyed(&mut frame).unwrap();
+        assert_eq!(frame.data, dry);
+
+        frame.stride = stride;
+        chain.apply(&mut frame).unwrap();
+        assert!(!chain.degraded(&frame));
+        assert!(chain.key_active());
+        assert_eq!(frame.data[3], 0);
+    }
+
+    #[test]
+    fn live_filter_dag_lut_failure_preserves_key_and_recovers_next_frame() {
+        let path = temporary_cube(&channel_swap_cube_3d());
+        let mut chain = chain_from_flags(
+            &["--lut", path.to_str().unwrap(), "--chroma-key", "#FF0000"],
+            true,
+        );
+        std::fs::remove_file(path).unwrap();
+        let lut = chain.lut.take();
+        let mut frame = preview_frame(2, 2, PixelFormat::Rgba8, [255, 0, 0, 255]);
+        chain.apply(&mut frame).unwrap();
+        assert!(chain.degraded(&frame));
+        assert_eq!(frame.data[3], 0);
+        let mut flat = frame.clone();
+        chain.flatten_keyed(&mut flat).unwrap();
+        assert_eq!(&flat.data[..4], &[0, 0, 0, 255]);
+
+        chain.lut = lut;
+        let mut next = preview_frame(2, 2, PixelFormat::Rgba8, [255, 0, 0, 255]);
+        chain.apply(&mut next).unwrap();
+        assert!(!chain.degraded(&next));
+        assert_eq!(next.data[3], 0);
+        assert_ne!(next.data, frame.data);
+    }
+
+    #[test]
+    fn preview_dag_adopts_prepared_filters_only_at_frame_boundary() {
+        let graph = Graph::preset_local_mkv_1min();
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        let bindings = preview_overlay_bindings(&graph, &plan).unwrap();
+        let before =
+            prepare_preview_chain(&graph, &parse_args(&[]).unwrap(), 1, &bindings).unwrap();
+        let after = prepare_preview_chain(
+            &graph,
+            &parse_args(&["--chroma-key", "#FF0000"]).unwrap(),
+            1,
+            &bindings,
+        )
+        .unwrap();
+        assert!(
+            prepare_preview_chain(&graph, &parse_args(&[]).unwrap(), u64::MAX, &bindings).is_err()
+        );
+        let (mut control, mut frames) = frame_exchange(before);
+        assert!(control.publish(Box::new(after)).is_ok());
+        let red = || preview_frame(2, 2, PixelFormat::Rgba8, [255, 0, 0, 255]);
+        let mut old = red();
+        frames.active_mut().apply(&mut old).unwrap();
+        assert_eq!(old.data[3], 255);
+        assert!(frames.begin_frame());
+        let mut new = red();
+        frames.active_mut().apply(&mut new).unwrap();
+        assert_eq!(new.data[3], 0);
+        assert!(control.reclaim());
+    }
+
+    #[test]
+    fn preview_rewire_follows_rgb_route_at_the_frame_boundary() {
+        let path = temporary_cube(&channel_swap_cube_3d());
+        let mut graph = Graph::preset_local_mkv_1min();
+        let key = graph
+            .add_node(NodeKind::Filter(FilterKind::ChromaKey), 0, 0, None)
+            .unwrap();
+        let lut = graph
+            .add_node(NodeKind::Filter(FilterKind::Lut), 0, 0, None)
+            .unwrap();
+        let options =
+            parse_args(&["--lut", path.to_str().unwrap(), "--chroma-key", "#FF0000"]).unwrap();
+        assert!(graph.disconnect(1, 0, 3, 0));
+        graph.connect(1, 0, key, 0).unwrap();
+        graph.connect(key, 0, lut, 0).unwrap();
+        graph.connect(lut, 0, 3, 0).unwrap();
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        let bindings = preview_overlay_bindings(&graph, &plan).unwrap();
+        let before = prepare_preview_chain(&graph, &options, 1, &bindings).unwrap();
+
+        assert!(graph.disconnect(1, 0, key, 0));
+        assert!(graph.disconnect(key, 0, lut, 0));
+        assert!(graph.disconnect(lut, 0, 3, 0));
+        graph.connect(1, 0, lut, 0).unwrap();
+        graph.connect(lut, 0, key, 0).unwrap();
+        graph.connect(key, 0, 3, 0).unwrap();
+        let after = prepare_preview_chain(&graph, &options, 1, &bindings).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let (mut control, mut frames) = frame_exchange(before);
+        assert!(control.publish(Box::new(after)).is_ok());
+        let mut red = preview_frame(2, 2, PixelFormat::Rgba8, [255, 0, 0, 255]);
+        let mut next = red.clone();
+        frames.active_mut().apply(&mut red).unwrap();
+        assert_eq!(red.data[3], 0);
+        assert!(frames.begin_frame());
+        frames.active_mut().apply(&mut next).unwrap();
+        assert_eq!(next.data[3], 255);
+    }
+
+    #[test]
+    fn preview_rewire_drops_disconnected_color_stage_without_mutating_graph() {
+        let mut graph = Graph::preset_local_mkv_1min();
+        let options = parse_args(&[]).unwrap();
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        let bindings = preview_overlay_bindings(&graph, &plan).unwrap();
+        let before = prepare_preview_chain(&graph, &options, 1, &bindings).unwrap();
+        assert_ne!(before.encoder_effects(), PixelEffects::NONE);
+        assert!(graph.disconnect(3, 0, 4, 0));
+        assert!(graph.disconnect(3, 0, 6, 0));
+        graph.connect(1, 0, 4, 0).unwrap();
+        graph.connect(1, 0, 6, 0).unwrap();
+        let after = prepare_preview_chain(&graph, &options, 1, &bindings).unwrap();
+        assert!(graph.edge_exists(1, 0, 3, 0));
+        assert_eq!(after.encoder_effects(), PixelEffects::NONE);
+    }
+
+    #[test]
+    fn program_cut_preserves_encoder_contract_and_switches_at_frame_boundary() {
+        let graph = Graph::preset_local_mkv_1min();
+        let options = RecordLiveOptions {
+            program_graph: Some(graph.clone()),
+            ..Default::default()
+        };
+        let gate = pipeline_graph_gate(&options).unwrap();
+        let initial = FilterChain::build(&options, &graph, &gate.plan.active_order, true).unwrap();
+        let color = initial.color_info;
+        let effects = initial.encoder_effects();
+        let (control, mut frames) = frame_exchange(Some(initial));
+        let mut cut = ProgramCut {
+            control,
+            format: PixelFormat::Rgba8,
+            color,
+            effects,
+            lanes: (gate.record_active, gate.portrait_active),
+            sources: active_cut_sources(&gate),
+            video_binding: program_video_binding(&graph, 1).unwrap(),
+            portrait_enabled: false,
+            overlay: preview_overlay_bindings(&graph, &gate.plan),
+        };
+        let flags = |flags: &[&str]| {
+            flags
+                .iter()
+                .map(|flag| (*flag).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(cut
+            .prepare(&flags(&["--transfer", "pq"]), graph.clone())
+            .is_err());
+        let mut retargeted = graph.clone();
+        retargeted
+            .set_node_param(1, "source", "other-screen")
+            .unwrap();
+        assert!(cut
+            .prepare(&[], retargeted)
+            .err()
+            .unwrap()
+            .contains("fuente de video"));
+        let mut unrelated = graph.clone();
+        let key = unrelated
+            .add_node(NodeKind::Filter(FilterKind::ChromaKey), 0, 0, None)
+            .unwrap();
+        assert!(unrelated.disconnect(3, 0, 6, 0));
+        unrelated.connect(3, 0, key, 0).unwrap();
+        unrelated.connect(key, 0, 6, 0).unwrap();
+        assert!(!cut.prepare(&[], unrelated.clone()).unwrap().0.key_active());
+        cut.portrait_enabled = true;
+        assert!(cut
+            .prepare(&[], unrelated)
+            .err()
+            .unwrap()
+            .contains("rutas RGB distintas"));
+        cut.portrait_enabled = false;
+        assert!(!frames.begin_frame());
+        let lut_file = temporary_cube(&channel_swap_cube_3d());
+        let mut rewired = graph.clone();
+        let lut = rewired
+            .add_node(NodeKind::Filter(FilterKind::Lut), 0, 0, None)
+            .unwrap();
+        let key = rewired
+            .add_node(NodeKind::Filter(FilterKind::ChromaKey), 0, 0, None)
+            .unwrap();
+        rewired
+            .set_node_param(lut, "lut_file", lut_file.to_str().unwrap())
+            .unwrap();
+        rewired.set_node_param(key, "key_color", "#FF0000").unwrap();
+        assert!(rewired.disconnect(1, 0, 3, 0));
+        rewired.connect(1, 0, lut, 0).unwrap();
+        rewired.connect(lut, 0, key, 0).unwrap();
+        rewired.connect(key, 0, 3, 0).unwrap();
+        let mut ordered = cut.prepare(&[], rewired).unwrap().0;
+        std::fs::remove_file(lut_file).unwrap();
+        let mut red = preview_frame(2, 2, PixelFormat::Rgba8, [255, 0, 0, 255]);
+        ordered.apply(&mut red).unwrap();
+        assert_eq!(&red.data[..4], &[0, 0, 255, 255]);
+        let replacement = cut
+            .prepare(&flags(&["--chroma-key", "#FF0000"]), graph)
+            .unwrap();
+        cut.publish(replacement).unwrap();
+        assert!(!cut.can_publish());
+        assert!(!frames.active_mut().as_ref().unwrap().key_active());
+        assert!(frames.begin_frame());
+        let mut frame = preview_frame(2, 2, PixelFormat::Rgba8, [255, 0, 0, 255]);
+        frames
+            .active_mut()
+            .as_mut()
+            .unwrap()
+            .apply(&mut frame)
+            .unwrap();
+        assert_eq!(frame.data[3], 0);
+        cut.reclaim();
+        assert!(cut.can_publish());
+    }
+
+    #[test]
     fn parser_accepts_video_filter_flags_and_rejects_bad_values() {
         let cube = temporary_cube(&identity_cube_3d());
         let cube_flag = cube.to_string_lossy().into_owned();
@@ -5203,8 +6999,8 @@ mod tests {
                 .all(|pixel| pixel[3] == 0),
             "green screen must be keyed out"
         );
-        let flattened = chain.flatten_keyed(&green).unwrap();
-        assert!(flattened
+        chain.flatten_keyed(&mut green).unwrap();
+        assert!(green
             .data
             .as_chunks::<4>()
             .0
@@ -5218,8 +7014,8 @@ mod tests {
             .0
             .iter()
             .all(|pixel| pixel[3] == 255));
-        let flattened = chain.flatten_keyed(&red).unwrap();
-        assert!(flattened
+        chain.flatten_keyed(&mut red).unwrap();
+        assert!(red
             .data
             .as_chunks::<4>()
             .0
@@ -5245,8 +7041,9 @@ mod tests {
             .0
             .iter()
             .all(|pixel| *pixel == [0, 0, 0, 255]));
-        let flattened = chain.flatten_keyed(&mask).unwrap();
-        assert_eq!(flattened.data, mask.data);
+        let before = mask.data.clone();
+        chain.flatten_keyed(&mut mask).unwrap();
+        assert_eq!(mask.data, before);
 
         // Luma key removes the dark red subject only when enabled.
         let mut chain = chain_from_flags(
@@ -5296,8 +7093,8 @@ mod tests {
         let before = nv12.data.clone();
         chain.apply(&mut nv12).unwrap();
         assert_eq!(nv12.data, before, "NV12 must not be touched by LUT/key");
-        let flattened = chain.flatten_keyed(&nv12).unwrap();
-        assert_eq!(flattened.data, before);
+        chain.flatten_keyed(&mut nv12).unwrap();
+        assert_eq!(nv12.data, before);
 
         // Even with 4-byte capture allowed, a planar frame is skipped safely.
         let mut chain = chain_from_flags(&["--chroma-key", "green"], true);
@@ -5451,15 +7248,18 @@ mod tests {
         chain.clone().apply(&mut frame).unwrap();
         assert_eq!(&frame.data[..4], &[30, 20, 10, 255]);
 
-        // A node parameter pointing at a missing file fails with the node id
-        // context from the header, never silently.
+        // An unavailable graph asset bypasses the LUT without killing the pipeline.
         let missing = temporary_output_path().with_extension("missing.cube");
         graph
             .set_node_param(lut_node, "lut_file", &missing.to_string_lossy())
             .unwrap();
         let options = parse_args(&[]).unwrap();
-        let error = FilterChain::build(&options, &graph, &active, true).unwrap_err();
-        assert!(error.contains("lut"), "{error}");
+        let mut chain = FilterChain::build(&options, &graph, &active, true).unwrap();
+        let mut frame = preview_frame(2, 2, PixelFormat::Rgba8, [10, 20, 30, 255]);
+        let original = frame.clone();
+        chain.apply(&mut frame).unwrap();
+        assert!(chain.lut.is_none());
+        assert_eq!(frame, original);
 
         let _ = std::fs::remove_file(&identity);
         let _ = std::fs::remove_file(&swap);
@@ -5536,6 +7336,9 @@ mod tests {
         use liucast_stream::DropCounters;
 
         let clean = OutputStats {
+            sent_av_on_same_connection: false,
+            audio_packets_sent: 0,
+            video_packets_sent: 0,
             id: 1,
             connected: true,
             queued: 0,

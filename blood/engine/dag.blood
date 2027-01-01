@@ -1,0 +1,1274 @@
+namespace liucast_dag
+
+// ABI v3: [3, n_ops, op..., RGBA...] -> [3, RGBA...], pixels packed as 0xRRGGBBAA.
+pub fn shade(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 2 || input[0] != 3 || input[1] > 8 { return 2 }
+    let start = 2 + input[1]
+    if input.len() < start.to_u64() || input.len() - start.to_u64() > 65536 { return 2 }
+    if output.len() != input.len() - start.to_u64() + 1 { return 1 }
+    for i in 2..start {
+        let op = input[i]
+        if op > 2 && (op < 256 || op > 511) { return 4 }
+    }
+    for i in start..input.len().to_u32() {
+        let pixel = input[i]
+        let rgb = pixel >> 8
+        let alpha = pixel & 255
+        for j in 2..start {
+            let op = input[j]
+            if op == 0 { rgb = rgb ^ 16777215 }
+            else if op == 1 {
+                let luma = (54 * (rgb >> 16) + 183 * ((rgb >> 8) & 255) + 19 * (rgb & 255)) >> 8
+                rgb = luma * 65793
+            } else if op == 2 {
+                rgb = ((rgb & 255) << 16) | (rgb & 65280) | (rgb >> 16)
+            } else { alpha = (alpha * (op & 255) + 127) / 255 }
+        }
+        output[i - start + 1] = (rgb << 8) | alpha
+    }
+    output[0] = 3
+    0
+}
+
+test "shader rejects invalid opcodes without mutating pixels" {
+    let output = Vec.filled<u32>(2, 99)
+    let invalid: [u32] = [3, 1, 3, 4278190335]
+    assert shade(invalid, mut output) == 4
+    assert output[0] == 99 && output[1] == 99
+    let valid: [u32] = [3, 2, 0, 384, 4278190335]
+    assert shade(valid, mut output) == 0
+    assert output[0] == 3 && output[1] == 16777088
+}
+
+// ABI v4: [4, pixel_count, mask_count, RGBA..., mask planes...] -> [4, RGBA...].
+// Each plane contains pre-aligned alpha coverage in canvas coordinates.
+pub fn mask(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 3 || input[0] != 4 || input[1] > 65536 || input[2] > 16 { return 2 }
+    let count = input[1]
+    let planes = input[2]
+    if input.len() != (3 + count * (1 + planes)).to_u64() || output.len() != (count + 1).to_u64() { return 1 }
+    for i in 0..(count * planes) {
+        if input[3 + count + i] > 255 { return 4 }
+    }
+    for i in 0..count {
+        let alpha: u32 = 0
+        for m in 0..planes {
+            let next = input[3 + count * (1 + m) + i]
+            alpha = next + (alpha * (255 - next) + 127) / 255
+        }
+        let pixel = input[3 + i]
+        output[1 + i] = (pixel & 4294967040) | (((pixel & 255) * alpha + 127) / 255)
+    }
+    output[0] = 4
+    0
+}
+
+test "mask unions planes and preserves RGB and reply atomicity" {
+    let output = Vec.filled<u32>(3, 99)
+    let valid: [u32] = [4, 2, 2, 4278190335, 16711808, 128, 0, 128, 255]
+    assert mask(valid, mut output) == 0
+    assert output[0] == 4 && output[1] == 4278190272 && output[2] == 16711808
+    let invalid: [u32] = [4, 2, 1, 0, 0, 128, 256]
+    assert mask(invalid, mut output) == 4
+    assert output[1] == 4278190272 && output[2] == 16711808
+}
+
+// ABI v5: [5, language (0 WGSL, 1 GLSL, 2 LiuCast), source bytes...].
+// WGSL/GLSL reply: [5, effect]; LiuCast reply: [5, count, opcode slots x8].
+// Effects: identity=0, swizzle=1, invert=2. Invalid source never writes a reply.
+pub fn fragment(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 2 || input.len() > 258 || input[0] != 5 || input[1] > 2 { return 2 }
+    if input[1] == 2 { return shader_program(input, mut output) }
+    if output.len() != 2 { return 1 }
+    let wgsl = input[1] == 0
+    let signature = if wgsl { "fn shade ( p : vec4f ) -> vec4f { return" } else { "vec4 shade ( vec4 p ) { return" }
+    let start = match_tokens(input, 2, signature)
+    if start > input.len() { return 4 }
+
+    let end = match_tokens(input, start, "p ; }")
+    let effect: u32 = 0
+    if end > input.len() {
+        end = match_tokens(input, start, "p . bgra ; }")
+        effect = 1
+    }
+    if end > input.len() {
+        let inversion = if wgsl { "vec4f ( vec3f ( 1.0 ) - p . rgb , p . a ) ; }" } else { "vec4 ( vec3 ( 1.0 ) - p . rgb , p . a ) ; }" }
+        end = match_tokens(input, start, inversion)
+        effect = 2
+    }
+    if end > input.len() || skip_fragment_space(input, end) != input.len() { return 4 }
+    output[0] = 5
+    output[1] = effect
+    0
+}
+
+priv fn shader_program(input: [u32], mut output: [u32]) -> i32 {
+    if output.len() != 10 { return 1 }
+    let ops = Vec.filled<u32>(8, 0)
+    let count: u32 = 0
+    let start: u64 = 2
+    while true {
+        if count == 8 { return 5 }
+        let end = match_tokens(input, start, "invert")
+        let op: u32 = 0
+        if end > input.len() {
+            end = match_tokens(input, start, "gray")
+            op = 1
+        }
+        if end > input.len() {
+            end = match_tokens(input, start, "opacity")
+            if end >= input.len() || skip_fragment_space(input, end) == end { return 4 }
+            end = skip_fragment_space(input, end)
+            if end < input.len() && input[end] == 43 { end = end + 1 }
+            let digits = end
+            let alpha: u32 = 0
+            while end < input.len() && input[end] >= 48 && input[end] <= 57 {
+                alpha = alpha * 10 + (input[end] - 48)
+                if alpha > 255 { return 6 }
+                end = end + 1
+            }
+            if end == digits { return 6 }
+            op = 256 + alpha
+        }
+        end = skip_fragment_space(input, end)
+        if end < input.len() && input[end] != 59 { return 4 }
+        ops[count] = op
+        count = count + 1
+        if end == input.len() { break }
+        start = end + 1
+    }
+    output[0] = 5
+    output[1] = count
+    for i in 0..count { output[i + 2] = ops[i] }
+    0
+}
+
+priv fn skip_fragment_space(input: [u32], start: u64) -> u64 {
+    let index = start
+    while index < input.len() {
+        let byte = input[index]
+        if byte != 32 && byte != 9 && byte != 10 && byte != 12 && byte != 13 { break }
+        index = index + 1
+    }
+    index
+}
+
+priv fn fragment_word(byte: u32) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+}
+
+priv fn match_tokens(input: [u32], start: u64, pattern: str) -> u64 {
+    let index = skip_fragment_space(input, start)
+    for p in 0..pattern.len() {
+        let byte = pattern.byte(p).to_u32()
+        if byte == 32 {
+            if fragment_word(pattern.byte(p - 1).to_u32()) && index < input.len() && fragment_word(input[index]) { return input.len() + 1 }
+            index = skip_fragment_space(input, index)
+        } else {
+            if index >= input.len() || input[index] != byte { return input.len() + 1 }
+            index = index + 1
+        }
+    }
+    if fragment_word(pattern.byte(pattern.len() - 1).to_u32()) && index < input.len() && fragment_word(input[index]) { return input.len() + 1 }
+    index
+}
+
+// ABI v6: [6, (kind, value, limit)...] -> [6, result...].
+// Goal kind 0 uses value/target. Alert kind 1 uses elapsed_ms/ttl_ms.
+pub fn widget_metrics(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 1 || input[0] != 6 || (input.len() - 1) % 3 != 0 { return 1 }
+    let count = (input.len() - 1) / 3
+    if count > 16 || output.len() != count + 1 { return 2 }
+    for i in 0..count {
+        let at = 1 + 3 * i
+        if input[at] > 1 || input[at + 2] == 0 { return 2 }
+    }
+    for i in 0..count {
+        let at = 1 + 3 * i
+        let value = input[at + 1]
+        let limit = input[at + 2]
+        if input[at] == 0 {
+            let progress = if value < limit { value } else { limit }
+            output[i + 1] = (progress.to_u64() * 100 / limit.to_u64()).to_u32()
+        } else {
+            let left = if value < limit { limit - value } else { 0 }
+            output[i + 1] = if left >= 400 { 255 } else { left * 255 / 400 }
+        }
+    }
+    output[0] = 6
+    0
+}
+
+// ABI v7: [7, align, window_lo, window_hi, (pts_lo, pts_hi, flags)...] -> [7, index].
+// Flags: audio/other=0, video delta=1, video keyframe=2. Status 7: no keyframe.
+pub fn replay_start(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 7 || input[0] != 7 || input[1] > 1 || (input.len() - 4) % 3 != 0 || output.len() != 2 { return 2 }
+    let count = (input.len() - 4) / 3
+    if count > 0xffffffff { return 2 }
+    let latest: u64 = 0
+    let has_video = false
+    for i in 0..count {
+        let at = 4 + i * 3
+        let flags = input[at + 2]
+        if flags > 2 { return 2 }
+        if flags != 0 { has_video = true }
+        let pts = replay_timestamp(input, at)
+        if pts > latest { latest = pts }
+    }
+    let window = replay_timestamp(input, 2)
+    let threshold = if latest > window { latest - window } else { 0 }
+    let start: u64 = 0
+    for i in 0..count {
+        if replay_timestamp(input, 4 + i * 3) >= threshold {
+            start = i
+            break
+        }
+    }
+    if input[1] == 1 && has_video {
+        let key = count
+        for i in 0..count {
+            if input[6 + i * 3] != 2 { continue }
+            if i > start && key != count { break }
+            key = i
+            if i >= start { break }
+        }
+        if key == count { return 7 }
+        start = key
+    }
+    output[0] = 7
+    output[1] = start.to_u32()
+    0
+}
+
+priv fn replay_timestamp(input: [u32], at: u64) -> u64 {
+    input[at].to_u64() | (input[at + 1].to_u64() << 32)
+}
+
+// v8: [8, cursor(lo, hi), binding_count, (kind, node_lo, node_hi)...,
+// (sequence_lo, sequence_hi, kind, node_lo, node_hi)...] -> [8, keep...].
+// Only the newest four chat lines, newest alert, and newest event per bound
+// goal/label can affect the state after a complete batch.
+pub fn widget_events(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 4 || input[0] != 8 || input[3] > 16 { return 2 }
+    let bindings = input[3].to_u64()
+    let start = 4 + bindings * 3
+    if input.len() < start || (input.len() - start) % 5 != 0 { return 2 }
+    let count = (input.len() - start) / 5
+    if count > 256 || output.len() != count + 1 { return 2 }
+    for i in 0..bindings {
+        let at = 4 + i * 3
+        if input[at] < 2 || input[at] > 3 { return 2 }
+    }
+    let previous: u64 = 0
+    for i in 0..count {
+        let at = start + i * 5
+        let sequence = replay_timestamp(input, at)
+        if sequence <= previous || input[at + 2] > 3 { return 2 }
+        previous = sequence
+    }
+
+    let remaining = count
+    let cursor = replay_timestamp(input, 1)
+    let chat_left: u32 = 4
+    let seen_alert = false
+    let seen: u32 = 0
+    while remaining > 0 {
+        remaining = remaining - 1
+        let at = start + remaining * 5
+        let sequence = replay_timestamp(input, at)
+        let kind = input[at + 2]
+        let keep: u32 = 0
+        if sequence > cursor {
+            if kind == 0 && chat_left > 0 {
+                chat_left = chat_left - 1
+                keep = 1
+            } else if kind == 1 && !seen_alert {
+                seen_alert = true
+                keep = 1
+            } else if kind >= 2 {
+                let node = replay_timestamp(input, at + 3)
+                for i in 0..bindings {
+                    let binding = 4 + i * 3
+                    if input[binding] != kind || replay_timestamp(input, binding + 1) != node { continue }
+                    let bit = 1u32 << i.to_u32()
+                    if (seen & bit) == 0 {
+                        seen = seen | bit
+                        keep = 1
+                    }
+                    break
+                }
+            }
+        }
+        output[remaining + 1] = keep
+    }
+    output[0] = 8
+    0
+}
+
+// v11: width, RGB background/accent/foreground, progress (101 = absent),
+// line count, then glyph counts and packed 5x7 glyphs (two words each).
+pub fn widget_raster(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 7 || input[0] != 11 { return 2 }
+    let width = input[1]
+    let progress = input[5]
+    let lines = input[6]
+    if width < 32 || width > 512 || lines > 5 || progress > 101 { return 2 }
+    let height = 12 + lines * 18 + (if progress <= 100 { 8 } else { 0 })
+    if output.len() != (2 + width * height).to_u64() { return 1 }
+    let at: u64 = 7
+    for line in 0..lines {
+        if at >= input.len() { return 2 }
+        let glyphs = input[at]
+        if glyphs > (width - 10) / 12 || at + 1 + glyphs.to_u64() * 2 > input.len() { return 2 }
+        at = at + 1 + glyphs.to_u64() * 2
+    }
+    if at != input.len() { return 2 }
+    for i in 0..(width * height) {
+        output[2 + i] = if i < width * 3 { input[3] } else { input[2] }
+    }
+    at = 7
+    for line in 0..lines {
+        let glyphs = input[at]
+        at = at + 1
+        for glyph in 0..glyphs {
+            let rows = replay_timestamp(input, at)
+            at = at + 2
+            for row in 0..7u32 {
+                let bits = (rows >> (row * 5).to_u64()).to_u32()
+                for column in 0..5u32 {
+                    if (bits & (1u32 << (4 - column))) == 0 { continue }
+                    let x = 6 + glyph * 12 + column * 2
+                    let y = 7 + line * 18 + row * 2
+                    widget_rect(mut output, width, x, y, 2, 2, input[4])
+                }
+            }
+        }
+    }
+    if progress <= 100 {
+        widget_rect(mut output, width, 6, height - 12, (width - 12) * progress / 100, 6, input[3])
+    }
+    output[0] = 11
+    output[1] = height
+    0
+}
+
+// v12 decodes a theme's three fixed-width #RRGGBB fields as one transaction.
+// Status 12..14 identifies the malformed field (foreground/background/accent).
+pub fn widget_theme(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 22 || input[0] != 12 || output.len() != 4 { return 2 }
+    let colors = Vec.filled<u32>(3, 0)
+    for field in 0..3u32 {
+        let start = 1 + field * 7
+        if input[start] != 35 { return 12 + field.to_i32() }
+        let color: u32 = 0
+        for offset in 1..7u32 {
+            let byte = input[start + offset]
+            let digit = if byte >= 48 && byte <= 57 { byte - 48 }
+                else if byte >= 65 && byte <= 70 { byte - 55 }
+                else if byte >= 97 && byte <= 102 { byte - 87 }
+                else { return 12 + field.to_i32() }
+            color = (color << 4) | digit
+        }
+        colors[field] = color
+    }
+    output[0] = 12
+    for field in 0..3u32 { output[field + 1] = colors[field] }
+    0
+}
+
+test "an invalid final theme field leaves the entire reply untouched" {
+    let input: [u32] = [12, 35, 48, 48, 48, 48, 48, 48, 35, 65, 98, 67, 100, 69, 102, 35, 48, 48, 48, 48, 48, 103]
+    let output = Vec.filled<u32>(4, 99)
+    assert widget_theme(input, mut output) == 14
+    assert output[0] == 99 && output[1] == 99 && output[2] == 99 && output[3] == 99
+}
+
+// v23: validate a profile and return original slot indices sorted by node ID.
+pub fn widget_profile(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 2 || input[0] != 23 || input[1] > 16 { return 2 }
+    let count = input[1].to_u64()
+    if input.len() != 2 + 6 * count || output.len() != count + 2 { return 2 }
+    let ids = Vec.filled<u64>(16, 0)
+    let order = Vec.filled<u32>(16, 0)
+    for i in 0..count {
+        let at = 2 + 6 * i
+        let id = input[at].to_u64() | (input[at + 1].to_u64() << 32)
+        let kind = input[at + 2]
+        let fields = input[at + 3]
+        let target = input[at + 4]
+        let ttl = input[at + 5]
+        if id == 0 || id >= (1u64 << 53) || kind > 4 || fields > 3 { return 2 }
+        for j in 0..i {
+            if ids[j] == id { return 32 + i.to_i32() }
+        }
+        if (kind != 1 && (fields & 1) != 0) || (kind != 2 && (fields & 2) != 0) { return 23 }
+        if kind == 1 && ((fields & 1) == 0 || ttl < 500 || ttl > 30000) { return 24 }
+        if kind == 2 && ((fields & 2) == 0 || target == 0) { return 25 }
+        ids[i] = id
+        let pos = i
+        while pos > 0 && ids[order[pos - 1].to_u64()] > id {
+            order[pos] = order[pos - 1]
+            pos = pos - 1
+        }
+        order[pos] = i.to_u32()
+    }
+    output[0] = 23
+    output[1] = count.to_u32()
+    for i in 0..count { output[i + 2] = order[i] }
+    0
+}
+
+// v13: root slot followed by two predecessor slots per candidate, in topological order.
+pub fn widget_branch(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 4 || input[0] != 13 || input.len() % 2 != 0 { return 2 }
+    let count = (input.len() - 2) / 2
+    let root = input[1].to_u64()
+    if root >= count || output.len() != count + 1 { return 2 }
+    let missing: u32 = 4294967295
+    for slot in 0..count {
+        let at = 2 + slot * 2
+        for port in 0..2u64 {
+            let upstream = input[at + port]
+            if upstream != missing && upstream.to_u64() >= slot { return 2 }
+        }
+    }
+    for slot in 0..count { output[1 + slot] = 0 }
+    output[1 + root] = 1
+    let cursor = root + 1
+    while cursor > 0 {
+        cursor = cursor - 1
+        if output[1 + cursor] == 0 { continue }
+        let at = 2 + cursor * 2
+        for port in 0..2u64 {
+            let upstream = input[at + port]
+            if upstream != missing { output[1 + upstream.to_u64()] = 1 }
+        }
+    }
+    output[0] = 13
+    0
+}
+
+test "widget branch rejects a forward dependency without writing the reply" {
+    let input: [u32] = [13, 0, 1, 4294967295, 4294967295, 4294967295]
+    let output = Vec.filled<u32>(3, 99)
+    assert widget_branch(input, mut output) == 2
+    assert output[0] == 99 && output[1] == 99 && output[2] == 99
+}
+
+priv fn widget_rect(mut output: [u32], stride: u32, x: u32, y: u32, width: u32, height: u32, rgb: u32) {
+    for row in 0..height {
+        let start = 2 + stride * (y + row) + x
+        for column in 0..width { output[start + column] = rgb }
+    }
+}
+
+test "widget reducer rejects unordered events without updating its reply" {
+    let output = Vec.filled<u32>(3, 99)
+    let input: [u32] = [8, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 1, 0, 0]
+    assert widget_events(input, mut output) == 2
+    assert output[0] == 99 && output[1] == 99 && output[2] == 99
+}
+
+test "replay uses the first later keyframe if there is no earlier one" {
+    let output = Vec.filled<u32>(2, 99)
+    let packets: [u32] = [7, 1, 250, 0, 100, 0, 1, 200, 0, 0, 350, 0, 2, 400, 0, 1]
+    assert replay_start(packets, mut output) == 0
+    assert output[0] == 7 && output[1] == 2
+    let missing: [u32] = [7, 1, 50, 0, 100, 0, 1, 200, 0, 0]
+    assert replay_start(missing, mut output) == 7
+    assert output[1] == 2
+}
+
+// ABI v1: [version, node_count, from, to, ...]. Node indices are assigned
+// in ascending stable ID order by the host. Only same-tick edges are sent.
+// Status: 0 success, 1 buffer/shape, 2 malformed or out of bounds, 3 cycle.
+// No partial reply on error. This runs on the control thread, never per frame.
+pub fn order(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 2 { return 1 }
+    let version = input[0]
+    let count = input[1]
+    if (version != 1 && version != 10 && version != 33) || count > 4096 { return 2 }
+    // v10 marks descendants only; v33 additionally marks ancestors of the
+    // original seeds, never ancestors of nodes reached on the forward pass.
+    let extra = if version != 1 { count.to_u64() } else { 0 }
+    let start = 2 + extra
+    if input.len() < start || (input.len() - start) % 2 != 0 { return 1 }
+    let edge_count = (input.len() - start) / 2
+    if edge_count > 65536 { return 2 }
+    let edges = edge_count.to_u32()
+    if output.len() != count.to_u64() + extra + 1 { return 1 }
+    let reachable = Vec.filled<u32>(extra, 0)
+    for i in 0..extra {
+        if input[2 + i] > 1 { return 2 }
+        reachable[i] = input[2 + i]
+    }
+
+    let incoming = Vec.filled<u32>(count.to_u64(), 0)
+    let head = Vec.filled<u32>(count.to_u64(), edges)
+    let next = Vec.filled<u32>(edge_count, edges)
+    for i in 0..edges {
+        let at = start + i.to_u64() * 2
+        let from = input[at]
+        let to = input[at + 1]
+        if from >= count || to >= count { return 2 }
+        if from == to { return 3 }
+        next[i] = head[from]
+        head[from] = i
+        incoming[to] = incoming[to] + 1
+    }
+
+    let heap = Vec.filled<u32>(count.to_u64(), 0)
+    let size: u32 = 0
+    for node in 0..count {
+        if incoming[node] == 0 {
+            // The initial ready set already arrives in sorted order.
+            heap[size] = node
+            size = size + 1
+        }
+    }
+    let sorted = Vec.filled<u32>(count.to_u64(), 0)
+    for position in 0..count {
+        if size == 0 { return 3 }
+        let node = heap[0]
+        sorted[position] = node
+        size = size - 1
+        if size != 0 {
+            let last = heap[size]
+            sift_down(mut heap, size, last)
+        }
+
+        let edge = head[node]
+        while edge != edges {
+            let to = input[start + edge.to_u64() * 2 + 1]
+            if extra != 0 { reachable[to] = reachable[to] | reachable[node] }
+            incoming[to] = incoming[to] - 1
+            if incoming[to] == 0 {
+                sift_up(mut heap, size, to)
+                size = size + 1
+            }
+            edge = next[edge]
+        }
+    }
+    if version == 33 {
+        let ancestors = Vec.filled<u32>(extra, 0)
+        let remaining = count
+        while remaining != 0 {
+            remaining = remaining - 1
+            let node = sorted[remaining]
+            let mark = input[2 + node]
+            let edge = head[node]
+            while edge != edges {
+                let to = input[start + edge.to_u64() * 2 + 1]
+                mark = mark | ancestors[to]
+                edge = next[edge]
+            }
+            ancestors[node] = mark
+            reachable[node] = reachable[node] | mark
+        }
+    }
+    output[0] = version
+    for i in 0..count { output[i + 1] = sorted[i] }
+    for i in 0..extra { output[1 + count.to_u64() + i] = reachable[i] }
+    0
+}
+
+// ABI v39: [39, nodes, start, target, (from, to)...] -> [39, reachable].
+// This query does not need a topological order and visits each node at most once.
+pub fn reaches(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 4 || (input.len() - 4) % 2 != 0 || output.len() != 2 { return 1 }
+    let count = input[1]
+    let start = input[2]
+    let target = input[3]
+    let edges = (input.len() - 4) / 2
+    if input[0] != 39 || count > 4096 || start >= count || target >= count || edges > 65536 { return 2 }
+    let end = edges.to_u32()
+    let head = Vec.filled<u32>(count.to_u64(), end)
+    let next = Vec.filled<u32>(edges, end)
+    for edge in 0..end {
+        let at = 4 + edge.to_u64() * 2
+        let from = input[at]
+        if from >= count || input[at + 1] >= count { return 2 }
+        next[edge] = head[from]
+        head[from] = edge
+    }
+    let seen = Vec.filled<u32>(count.to_u64(), 0)
+    let pending = Vec.with_capacity<u32>(count.to_u64())
+    seen[start] = 1
+    pending.push(start)
+    let cursor: u64 = 0
+    while cursor < pending.len() && seen[target] == 0 {
+        let edge = head[pending[cursor]]
+        cursor = cursor + 1
+        while edge != end {
+            let to = input[5 + edge.to_u64() * 2]
+            if seen[to] == 0 {
+                seen[to] = 1
+                pending.push(to)
+            }
+            edge = next[edge]
+        }
+    }
+    output[0] = 39
+    output[1] = seen[target]
+    0
+}
+
+test "reachability tolerates revisits and validates disconnected edges" {
+    let cyclic = [39u32, 5, 0, 3, 0, 1, 1, 0, 1, 2, 2, 3]
+    let disconnected = [39u32, 5, 0, 4, 0, 1, 1, 0, 1, 2, 2, 3]
+    let invalid = [39u32, 5, 0, 0, 3, 5]
+    let reply = [99u32, 99]
+    assert reaches(invalid, mut reply) == 2 && reply[0] == 99
+    assert reaches(cyclic, mut reply) == 0 && reply[1] == 1
+    assert reaches(disconnected, mut reply) == 0 && reply[1] == 0
+}
+
+// ABI v34: [34, nodes, target_count, target_slots..., (upstream, downstream)...].
+// Slots are in topological order. Each result word is a mask whose bit i
+// marks membership in the dependency closure of target i (including itself).
+pub fn branch_masks(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 3 { return 1 }
+    let count = input[1]
+    let targets = input[2]
+    if input[0] != 34 || count > 4096 || targets == 0 || targets > 32 { return 2 }
+    let start = 3 + targets.to_u64()
+    if input.len() < start || (input.len() - start) % 2 != 0 || output.len() != 1 + count.to_u64() { return 1 }
+    let edges = (input.len() - start) / 2
+    if edges > 65536 { return 2 }
+    let sentinel = edges.to_u32()
+    let head = Vec.filled<u32>(count.to_u64(), sentinel)
+    let next = Vec.filled<u32>(edges, sentinel)
+    let masks = Vec.filled<u32>(count.to_u64(), 0)
+    for i in 0..targets {
+        let node = input[3 + i]
+        if node >= count || masks[node] != 0 { return 2 }
+        masks[node] = 1u32 << i
+    }
+    for i in 0..sentinel {
+        let at = start + 2 * i.to_u64()
+        let source = input[at]
+        let sink = input[at + 1]
+        if source >= sink || sink >= count { return 2 }
+        next[i] = head[sink]
+        head[sink] = i
+    }
+    let cursor = count
+    while cursor != 0 {
+        cursor = cursor - 1
+        let edge = head[cursor]
+        while edge != sentinel {
+            let source = input[start + 2 * edge.to_u64()]
+            masks[source] = masks[source] | masks[cursor]
+            edge = next[edge]
+        }
+    }
+    output[0] = 34
+    for i in 0..count { output[1 + i] = masks[i] }
+    0
+}
+
+test "branch masks keep separate bits across a shared upstream" {
+    let output = Vec.filled<u32>(6, 99)
+    let graph: [u32] = [34, 5, 2, 3, 4, 0, 1, 1, 3, 0, 2, 2, 4]
+    assert branch_masks(graph, mut output) == 0
+    assert output[0] == 34 && output[1] == 3 && output[2] == 1 && output[3] == 2
+    assert output[4] == 1 && output[5] == 2
+    let invalid: [u32] = [34, 5, 1, 4, 4, 3]
+    assert branch_masks(invalid, mut output) == 2 && output[1] == 3
+}
+
+// ABI v43: [43, bodies, (local_nodes, local_wires, children, child_slots...)...].
+// Templates precede their consumers and the last body is the root. Repeated
+// child slots count separately: each instance has its own nodes and wires.
+pub fn macro_budget(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 2 || output.len() != 1 { return 1 }
+    let count = input[1]
+    if input[0] != 43 || count == 0 || count > 4097 || input.len() > 77829 { return 2 }
+    let nodes = Vec.filled<u32>(count.to_u64(), 0)
+    let wires = Vec.filled<u32>(count.to_u64(), 0)
+    let bodies = Vec.filled<u32>(count.to_u64(), 0)
+    let depth = Vec.filled<u32>(count.to_u64(), 0)
+    let at: u64 = 2
+    for slot in 0..count {
+        if at + 3 > input.len() { return 1 }
+        nodes[slot] = macro_add(0, input[at], 4097)
+        wires[slot] = macro_add(0, input[at + 1], 65537)
+        bodies[slot] = 1
+        let children = input[at + 2].to_u64()
+        at = at + 3
+        if children > input.len() - at { return 1 }
+        for index in 0..children {
+            let child = input[at + index]
+            if child >= slot { return 2 }
+            nodes[slot] = macro_add(nodes[slot], nodes[child], 4097)
+            wires[slot] = macro_add(wires[slot], wires[child], 65537)
+            bodies[slot] = macro_add(bodies[slot], bodies[child], 4097)
+            let level = macro_add(depth[child], 1, 33)
+            if level > depth[slot] { depth[slot] = level }
+        }
+        at = at + children
+    }
+    if at != input.len() { return 1 }
+    let root = count - 1
+    if nodes[root] > 4096 || wires[root] > 65536 || bodies[root] > 4096 || depth[root] > 32 { return 2 }
+    output[0] = 43
+    0
+}
+
+priv fn macro_add(left: u32, right: u32, limit: u32) -> u32 {
+    if right >= limit - left { return limit }
+    left + right
+}
+
+test "macro budget counts repeated instances and saturates without overflow" {
+    let reply = [99u32]
+    let exact = [43u32, 2, 2048, 32768, 0, 0, 0, 2, 0, 0]
+    let excess = [43u32, 2, 2048, 32768, 0, 1, 0, 2, 0, 0]
+    assert macro_budget(excess, mut reply) == 2 && reply[0] == 99
+    assert macro_budget(exact, mut reply) == 0 && reply[0] == 43
+    exact[2] = 0xffffffff
+    assert macro_budget(exact, mut reply) == 2
+}
+
+// ABI v42: [42, count, explicit_output[count], forward_producer...].
+// Node slots follow stable ID order. Reply: [42, count, selected_slots...].
+pub fn branch_targets(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 2 { return 1 }
+    let count = input[1].to_u64()
+    if input[0] != 42 || count > 4096 { return 2 }
+    let start = 2 + count
+    if input.len() < start || output.len() != start { return 1 }
+    if input.len() - start > 65536 { return 2 }
+    let explicit = false
+    for slot in 0..count {
+        let flag = input[2 + slot]
+        if flag > 1 { return 2 }
+        if flag == 1 { explicit = true }
+    }
+    let outgoing = Vec.filled<u32>(count, 0)
+    for index in start..input.len() {
+        let producer = input[index]
+        if producer.to_u64() >= count { return 2 }
+        outgoing[producer] = 1
+    }
+    let selected: u32 = 0
+    for slot in 0..count {
+        if (explicit && input[2 + slot] == 1) || (!explicit && outgoing[slot] == 0) {
+            output[2 + selected] = slot.to_u32()
+            selected = selected + 1
+        }
+    }
+    output[0] = 42
+    output[1] = selected
+    0
+}
+
+test "branch selection prefers explicit outputs and otherwise uses terminals" {
+    let input = [42u32, 4, 0, 1, 0, 0, 0, 1, 0]
+    let reply = [99u32, 99, 99, 99, 99, 99]
+    assert branch_targets(input, mut reply) == 0 && reply[1] == 1 && reply[2] == 1
+    input[3] = 0
+    assert branch_targets(input, mut reply) == 0 && reply[1] == 2
+    assert reply[2] == 2 && reply[3] == 3
+    input[8] = 4
+    assert branch_targets(input, mut reply) == 2 && reply[1] == 2
+}
+
+// ABI v41: one word per node: requested, muted, outside solo, live,
+// and has inputs and is not an output, in bits 0 through 4.
+pub fn bypass_scope(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() == 0 || output.len() != input.len() { return 1 }
+    if input[0] != 41 || input.len() > 4097 { return 2 }
+    for slot in 1..input.len() {
+        if input[slot] > 31 { return 2 }
+    }
+    for slot in 1..input.len() {
+        let flags = input[slot]
+        let required: u32 = 1 | 8 | 16
+        let blocked: u32 = 2 | 4
+        output[slot] = if (flags & required) == required && (flags & blocked) == 0 { 1 } else { 0 }
+    }
+    output[0] = 41
+    0
+}
+
+test "bypass scope requires every eligibility bit and rejects blocked nodes" {
+    let flags = [41u32, 25, 27, 29, 17, 9, 24]
+    let reply = [99u32, 99, 99, 99, 99, 99, 99]
+    assert bypass_scope(flags, mut reply) == 0
+    assert reply[1] == 1 && reply[2] == 0 && reply[3] == 0
+    assert reply[4] == 0 && reply[5] == 0 && reply[6] == 0
+    flags[6] = 32
+    reply[1] = 99
+    assert bypass_scope(flags, mut reply) == 2 && reply[1] == 99
+}
+
+// ABI v35: [35, count, (flags, required_count, dependencies...)...].
+// Each dependency is a producer slot, with bit 31 marking a broken bypass.
+// Results 0..4 mean active, muted, not solo, transparent, unavailable;
+// 5 + dependency index identifies the first failed required input.
+pub fn degradation(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 2 { return 1 }
+    let count = input[1]
+    let broken = 2147483648u32
+    if input[0] != 35 || count > 4096 { return 2 }
+    if output.len() != 1 + count.to_u64() { return 1 }
+    if input.len() > 2 + 2 * count.to_u64() + 65536 { return 2 }
+    let states = Vec.filled<u32>(count.to_u64(), 0)
+    let cursor = 2u64
+    for node in 0..count {
+        if cursor + 2 > input.len() { return 1 }
+        let flags = input[cursor]
+        let dependencies = input[cursor + 1]
+        cursor = cursor + 2
+        if flags > 15 { return 2 }
+        if cursor + dependencies.to_u64() > input.len() { return 1 }
+        let state = 0u32
+        if flags & 1 != 0 { state = 1 }
+        else if flags & 2 != 0 { state = 2 }
+        else if flags & 4 != 0 { state = 3 }
+        else if flags & 8 != 0 { state = 4 }
+        for port in 0..dependencies {
+            let dependency = input[cursor + port.to_u64()]
+            let source = dependency & 2147483647u32
+            if source >= count { return 2 }
+            // Feedback sources have not run in this pass, even if active later.
+            if state == 0 && (dependency & broken != 0 || source >= node || states[source] != 0) {
+                state = 5 + port
+            }
+        }
+        states[node] = state
+        cursor = cursor + dependencies.to_u64()
+    }
+    if cursor != input.len() { return 1 }
+    output[0] = 35
+    for node in 0..count { output[1 + node] = states[node] }
+    0
+}
+
+test "degradation keeps flag and port precedence and does not activate forward dependencies" {
+    let graph: [u32] = [35, 8, 15, 0, 14, 0, 12, 0, 8, 0, 0, 0,
+        0, 3, 4, 2147483650u32, 0, 0, 1, 7, 0, 2, 0, 2147483650u32]
+    let output = Vec.filled<u32>(9, 99)
+    assert degradation(graph, mut output) == 0
+    assert output[0] == 35 && output[1] == 1 && output[2] == 2 && output[3] == 3
+    assert output[4] == 4 && output[5] == 0 && output[6] == 6 && output[7] == 5 && output[8] == 5
+    let invalid: [u32] = [35, 1, 1, 1, 1]
+    let rejected = Vec.filled<u32>(2, 99)
+    assert degradation(invalid, mut rejected) == 2 && rejected[0] == 99
+}
+
+// ABI v36: [36, source, sink, upstream...] in topological slot order.
+// The result is the inclusive route in source-to-sink order, or length zero.
+pub fn primary_route(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 3 { return 1 }
+    let count = input.len() - 3
+    if input[0] != 36 || count > 4096 { return 2 }
+    if output.len() != 2 + count { return 1 }
+    let source = input[1]
+    let sink = input[2]
+    if source.to_u64() >= count || sink.to_u64() >= count { return 2 }
+    let missing: u32 = 4294967295
+    for slot in 0..count {
+        let upstream = input[3 + slot]
+        if upstream != missing && upstream.to_u64() >= slot { return 2 }
+    }
+    let length = 1u32
+    let slot = sink
+    while slot != source {
+        slot = input[3 + slot.to_u64()]
+        if slot == missing {
+            output[0] = 36
+            output[1] = 0
+            return 0
+        }
+        length = length + 1
+    }
+    write_route(input, 3, 1, sink, length, mut output)
+    output[0] = 36
+    output[1] = length
+    0
+}
+
+// ABI v40: [40, sink, (upstream, eligible_source)...]. Walk the actual chain
+// once, accepting only a marked producer before the sink.
+pub fn primary_source_route(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 2 || (input.len() - 2) % 2 != 0 { return 1 }
+    let count = (input.len() - 2) / 2
+    let sink = input[1]
+    if input[0] != 40 || count > 4096 || sink.to_u64() >= count { return 2 }
+    if output.len() != 2 + count { return 1 }
+    let missing: u32 = 0xffffffff
+    for slot in 0..count {
+        let at = 2 + slot * 2
+        let upstream = input[at]
+        if upstream != missing && upstream.to_u64() >= slot { return 2 }
+        if input[at + 1] > 1 { return 2 }
+    }
+    let slot = sink
+    let length: u32 = 1
+    while true {
+        slot = input[2 + slot.to_u64() * 2]
+        if slot == missing {
+            length = 0
+            break
+        }
+        length = length + 1
+        if input[3 + slot.to_u64() * 2] == 1 { break }
+    }
+    write_route(input, 2, 2, sink, length, mut output)
+    output[0] = 40
+    output[1] = length
+    0
+}
+
+priv fn write_route(input: [u32], base: u64, stride: u64, sink: u32, length: u32, mut output: [u32]) {
+    let slot = sink
+    let cursor = length
+    while cursor != 0 {
+        cursor = cursor - 1
+        output[2 + cursor] = slot
+        if cursor != 0 { slot = input[base + stride * slot.to_u64()] }
+    }
+}
+
+test "source route selects only an eligible producer on the primary chain" {
+    let chain = [40u32, 4, 0xffffffff, 1, 0xffffffff, 1, 1, 0, 0, 0, 2, 0]
+    let reply = [99u32, 99, 99, 99, 99, 99, 99]
+    assert primary_source_route(chain, mut reply) == 0
+    assert reply[1] == 3 && reply[2] == 1 && reply[3] == 2 && reply[4] == 4
+    chain[5] = 0
+    assert primary_source_route(chain, mut reply) == 0 && reply[1] == 0
+    chain[8] = 4
+    reply[0] = 99
+    assert primary_source_route(chain, mut reply) == 2 && reply[0] == 99
+}
+
+// v37: route stage kinds (0 other, 1 LUT, 2 key, 3 color).
+// Select the last slot of each supported kind. Return LUT, key, color, LUT-first.
+pub fn rgb_stages(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 1 || output.len() != 5 { return 1 }
+    if input[0] != 37 || input.len() > 4097 { return 2 }
+    let missing: u32 = 4294967295
+    let lut = missing
+    let key = missing
+    let color = missing
+    for i in 1..input.len() {
+        let slot = (i - 1).to_u32()
+        let kind = input[i]
+        if kind == 1 { lut = slot }
+        else if kind == 2 { key = slot }
+        else if kind == 3 { color = slot }
+        else if kind != 0 { return 2 }
+    }
+    output[0] = 37
+    output[1] = lut
+    output[2] = key
+    output[3] = color
+    output[4] = 0
+    if key != missing && lut < key { output[4] = 1 }
+    0
+}
+
+test "rgb selection takes the last stage of each kind and orders the selected pair" {
+    let route: [u32] = [37, 1, 2, 0, 1, 3, 2]
+    let output = Vec.filled<u32>(5, 99)
+    assert rgb_stages(route, mut output) == 0
+    assert output[0] == 37 && output[1] == 3 && output[2] == 5 && output[3] == 4 && output[4] == 1
+    let reordered: [u32] = [37, 1, 2, 1]
+    assert rgb_stages(reordered, mut output) == 0 && output[4] == 0
+    let invalid: [u32] = [37, 4]
+    assert rgb_stages(invalid, mut output) == 2
+}
+
+test "primary route excludes other branches and distinguishes unreachable sources" {
+    let missing: u32 = 4294967295
+    let graph: [u32] = [36, 0, 5, missing, missing, 0, 1, 1, 2]
+    let output = Vec.filled<u32>(8, 99)
+    assert primary_route(graph, mut output) == 0 && output[1] == 3
+    assert output[2] == 0 && output[3] == 2 && output[4] == 5
+    let unrelated: [u32] = [36, 1, 5, missing, missing, 0, 1, 1, 2]
+    assert primary_route(unrelated, mut output) == 0 && output[1] == 0
+    let back_edge: [u32] = [36, 0, 1, 1, 0]
+    let rejected = Vec.filled<u32>(4, 99)
+    assert primary_route(back_edge, mut rejected) == 2 && rejected[0] == 99
+}
+
+test "solo scope does not turn around at a fork or join" {
+    // 0 -> 1 -> 3 <- 4, and 0 -> 2. Only 1 is solo.
+    let output = Vec.filled<u32>(11, 99)
+    let graph: [u32] = [33, 5, 0, 1, 0, 0, 0, 0, 1, 1, 3, 4, 3, 0, 2]
+    assert order(graph, mut output) == 0
+    assert output[0] == 33
+    assert output[6] == 1 && output[7] == 1 && output[8] == 0
+    assert output[9] == 1 && output[10] == 0
+}
+
+test "reachability uses explicit sources even when other nodes have no incoming wires" {
+    let output = Vec.filled<u32>(11, 99)
+    let graph: [u32] = [10, 5, 0, 0, 1, 0, 0, 0, 1, 2, 1, 1, 4]
+    assert order(graph, mut output) == 0
+    assert output[0] == 10 && output[1] == 0 && output[2] == 2 && output[3] == 1
+    assert output[6] == 0 && output[7] == 1 && output[8] == 1
+    assert output[9] == 0 && output[10] == 1
+}
+
+priv fn sift_up(mut heap: [u32], start: u32, node: u32) {
+    let at = start
+    while at != 0 {
+        let parent = (at - 1) / 2
+        if heap[parent] <= node { break }
+        heap[at] = heap[parent]
+        at = parent
+    }
+    heap[at] = node
+}
+
+priv fn sift_down(mut heap: [u32], size: u32, node: u32) {
+    let at: u32 = 0
+    while at * 2 + 1 < size {
+        let child = at * 2 + 1
+        if child + 1 < size && heap[child + 1] < heap[child] { child = child + 1 }
+        if node <= heap[child] { break }
+        heap[at] = heap[child]
+        at = child
+    }
+    heap[at] = node
+}
+
+    // ABI v2/v9/v31 compiles typed A/V kernels. Request: [version, count,
+    // op[count], (from, to, input_port)...]; one output per producer.
+    // v2 returns v1 order. v9 returns [9, order[count], slots[count * 8]],
+    // with eight port slots per execution step and 0xffffffff for unused ports.
+    // v31 adds one word per step: media class in the low byte, dry port + 1
+    // (zero = suppress on failure) in the next byte.
+    // All input ports are required. Audio mixes use permanently numbered ports;
+    // edge insertion order can never change floating-point accumulation order.
+    pub fn compile(input: [u32], mut output: [u32]) -> i32 {
+        if input.len() < 2 { return 1 }
+        let count = input[1]
+        let version = input[0]
+        if (version != 2 && version != 9 && version != 31) || count > 4096 { return 2 }
+        let start = 2 + count.to_u64()
+        if input.len() < start || (input.len() - start) % 3 != 0 { return 1 }
+        let edges = (input.len() - start) / 3
+        if edges > 65536 { return 2 }
+        let order_len = count.to_u64() + 1
+        let metadata = order_len + count.to_u64() * 8
+        let expected = if version == 31 { metadata + count.to_u64() } else if version == 9 { metadata } else { order_len }
+        if output.len() != expected { return 1 }
+        let seen = Vec.filled<u32>(count.to_u64(), 0)
+        let plain = Vec.with_capacity<u32>(2 + 2 * edges)
+        plain.push(1); plain.push(count)
+        for i in 0..count {
+            if arity(input[2 + i]) > 8 { return 4 }
+        }
+        for e in 0..edges {
+            let at = start + e * 3
+            let from = input[at]
+            let to = input[at + 1]
+            let port = input[at + 2]
+            if from >= count || to >= count { return 2 }
+            let op = input[2 + to]
+            if port >= arity(op) { return 4 }
+            let bit: u32 = 1 << port
+            if (seen[to] & bit) != 0 { return 4 }
+            if produced(input[2 + from]) != consumed(op, port) { return 4 }
+            seen[to] = seen[to] | bit
+            plain.push(from); plain.push(to)
+        }
+        for i in 0..count {
+            let mask: u32 = (1 << arity(input[2 + i])) - 1
+            if seen[i] != mask { return 4 }
+        }
+        if version == 2 { return order(plain, mut output) }
+
+        let sorted = Vec.filled<u32>(order_len, 0)
+        let status = order(plain, mut sorted)
+        if status != 0 { return status }
+        let position = Vec.filled<u32>(count.to_u64(), 0)
+        for slot in 0..count {
+            let node = sorted[slot + 1]
+            position[node] = slot
+            output[slot + 1] = node
+            for port in 0..8u32 {
+                output[order_len + slot.to_u64() * 8 + port.to_u64()] = 0xffffffff
+            }
+            if version == 31 {
+                let op = input[2 + node]
+                output[metadata + slot.to_u64()] = produced(op) | fallback(op)
+            }
+        }
+        for edge in 0..edges {
+            let at = start + edge * 3
+            let from = position[input[at]]
+            let to = position[input[at + 1]]
+            let port = input[at + 2]
+            output[order_len + to.to_u64() * 8 + port.to_u64()] = from
+        }
+        output[0] = version
+        0
+    }
+
+    // Media classes: video=1, audio=2, matte=3, encoded video/audio=4/5,
+    // muxed=6, no output=0. Codes 20..27 represent mixes with 1..8 inputs.
+    priv fn arity(op: u32) -> u32 {
+        if op >= 28 && op <= 33 { return 1 }
+        if op <= 2 { return 0 }
+        if op == 9 || op == 10 || op == 14 || op == 16 { return 2 }
+        if op <= 15 || op == 17 || op == 18 { return 1 }
+        if op >= 20 && op <= 27 { return op - 19 }
+        9
+    }
+
+    // ABI v32 validates only replaced inputs of an already compiled plan.
+    // Rust checks slot precedence/uniqueness against that immutable plan.
+    // Request [32, (source opcode, destination opcode, input port)...].
+    pub fn rewire(input: [u32], mut output: [u32]) -> i32 {
+        if input.len() < 1 || (input.len() - 1) % 3 != 0 || output.len() != 1 { return 1 }
+        if input[0] != 32 || input.len() > 98305 { return 2 }
+        for at in 0..((input.len() - 1) / 3) {
+            let offset = 1 + at * 3
+            let source = input[offset]
+            let destination = input[offset + 1]
+            let port = input[offset + 2]
+            if !valid_replacement(source, destination, port) { return 4 }
+        }
+        output[0] = 32
+        0
+    }
+
+    // ABI v38: [38, count, opcode[count], (from, to, port, previous)...].
+    // Indices are slots in the existing valid schedule. Reply: [38, mode],
+    // where 0 = unchanged, 1 = reuse order, 2 = compile a new order.
+    pub fn classify_rewires(input: [u32], mut output: [u32]) -> i32 {
+        if input.len() < 2 || output.len() != 2 { return 1 }
+        let count = input[1]
+        if input[0] != 38 || count > 4096 { return 2 }
+        let start = 2 + count.to_u64()
+        if input.len() < start || (input.len() - start) % 4 != 0 { return 1 }
+        let changes = (input.len() - start) / 4
+        if changes > 32768 { return 2 }
+        let seen = Vec.filled<u32>(count.to_u64(), 0)
+        let mode: u32 = 0
+        for change in 0..changes {
+            let at = start + change * 4
+            let from = input[at]
+            let to = input[at + 1]
+            let port = input[at + 2]
+            let previous = input[at + 3]
+            if from >= count || to >= count { return 2 }
+            let destination = input[2 + to]
+            if !valid_replacement(input[2 + from], destination, port) { return 4 }
+            let bit: u32 = 1 << port
+            if (seen[to] & bit) != 0 { return 4 }
+            seen[to] = seen[to] | bit
+            if previous >= to { return 2 }
+            if !valid_replacement(input[2 + previous], destination, port) { return 4 }
+            if from >= to { mode = 2 }
+            else if from != previous && mode == 0 { mode = 1 }
+        }
+        output[0] = 38
+        output[1] = mode
+        0
+    }
+
+    priv fn valid_replacement(source: u32, destination: u32, port: u32) -> bool {
+        if arity(source) > 8 || arity(destination) > 8 || port >= arity(destination) { return false }
+        let media = produced(source)
+        media != 0 && media == consumed(destination, port)
+    }
+
+    test "rewires classify batches and reject duplicate ports without publishing" {
+        let unchanged = [38u32, 3, 0, 0, 3, 0, 2, 0, 0]
+        let forward = [38u32, 3, 0, 0, 3, 1, 2, 0, 0]
+        let reorder = [38u32, 3, 0, 3, 3, 2, 1, 0, 0]
+        let duplicate = [38u32, 3, 0, 0, 3, 0, 2, 0, 0, 1, 2, 0, 0]
+        let invalid = [38u32, 4, 0, 3, 3, 1, 2, 1, 0, 0, 3, 2, 0, 1]
+        let reply = [99u32, 99]
+        assert classify_rewires(duplicate, mut reply) == 4 && reply[0] == 99
+        assert classify_rewires(invalid, mut reply) == 4 && reply[0] == 99
+        assert classify_rewires(unchanged, mut reply) == 0 && reply[1] == 0
+        assert classify_rewires(forward, mut reply) == 0 && reply[1] == 1
+        assert classify_rewires(reorder, mut reply) == 0 && reply[1] == 2
+    }
+
+    priv fn produced(op: u32) -> u32 {
+        if op >= 28 && op <= 33 { return op - 27 }
+        if op == 1 || op == 11 || (op >= 20 && op <= 27) { return 2 }
+        if op == 2 || op == 7 || op == 8 { return 3 }
+        if op == 12 { return 4 }
+        if op == 13 { return 5 }
+        if op == 14 { return 6 }
+        if op == 15 || op == 16 { return 0 }
+        1
+    }
+
+    priv fn consumed(op: u32, port: u32) -> u32 {
+        if op >= 28 && op <= 33 { return op - 27 }
+        if op == 9 && port == 1 { return 3 }
+        if op == 11 || op == 13 || (op >= 20 && op <= 27) { return 2 }
+        if op == 14 || op == 16 { return 4 + port }
+        if op == 15 { return 6 }
+        1
+    }
+
+    priv fn fallback(op: u32) -> u32 {
+        // Unary, same-class operations with an unambiguous dry signal.
+        // Matte producers, masking, transitions, encoders and sinks fail closed.
+        if (op >= 3 && op <= 6) || op == 11 || op == 17 || op == 18 { return 256 }
+        0
+    }
+
+    test "live plan advertises only safe dry ports in execution order" {
+        let plan = Vec.filled<u32>(61, 99)
+        let graph: [u32] = [31, 6, 12, 9, 5, 2, 0, 18, 4, 2, 0, 2, 1, 0, 3, 1, 1, 1, 5, 0, 5, 0, 0]
+        assert compile(graph, mut plan) == 0
+        assert plan[0] == 31
+        assert plan[55] == 3 && plan[56] == 1 && plan[57] == 257
+        assert plan[58] == 1 && plan[59] == 257 && plan[60] == 4
+    }
+
+    test "typed compilation rejects raw output, port collisions, and missing matte" {
+        let output = Vec.filled<u32>(4, 99)
+        let raw: [u32] = [2, 3, 0, 15, 2, 0, 1, 0]
+        assert compile(raw, mut output) == 4
+        let collision: [u32] = [2, 3, 0, 2, 9, 0, 2, 0, 1, 2, 0]
+        assert compile(collision, mut output) == 4
+        let missing: [u32] = [2, 3, 0, 2, 9, 0, 2, 0]
+        assert compile(missing, mut output) == 4
+        assert output[0] == 99
+        let masked: [u32] = [2, 3, 0, 2, 9, 1, 2, 1, 0, 2, 0]
+        assert compile(masked, mut output) == 0
+        assert output[1] == 0 && output[2] == 1 && output[3] == 2
+    }
+test "typed plan slots follow numbered ports rather than wire order" {
+    let plan = Vec.filled<u32>(28, 99)
+    let wires: [u32] = [9, 3, 10, 0, 17, 1, 0, 1, 2, 0, 0, 1, 2, 0]
+    assert compile(wires, mut plan) == 0
+    assert plan[0] == 9 && plan[1] == 1 && plan[2] == 2 && plan[3] == 0
+    assert plan[4] == 0xffffffff && plan[12] == 0 && plan[13] == 0xffffffff
+    assert plan[20] == 1 && plan[21] == 0 && plan[22] == 0xffffffff
+}
+
+test "a newly ready node outranks a higher ready index regardless of wire order" {
+    let output = Vec.filled<u32>(6, 99)
+    let graph: [u32] = [1, 5, 2, 0, 2, 1, 1, 0, 3, 4, 3, 4]
+    assert order(graph, mut output) == 0
+    assert output[0] == 1 && output[1] == 2 && output[2] == 1
+    assert output[3] == 0 && output[4] == 3 && output[5] == 4
+    let reversed: [u32] = [1, 5, 3, 4, 3, 4, 1, 0, 2, 1, 2, 0]
+    assert order(reversed, mut output) == 0
+    assert output[1] == 2 && output[2] == 1 && output[3] == 0
+}
+
+test "a disconnected cycle and malformed graphs never publish an order" {
+    let output = Vec.filled<u32>(4, 99)
+    let cycle: [u32] = [1, 3, 1, 2, 2, 1]
+    assert order(cycle, mut output) == 3
+    let invalid: [u32] = [1, 3, 0, 3]
+    assert order(invalid, mut output) == 2
+    let truncated: [u32] = [1, 3, 0]
+    assert order(truncated, mut output) == 1
+    assert output[0] == 99 && output[1] == 99 && output[2] == 99 && output[3] == 99
+}

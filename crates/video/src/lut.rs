@@ -27,6 +27,7 @@
 //! cache-unfriendly with 33^3 entries.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -344,6 +345,9 @@ impl Lut {
 /// Parses a `.cube` document. Returns a descriptive error instead of panicking
 /// on malformed input.
 pub fn parse_cube(text: &str) -> Result<Lut, LutError> {
+    if text.len() > MAX_CUBE_BYTES {
+        return Err(LutError::TooLarge);
+    }
     let mut title_seen = false;
     let mut size_3d: Option<u32> = None;
     let mut size_1d: Option<u32> = None;
@@ -405,7 +409,13 @@ pub fn parse_cube(text: &str) -> Result<Lut, LutError> {
                 let first_value = parse_finite(Some(other), line_number)?;
                 values.push(first_value);
                 for token in tokens {
+                    if values.len() >= MAX_LUT_3D_SIZE.pow(3) * 3 {
+                        return Err(LutError::TooLarge);
+                    }
                     values.push(parse_finite(Some(token), line_number)?);
+                }
+                if values.len() > MAX_LUT_3D_SIZE.pow(3) * 3 {
+                    return Err(LutError::TooLarge);
                 }
             }
         }
@@ -607,6 +617,10 @@ pub fn apply_lut_frame_with_effects(
     lut_after_effects: bool,
 ) -> Result<(), VideoError> {
     if lut_after_effects {
+        // Validate before the in-place effects pass so a rejected LUT stage
+        // leaves the dry input untouched and cannot index a truncated frame.
+        ensure_rgba(frame)?;
+        validate_frame(frame)?;
         apply_effects_plane_frame(frame, effects);
         apply_lut_frame(frame, lut, intensity, space_in, space_out, tetrahedral)
     } else {
@@ -645,6 +659,24 @@ pub fn apply_effects_plane_frame(frame: &mut RawVideoFrame, effects: PixelEffect
     }
 }
 
+const MAX_CUBE_BYTES: usize = 32 * 1024 * 1024;
+
+pub fn read_cube(path: &Path) -> Result<Lut, LutError> {
+    let io = |error: std::io::Error| LutError::Io(error.to_string());
+    if !path.metadata().map_err(io)?.is_file() {
+        return Err(LutError::Malformed("expected regular LUT file"));
+    }
+    let file = std::fs::File::open(path).map_err(io)?;
+    if !file.metadata().map_err(io)?.is_file() {
+        return Err(LutError::Malformed("expected regular LUT file"));
+    }
+    let mut text = String::new();
+    file.take(MAX_CUBE_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(io)?;
+    parse_cube(&text)
+}
+
 /// Cached parsed LUT keyed by path. Reloads only when the file's length or
 /// modification time changes.
 #[derive(Default)]
@@ -675,9 +707,7 @@ impl LutCache {
             None => true,
         };
         if needs_reload {
-            let text =
-                std::fs::read_to_string(path).map_err(|error| LutError::Io(error.to_string()))?;
-            let lut = parse_cube(&text)?;
+            let lut = read_cube(path)?;
             self.entries.insert(key.clone(), (length, modified, lut));
         }
         self.entries
@@ -931,6 +961,37 @@ DOMAIN_MAX 1 1 1
             noop.data[0..12],
             [255, 0, 0, 123, 0, 255, 0, 124, 0, 0, 255, 125]
         );
+    }
+
+    #[test]
+    fn lut_after_effects_rejects_truncated_frame_without_mutating_dry_input() {
+        let lut = parse_cube(&identity_cube(2)).unwrap();
+        let mut frame = RawVideoFrame {
+            width: 2,
+            height: 1,
+            format: liucast_codec::PixelFormat::Rgba8,
+            stride: 8,
+            pts: 0,
+            dts: 0,
+            timebase_num: 1,
+            timebase_den: 1,
+            data: vec![127; 7],
+        };
+        let result = apply_lut_frame_with_effects(
+            &mut frame,
+            &lut,
+            100,
+            LutSpace::Rec709,
+            LutSpace::Rec709,
+            false,
+            PixelEffects::default().with_dither(crate::BayerSize::S4),
+            true,
+        );
+        assert_eq!(
+            result,
+            Err(VideoError::InvalidFrame("frame buffer is truncated"))
+        );
+        assert_eq!(frame.data, [127; 7]);
     }
 
     #[test]

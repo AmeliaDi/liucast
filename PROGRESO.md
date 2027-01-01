@@ -1,9 +1,30 @@
 # LiuCast: diagnóstico y avance del estudio
 
-Fecha: 2026-12-29. Estado: **Fase 0 terminada; continuación aprobada, Fases 1–3 parcialmente implementadas**.
+Fecha de corte: 2027-01-01. Estado: **Fase 0 terminada; Fases 1–3 parcialmente implementadas**.
 
-Las secciones 1–7 conservan la línea base histórica de Fase 0. El estado del
-worktree actual y la última validación están en la sección 8.
+## Estado actual y siguientes pasos
+
+- [Motor DAG](docs/phase1-dag-obs.md): planificación, dependencias, rutas y
+  expansión acotada de macros en Blood (hasta ABI v43). Falta edición de macros
+  tipadas en Studio y reconexión incremental del DAG durante grabación real;
+  el CUT compatible de la subcadena RGB no equivale a esa reconexión general.
+- [Studio Lite](docs/phase2-nodal-editor.md): shell nodal por defecto, con
+  perfiles, PREVIEW/PROGRAM e inspección de nodos y cables. `--blood-design`
+  conserva la maqueta funcional, incluidos el inspector LUT y OAuth local.
+- [Widgets y salida](docs/phase3-native-widgets.md): perfiles reactivos,
+  simulcast RTMPS probado en loopback autenticado y recuperación de GPU por
+  fallo inyectado. Pendientes: emitir a proveedores reales, comprobar pérdida
+  física de GPU y ejecutar en Windows ARM64.
+- **Rediseño visual definitivo: pendiente.** Comenzar desde cero, sin
+  reutilizar la estética de las interfaces actuales: nada de pixel art,
+  tipografía pixelada, scanlines ni retro. No cambia los filtros de vídeo.
+- **50 % en Blood: pendiente.** `xtask loc --require-half` no cumple:
+  2.241 de 75.640 líneas léxicas de producción (2,963 %).
+- En este corte: `xtask verify` y `xtask matrix` pasaron en los cuatro targets
+  de compilación (`check` y Clippy; no runtime cruzado). `runtime-test` y ambas
+  rutas headless pasaron en Linux x64.
+
+Las secciones numeradas conservan el historial, no el estado vigente.
 
 ## Alcance y documentos
 
@@ -30,7 +51,7 @@ Comandos de enlace ejecutados desde la raíz del repositorio:
 
 ```bash
 cargo build --release -p liucast-app
-RUSTFLAGS='-C linker=/home/marcy/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld' cargo build --locked --release -p liucast-app --target aarch64-unknown-linux-musl
+RUSTFLAGS="-C linker=$(rustc --print target-libdir)/../bin/rust-lld" cargo build --locked --release -p liucast-app --target aarch64-unknown-linux-musl
 LIOCAST_BLOOD_SKIP_BUILD=0 cargo xwin build --locked --release -p liucast-app --target x86_64-pc-windows-msvc
 LIOCAST_BLOOD_SKIP_BUILD=0 cargo xwin build --locked --release -p liucast-app --target aarch64-pc-windows-msvc
 cargo run -p xtask -- windows-dll --target x86_64-pc-windows-msvc

@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 
+use liucast_blood::EbmlTrackMedia;
 use liucast_codec::{Codec, CodecConfig};
 use liucast_encoding::{ByteReader, EncodingError};
 
@@ -8,6 +9,7 @@ pub enum MkvError {
     Io(String),
     Invalid(&'static str),
     Encoding(EncodingError),
+    Blood(liucast_blood::BloodError),
 }
 
 impl std::fmt::Display for MkvError {
@@ -16,6 +18,7 @@ impl std::fmt::Display for MkvError {
             Self::Io(message) => write!(f, "MKV I/O error: {message}"),
             Self::Invalid(message) => write!(f, "invalid MKV: {message}"),
             Self::Encoding(error) => write!(f, "MKV encoding error: {error:?}"),
+            Self::Blood(error) => write!(f, "MKV EBML decoder: {error}"),
         }
     }
 }
@@ -270,9 +273,6 @@ impl<W: Write> MkvMuxer<W> {
         Ok(muxer)
     }
 
-    // TODO(opt-hw): one cluster per frame still allocates three small buffers
-    // and copies each payload into a SimpleBlock. Reuse scratch buffers and
-    // batch cluster writes with writev once profiling shows allocator pressure.
     pub fn write_frame(
         &mut self,
         track_id: u64,
@@ -296,22 +296,26 @@ impl<W: Write> MkvMuxer<W> {
         keyframe: bool,
         data: &[u8],
     ) -> Result<(), MkvError> {
+        let mut prefix = [0; 42];
+        let prefix_len = liucast_blood::ebml_cluster_prefix(
+            data.len(),
+            track_id,
+            timestamp_ms,
+            keyframe,
+            &mut prefix,
+        )
+        .map_err(|error| match error {
+            liucast_blood::BloodError::BloodStatus(16) => MkvError::Invalid("EBML size too large"),
+            error => MkvError::Blood(error),
+        })?;
+        let mut cluster = Vec::with_capacity(prefix_len + data.len());
+        cluster.extend_from_slice(&prefix[..prefix_len]);
+        cluster.extend_from_slice(data);
+        self.writer.write_all(&cluster)?;
+        self.bytes_written += cluster.len() as u64;
         self.duration_ms = self
             .duration_ms
             .max(timestamp_ms.saturating_add(duration_ms));
-        let mut block_payload = Vec::with_capacity(data.len() + 16);
-        write_ebml_size_into(&mut block_payload, track_id)?;
-        block_payload.extend_from_slice(&0_i16.to_be_bytes());
-        block_payload.push(if keyframe { 0x80 } else { 0x00 });
-        block_payload.extend_from_slice(data);
-
-        let mut cluster_payload = Vec::with_capacity(block_payload.len() + 16);
-        write_element_into(&mut cluster_payload, 0xe7, &timestamp_ms.to_be_bytes())?;
-        write_element_into(&mut cluster_payload, 0xa3, &block_payload)?;
-        let mut cluster = Vec::with_capacity(cluster_payload.len() + 8);
-        write_element_into(&mut cluster, 0x1f43b675, &cluster_payload)?;
-        self.writer.write_all(&cluster)?;
-        self.bytes_written += cluster.len() as u64;
         Ok(())
     }
 
@@ -371,89 +375,53 @@ impl<W: Write> MkvMuxer<W> {
     }
 
     fn write_header(&mut self) -> Result<(), MkvError> {
-        let mut ebml_payload = Vec::new();
-        for payload in [
-            make_element(0x4286, &1_u64.to_be_bytes())?,
-            make_element(0x42f7, &1_u64.to_be_bytes())?,
-            make_element(0x42f2, &4_u64.to_be_bytes())?,
-            make_element(0x42f3, &8_u64.to_be_bytes())?,
-            make_element(0x4282, b"matroska")?,
-            make_element(0x4287, &4_u64.to_be_bytes())?,
-            make_element(0x4285, &2_u64.to_be_bytes())?,
-        ] {
-            ebml_payload.extend_from_slice(&payload);
-        }
-        let ebml = make_element(0x1a45dfa3, &ebml_payload)?;
-
-        // Streaming layout: the Segment uses Matroska's unknown-size vint
-        // (8 bytes of 0x01 followed by 0xFF) so clusters are written
-        // immediately and a truncated file still parses up to the last block.
-        let mut segment_header = Vec::with_capacity(12);
-        write_id(&mut segment_header, 0x18538067)?;
-        segment_header.extend_from_slice(&[0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
-
         // Duration is optional and cannot be patched without seeking; readers
         // (ffprobe, parse_mkv) report it as unset.
-        let mut info_payload = Vec::new();
-        write_element_into(&mut info_payload, 0x2ad7b1, &1_000_000_u64.to_be_bytes())?;
-        write_element_into(&mut info_payload, 0x4d80, b"LiuCast")?;
-        write_element_into(&mut info_payload, 0x5741, b"LiuCast")?;
-        let info = make_element(0x1549a966, &info_payload)?;
+        let header = liucast_blood::ebml_streaming_header().map_err(MkvError::Blood)?;
 
         let mut tracks_payload = Vec::new();
         for track in &self.tracks {
-            let mut entry = Vec::new();
-            write_element_into(&mut entry, 0xd7, &track.id.to_be_bytes())?;
-            write_element_into(&mut entry, 0x73c5, &track.id.to_be_bytes())?;
-            write_element_into(
-                &mut entry,
-                0x83,
-                &[match track.kind {
-                    TrackKind::Video => 1,
-                    TrackKind::Audio => 2,
-                }],
-            )?;
-            write_element_into(&mut entry, 0x9c, &[0])?;
-            write_element_into(&mut entry, 0x536e, track.name.as_bytes())?;
-            write_element_into(&mut entry, 0x86, track.codec.codec_id().as_bytes())?;
-            if let Some(private) = track.codec.codec_private() {
-                if !private.is_empty() {
-                    write_element_into(&mut entry, 0x63a2, private)?;
+            let media = track
+                .codec
+                .video_dimensions()
+                .map(|(width, height)| EbmlTrackMedia::Video {
+                    width,
+                    height,
+                    rgba: matches!(track.codec, TrackCodec::UncompressedVideo { .. }),
+                })
+                .or_else(|| {
+                    track
+                        .codec
+                        .audio_parameters()
+                        .map(|(sample_rate, channels)| EbmlTrackMedia::Audio {
+                            sample_rate,
+                            channels,
+                            pcm_s16le: matches!(track.codec, TrackCodec::PcmS16Le { .. }),
+                        })
+                });
+            let mut bytes = [0; 46];
+            let len = match media {
+                Some(media) => {
+                    liucast_blood::ebml_track_media(media, &mut bytes).map_err(MkvError::Blood)?
                 }
-            }
-            if let Some((width, height)) = track.codec.video_dimensions() {
-                let mut video = Vec::new();
-                write_element_into(&mut video, 0xb0, &u64::from(width).to_be_bytes())?;
-                write_element_into(&mut video, 0xba, &u64::from(height).to_be_bytes())?;
-                write_element_into(&mut video, 0x9a, &[0])?;
-                if matches!(track.codec, TrackCodec::UncompressedVideo { .. }) {
-                    // ffmpeg/Matroska identify raw RGBA through ColourSpace.
-                    write_element_into(&mut video, 0x2eb524, b"RGBA")?;
-                    let mut colour = Vec::new();
-                    write_element_into(&mut colour, 0x55b1, &[0])?; // matrix: identity
-                    write_element_into(&mut colour, 0x55b9, &[2])?; // range: full
-                    write_element_into(&mut video, 0x55b0, &colour)?;
-                }
-                write_element_into(&mut entry, 0xe0, &video)?;
-            } else if let Some((sample_rate, channels)) = track.codec.audio_parameters() {
-                let mut audio = Vec::new();
-                write_element_into(&mut audio, 0xb5, &(sample_rate as f64).to_be_bytes())?;
-                write_element_into(&mut audio, 0x9f, &channels.to_be_bytes())?;
-                if matches!(track.codec, TrackCodec::PcmS16Le { .. }) {
-                    write_element_into(&mut audio, 0x6264, &16_u16.to_be_bytes())?;
-                }
-                write_element_into(&mut entry, 0xe1, &audio)?;
-            }
-            write_element_into(&mut tracks_payload, 0xae, &entry)?;
+                None => 0,
+            };
+            liucast_blood::ebml_append_track_entry(
+                &mut tracks_payload,
+                track.id,
+                track.kind == TrackKind::Audio,
+                &track.name,
+                track.codec.codec_id(),
+                track.codec.codec_private().unwrap_or_default(),
+                &bytes[..len],
+            )
+            .map_err(map_element_error)?;
         }
         let tracks = make_element(0x1654ae6b, &tracks_payload)?;
 
-        self.writer.write_all(&ebml)?;
-        self.writer.write_all(&segment_header)?;
-        self.writer.write_all(&info)?;
+        self.writer.write_all(&header)?;
         self.writer.write_all(&tracks)?;
-        self.bytes_written +=
-            (ebml.len() + segment_header.len() + info.len() + tracks.len()) as u64;
+        self.bytes_written += (header.len() + tracks.len()) as u64;
         Ok(())
     }
 }
@@ -484,25 +452,14 @@ pub fn parse_mkv(data: &[u8]) -> Result<MkvSummary, MkvError> {
     // middle of any element; everything fully written before the cut is
     // returned instead of failing the whole file.
     while reader.remaining() > 0 {
-        let Some((id, size)) = next_header(&mut reader) else {
+        let Some((id, payload, complete)) = next_bounded_element(&mut reader)? else {
             break;
         };
         if id == 0x18538067 {
-            let available = reader.remaining();
-            let length = if size.unknown || size.value > available {
-                available
-            } else {
-                size.value
-            };
-            let payload = reader.read_bytes(length).unwrap_or(&[]);
             parse_segment(payload, &mut tracks, &mut blocks, &mut duration_ms)?;
-            if size.unknown {
-                break;
-            }
-        } else if size.unknown || size.value > reader.remaining() {
+        }
+        if !complete {
             break;
-        } else {
-            let _ = reader.read_bytes(size.value);
         }
     }
 
@@ -521,13 +478,9 @@ fn parse_segment(
 ) -> Result<(), MkvError> {
     let mut reader = ByteReader::new(payload);
     while reader.remaining() > 0 {
-        let Some((id, size)) = next_header(&mut reader) else {
+        let Some((id, payload, complete)) = next_bounded_element(&mut reader)? else {
             break;
         };
-        let available = reader.remaining();
-        let complete = !size.unknown && size.value <= available;
-        let length = if complete { size.value } else { available };
-        let payload = reader.read_bytes(length).unwrap_or(&[]);
         match id {
             // A truncated cluster still yields the blocks fully written before
             // the cut; the incomplete tail block is skipped.
@@ -548,11 +501,15 @@ fn parse_info(payload: &[u8], duration_ms: &mut u64) -> Result<(), MkvError> {
     let mut timecode_scale_ns = 1_000_000_u64;
     let mut duration_ticks = None;
     while reader.remaining() > 0 {
-        let Some((id, value)) = next_element(&mut reader) else {
+        let Some((id, value)) = next_element(&mut reader)? else {
             break;
         };
         match id {
-            0x2ad7b1 => timecode_scale_ns = read_uint(value).unwrap_or(timecode_scale_ns),
+            0x2ad7b1 => {
+                if let Some(scale) = liucast_blood::ebml_uint(value).map_err(MkvError::Blood)? {
+                    timecode_scale_ns = scale;
+                }
+            }
             0x4489 => duration_ticks = read_float(value),
             _ => {}
         }
@@ -581,7 +538,7 @@ fn read_float(value: &[u8]) -> Option<f64> {
 fn parse_tracks(payload: &[u8], tracks: &mut Vec<MkvTrackInfo>) -> Result<(), MkvError> {
     let mut reader = ByteReader::new(payload);
     while reader.remaining() > 0 {
-        let Some((id, payload)) = next_element(&mut reader) else {
+        let Some((id, payload)) = next_element(&mut reader)? else {
             break;
         };
         if id != 0xae {
@@ -593,17 +550,27 @@ fn parse_tracks(payload: &[u8], tracks: &mut Vec<MkvTrackInfo>) -> Result<(), Mk
         let mut codec_id = String::new();
         let mut codec_private = Vec::new();
         while entry.remaining() > 0 {
-            let Some((field, value)) = next_element(&mut entry) else {
+            let Some((field, value)) = next_element(&mut entry)? else {
                 break;
             };
             match field {
-                0xd7 => track_id = read_uint(value)?,
+                0xd7 => {
+                    track_id = liucast_blood::ebml_uint(value)
+                        .map_err(MkvError::Blood)?
+                        .ok_or(MkvError::Invalid("integer too large"))?;
+                }
                 0x83 => {
-                    kind = match read_uint(value)? {
-                        1 => TrackKind::Video,
-                        2 => TrackKind::Audio,
-                        _ => return Err(MkvError::Invalid("unknown track type")),
-                    }
+                    kind = match liucast_blood::ebml_track_kind(value) {
+                        Ok(liucast_blood::EbmlTrackKind::Video) => TrackKind::Video,
+                        Ok(liucast_blood::EbmlTrackKind::Audio) => TrackKind::Audio,
+                        Err(liucast_blood::BloodError::BloodStatus(26)) => {
+                            return Err(MkvError::Invalid("integer too large"));
+                        }
+                        Err(liucast_blood::BloodError::BloodStatus(27)) => {
+                            return Err(MkvError::Invalid("unknown track type"));
+                        }
+                        Err(error) => return Err(MkvError::Blood(error)),
+                    };
                 }
                 0x86 => {
                     codec_id = String::from_utf8(value.to_vec())
@@ -627,34 +594,26 @@ fn parse_cluster(payload: &[u8], blocks: &mut Vec<MkvBlock>) -> Result<(), MkvEr
     let mut reader = ByteReader::new(payload);
     let mut cluster_timecode = 0_u64;
     while reader.remaining() > 0 {
-        let Some((id, value)) = next_element(&mut reader) else {
+        let Some((id, value)) = next_element(&mut reader)? else {
             break;
         };
         match id {
-            0xe7 => cluster_timecode = read_uint(value).unwrap_or(cluster_timecode),
+            0xe7 => {
+                if let Some(timecode) = liucast_blood::ebml_uint(value).map_err(MkvError::Blood)? {
+                    cluster_timecode = timecode;
+                }
+            }
             0xa3 => {
-                let mut block = ByteReader::new(value);
-                let (Ok(track_id), Ok(relative), Ok(flags)) = (
-                    read_ebml_vint(&mut block),
-                    block.read_u16_be(),
-                    block.read_u8(),
-                ) else {
+                let Some(block) =
+                    liucast_blood::ebml_block(value, cluster_timecode).map_err(MkvError::Blood)?
+                else {
                     continue;
-                };
-                let Ok(data) = block.read_bytes(block.remaining()) else {
-                    continue;
-                };
-                let relative = relative as i16;
-                let timestamp_ms = if relative < 0 {
-                    cluster_timecode.saturating_sub(relative.unsigned_abs() as u64)
-                } else {
-                    cluster_timecode.saturating_add(relative as u64)
                 };
                 blocks.push(MkvBlock {
-                    track_id,
-                    timestamp_ms,
-                    keyframe: flags & 0x80 != 0,
-                    data: data.to_vec(),
+                    track_id: block.track_id,
+                    timestamp_ms: block.timestamp_ms,
+                    keyframe: block.keyframe,
+                    data: value[block.payload_offset..].to_vec(),
                 });
             }
             _ => {}
@@ -663,119 +622,52 @@ fn parse_cluster(payload: &[u8], blocks: &mut Vec<MkvBlock>) -> Result<(), MkvEr
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[cfg(test)]
 struct EbmlSize {
     value: usize,
     unknown: bool,
 }
 
-fn next_header(reader: &mut ByteReader<'_>) -> Option<(u32, EbmlSize)> {
-    let id = read_ebml_id(reader).ok()?;
-    let size = read_ebml_size_info(reader).ok()?;
-    Some((id, size))
-}
-
-fn next_element<'a>(reader: &mut ByteReader<'a>) -> Option<(u32, &'a [u8])> {
-    let (id, size) = next_header(reader)?;
-    if size.unknown || size.value > reader.remaining() {
-        return None;
-    }
-    let payload = reader.read_bytes(size.value).ok()?;
-    Some((id, payload))
-}
-
-fn read_ebml_size_info(reader: &mut ByteReader<'_>) -> Result<EbmlSize, MkvError> {
-    let first = reader.read_u8()?;
-    let (length, mask) = if first & 0x80 != 0 {
-        (1usize, 0x7fu64)
-    } else if first & 0x40 != 0 {
-        (2, 0x3f)
-    } else if first & 0x20 != 0 {
-        (3, 0x1f)
-    } else if first & 0x10 != 0 {
-        (4, 0x0f)
-    } else if first & 0x08 != 0 {
-        (5, 0x07)
-    } else if first & 0x04 != 0 {
-        (6, 0x03)
-    } else if first & 0x02 != 0 {
-        (7, 0x01)
-    } else if first & 0x01 != 0 {
-        (8, 0x00)
-    } else {
-        return Err(MkvError::Invalid("invalid EBML size"));
+#[cfg(test)]
+fn next_header(reader: &mut ByteReader<'_>) -> Result<Option<(u32, EbmlSize)>, MkvError> {
+    let Some((header, width)) =
+        liucast_blood::ebml_header(reader.remaining_bytes()).map_err(MkvError::Blood)?
+    else {
+        return Ok(None);
     };
-    let mut value = u64::from(first) & mask;
-    for _ in 1..length {
-        value = (value << 8) | u64::from(reader.read_u8()?);
-    }
-    let unknown = value == (1_u64 << (7 * length)) - 1;
-    Ok(EbmlSize {
-        value: usize::try_from(value).map_err(|_| MkvError::Invalid("EBML element too large"))?,
-        unknown,
-    })
+    reader.read_bytes(width)?;
+    let value =
+        usize::try_from(header.size).map_err(|_| MkvError::Invalid("EBML element too large"))?;
+    Ok(Some((
+        header.id,
+        EbmlSize {
+            value,
+            unknown: header.unknown_size,
+        },
+    )))
 }
 
-// TODO(opt-hw): parser walks every EBML element byte-wise; add buffered
-// element skipping and structural-byte scanning if profiling demands it.
+fn next_element<'a>(reader: &mut ByteReader<'a>) -> Result<Option<(u32, &'a [u8])>, MkvError> {
+    Ok(next_bounded_element(reader)?
+        .and_then(|(id, payload, complete)| complete.then_some((id, payload))))
+}
 
-fn read_ebml_id(reader: &mut ByteReader<'_>) -> Result<u32, MkvError> {
-    let first = reader.read_u8()?;
-    let length = if first & 0x80 != 0 {
-        1
-    } else if first & 0x40 != 0 {
-        2
-    } else if first & 0x20 != 0 {
-        3
-    } else if first & 0x10 != 0 {
-        4
-    } else {
-        return Err(MkvError::Invalid("unsupported EBML id length"));
+type BoundedElement<'a> = (u32, &'a [u8], bool);
+
+fn next_bounded_element<'a>(
+    reader: &mut ByteReader<'a>,
+) -> Result<Option<BoundedElement<'a>>, MkvError> {
+    let Some(element) =
+        liucast_blood::ebml_read_element(reader.remaining_bytes()).map_err(MkvError::Blood)?
+    else {
+        return Ok(None);
     };
-    let mut id = u32::from(first);
-    for _ in 1..length {
-        id = (id << 8) | u32::from(reader.read_u8()?);
-    }
-    Ok(id)
-}
-
-fn read_ebml_vint(reader: &mut ByteReader<'_>) -> Result<u64, MkvError> {
-    let first = reader.read_u8()?;
-    let (length, mask) = if first & 0x80 != 0 {
-        (1, 0x7f)
-    } else if first & 0x40 != 0 {
-        (2, 0x3f)
-    } else if first & 0x20 != 0 {
-        (3, 0x1f)
-    } else if first & 0x10 != 0 {
-        (4, 0x0f)
-    } else if first & 0x08 != 0 {
-        (5, 0x07)
-    } else if first & 0x04 != 0 {
-        (6, 0x03)
-    } else if first & 0x02 != 0 {
-        (7, 0x01)
-    } else if first & 0x01 != 0 {
-        (8, 0x00)
-    } else {
-        return Err(MkvError::Invalid("invalid EBML vint"));
-    };
-    let mut value = u64::from(first & mask);
-    for _ in 1..length {
-        value = (value << 8) | u64::from(reader.read_u8()?);
-    }
-    Ok(value)
-}
-
-fn read_uint(value: &[u8]) -> Result<u64, MkvError> {
-    if value.len() > 8 {
-        return Err(MkvError::Invalid("integer too large"));
-    }
-    let mut result = 0_u64;
-    for byte in value {
-        result = (result << 8) | u64::from(*byte);
-    }
-    Ok(result)
+    reader.read_bytes(element.header_len)?;
+    Ok(Some((
+        element.id,
+        reader.read_bytes(element.payload_len)?,
+        element.complete,
+    )))
 }
 
 fn make_element(id: u32, payload: &[u8]) -> Result<Vec<u8>, MkvError> {
@@ -785,39 +677,155 @@ fn make_element(id: u32, payload: &[u8]) -> Result<Vec<u8>, MkvError> {
 }
 
 fn write_element_into(output: &mut Vec<u8>, id: u32, payload: &[u8]) -> Result<(), MkvError> {
-    write_id(output, id)?;
-    write_ebml_size_into(output, payload.len() as u64)?;
+    let mut prefix = [0; 12];
+    let len = element_prefix(id, Some(payload.len() as u64), &mut prefix)?;
+    output.extend_from_slice(&prefix[..len]);
     output.extend_from_slice(payload);
     Ok(())
 }
 
-fn write_id(output: &mut Vec<u8>, id: u32) -> Result<(), MkvError> {
-    let bytes = id.to_be_bytes();
-    let first = bytes
-        .iter()
-        .position(|byte| *byte != 0)
-        .ok_or(MkvError::Invalid("zero EBML id"))?;
-    output.extend_from_slice(&bytes[first..]);
-    Ok(())
+fn element_prefix(id: u32, size: Option<u64>, prefix: &mut [u8; 12]) -> Result<usize, MkvError> {
+    liucast_blood::ebml_element_prefix(id, size, prefix).map_err(map_element_error)
 }
 
-fn write_ebml_size_into(output: &mut Vec<u8>, size: u64) -> Result<(), MkvError> {
-    for length in 1..=8 {
-        let bits = 7 * length;
-        if size < (1_u64 << bits) - 1 {
-            let marker = 1_u64 << bits;
-            let value = size | marker;
-            let bytes = value.to_be_bytes();
-            output.extend_from_slice(&bytes[8 - length..]);
-            return Ok(());
-        }
+fn map_element_error(error: liucast_blood::BloodError) -> MkvError {
+    match error {
+        liucast_blood::BloodError::BloodStatus(16) => MkvError::Invalid("EBML size too large"),
+        liucast_blood::BloodError::BloodStatus(17) => MkvError::Invalid("zero EBML id"),
+        error => MkvError::Blood(error),
     }
-    Err(MkvError::Invalid("EBML size too large"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_scalars_preserve_wide_ids_and_reject_invalid_types() {
+        let tracks = |field: u32, value: &[u8]| {
+            let entry = make_element(field, value).unwrap();
+            let mut tracks = Vec::new();
+            parse_tracks(&make_element(0xae, &entry).unwrap(), &mut tracks)?;
+            Ok::<_, MkvError>(tracks)
+        };
+        assert_eq!(tracks(0xd7, &[0xff; 8]).unwrap()[0].id, u64::MAX);
+        assert_eq!(tracks(0xd7, &[]).unwrap()[0].id, 0);
+        assert!(matches!(
+            tracks(0x83, &[0, 2]).unwrap()[0].kind,
+            TrackKind::Audio
+        ));
+        assert!(matches!(
+            tracks(0x83, &[3]),
+            Err(MkvError::Invalid("unknown track type"))
+        ));
+        for field in [0xd7, 0x83] {
+            assert!(matches!(
+                tracks(field, &[0; 9]),
+                Err(MkvError::Invalid("integer too large"))
+            ));
+        }
+    }
+
+    #[test]
+    fn bounded_elements_distinguish_exact_truncated_and_unknown_lengths() {
+        for (bytes, payload, complete) in [
+            (&[0xa3, 0x81, 0x42, 0xec, 0x80][..], &[0x42][..], true),
+            (&[0xa3, 0x82, 0x42][..], &[0x42][..], false),
+            (&[0xa3, 0xff, 0x42][..], &[0x42][..], false),
+            (&[0xa3, 0x80][..], &[][..], true),
+        ] {
+            let mut reader = ByteReader::new(bytes);
+            assert_eq!(
+                next_bounded_element(&mut reader).unwrap(),
+                Some((0xa3, payload, complete))
+            );
+            assert_eq!(reader.remaining(), bytes.len() - 2 - payload.len());
+        }
+        let mut incomplete_header = ByteReader::new(&[0xa3, 0x40]);
+        assert!(next_bounded_element(&mut incomplete_header)
+            .unwrap()
+            .is_none());
+        assert_eq!(incomplete_header.remaining(), 2);
+    }
+
+    #[test]
+    fn track_entry_preserves_bytes_across_vint_widths() {
+        let name = "á".repeat(64);
+        let private = [0xa5; 127];
+        let fixed = [
+            0xd7, 0x88, 0, 0, 0, 0, 0, 0, 1, 2, 0x73, 0xc5, 0x88, 0, 0, 0, 0, 0, 0, 1, 2, 0x83,
+            0x81, 1, 0x9c, 0x81, 0,
+        ];
+        for (bytes, prefix) in [
+            (&[][..], [0xae, 0x40, 0xa4]),
+            (&private[..], [0xae, 0x41, 0x27]),
+        ] {
+            let mut actual = Vec::new();
+            liucast_blood::ebml_append_track_entry(
+                &mut actual,
+                258,
+                false,
+                &name,
+                "AVC",
+                bytes,
+                &[],
+            )
+            .unwrap();
+            let mut expected = prefix.to_vec();
+            expected.extend(fixed);
+            expected.extend([0x53, 0x6e, 0x40, 0x80]);
+            expected.extend(name.as_bytes());
+            expected.extend([0x86, 0x83, b'A', b'V', b'C']);
+            if !bytes.is_empty() {
+                expected.extend([0x63, 0xa2, 0x40, 0x7f]);
+                expected.extend(bytes);
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn media_children_match_original_matroska_bytes() {
+        let cases = [
+            (EbmlTrackMedia::Video { width: 1920, height: 1080, rgba: false }, "e097b0880000000000000780ba8800000000000004389a8100"),
+            (EbmlTrackMedia::Video { width: 1920, height: 1080, rgba: true }, "e0aab0880000000000000780ba8800000000000004389a81002eb524845247424155b08855b1810055b98102"),
+            (EbmlTrackMedia::Audio { sample_rate: 48000, channels: 2, pcm_s16le: false }, "e18eb58840e77000000000009f820002"),
+            (EbmlTrackMedia::Audio { sample_rate: 48000, channels: 2, pcm_s16le: true }, "e193b58840e77000000000009f8200026264820010"),
+        ];
+        for (media, expected) in cases {
+            let mut bytes = [0; 46];
+            let len = liucast_blood::ebml_track_media(media, &mut bytes).unwrap();
+            let actual: String = bytes[..len]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn muxer_starts_with_the_original_streaming_document_prefix() {
+        let muxer = MkvMuxer::new(Vec::new(), Vec::new()).unwrap();
+        let bytes = muxer.finish().unwrap();
+        let expected = concat!(
+            "1a45dfa3cd",
+            "4286880000000000000001",
+            "42f7880000000000000001",
+            "42f2880000000000000004",
+            "42f3880000000000000008",
+            "4282886d6174726f736b61",
+            "4287880000000000000004",
+            "4285880000000000000002",
+            "1853806701ffffffffffffff",
+            "1549a966a0",
+            "2ad7b18800000000000f4240",
+            "4d80874c697543617374",
+            "5741874c697543617374",
+            "1654ae6b80",
+        );
+        let actual: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn writes_and_parses_video_and_audio_tracks() {
@@ -1013,17 +1021,101 @@ mod tests {
     #[test]
     fn ebml_size_round_trip_boundaries() {
         for size in [0_u64, 1, 126, 127, 128, 16_382, 16_383, 2_097_150] {
-            let mut encoded = Vec::new();
-            write_ebml_size_into(&mut encoded, size).unwrap();
-            let mut reader = ByteReader::new(&encoded);
-            let parsed = read_ebml_size_info(&mut reader).unwrap();
+            let mut encoded = [0; 12];
+            let len = element_prefix(0xa3, Some(size), &mut encoded).unwrap();
+            let mut reader = ByteReader::new(&encoded[..len]);
+            let (id, parsed) = next_header(&mut reader).unwrap().unwrap();
+            assert_eq!(id, 0xa3);
+            assert_eq!(reader.position(), len);
             assert!(!parsed.unknown);
             assert_eq!(parsed.value as u64, size);
         }
-        // The 8-byte all-ones vint is Matroska's "unknown size" marker.
-        let unknown = [0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
-        let parsed = read_ebml_size_info(&mut ByteReader::new(&unknown)).unwrap();
+        let unknown = [
+            0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ];
+        let mut encoded = [0; 12];
+        let len = element_prefix(0x18538067, None, &mut encoded).unwrap();
+        assert_eq!(&encoded[..len], &unknown);
+        assert_eq!(
+            element_prefix(0, Some(0), &mut encoded),
+            Err(MkvError::Invalid("zero EBML id"))
+        );
+        assert_eq!(
+            element_prefix(0xa3, Some((1 << 56) - 1), &mut encoded),
+            Err(MkvError::Invalid("EBML size too large"))
+        );
+        assert_eq!(encoded, unknown);
+        for cut in 0..unknown.len() {
+            let mut reader = ByteReader::new(&unknown[..cut]);
+            assert!(next_header(&mut reader).unwrap().is_none());
+            assert_eq!(reader.position(), 0);
+        }
+        let (id, parsed) = next_header(&mut ByteReader::new(&unknown))
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, 0x18538067);
         assert!(parsed.unknown);
+        assert_eq!(parsed.value as u64, (1_u64 << 56) - 1);
+        assert_eq!(
+            liucast_blood::ebml_track(&[0x40, 0x80, 0xaa]).unwrap(),
+            Some((128, 2))
+        );
+        assert_eq!(liucast_blood::ebml_track(&[0x40]).unwrap(), None);
+    }
+
+    #[test]
+    fn cluster_writer_preserves_wire_format_across_vint_boundaries() {
+        let mut muxer = MkvMuxer::new(Vec::new(), Vec::new()).unwrap();
+        let start = muxer.bytes_written() as usize;
+        let timestamp = 0x0102_0304_0506_0708_u64;
+        let payload = [0xa5; 122];
+        muxer.write_frame(127, timestamp, true, &payload).unwrap();
+        let bytes = muxer.finish().unwrap();
+        let (prefix, actual_payload) = bytes[start..].split_at(24);
+        assert_eq!(
+            prefix,
+            [
+                0x1f, 0x43, 0xb6, 0x75, 0x40, 0x8c, 0xe7, 0x88, 1, 2, 3, 4, 5, 6, 7, 8, 0xa3, 0x40,
+                0x7f, 0x40, 0x7f, 0, 0, 0x80,
+            ]
+        );
+        assert_eq!(actual_payload, payload);
+        let mut prefix = [0x5a; 42];
+        assert_eq!(
+            liucast_blood::ebml_cluster_prefix(0, (1 << 56) - 1, 0, false, &mut prefix),
+            Err(liucast_blood::BloodError::BloodStatus(16))
+        );
+        assert_eq!(prefix, [0x5a; 42]);
+    }
+
+    #[test]
+    fn simple_block_preserves_payload_and_saturates_relative_timecodes() {
+        let mut cluster = Vec::new();
+        write_element_into(&mut cluster, 0xe7, &[0, 10]).unwrap();
+        write_element_into(
+            &mut cluster,
+            0xa3,
+            &[0x40, 0x80, 0xff, 0xfb, 0x80, 0xde, 0xad],
+        )
+        .unwrap();
+        write_element_into(&mut cluster, 0xa3, &[0x81, 0x80, 0, 0, 0x42]).unwrap();
+        write_element_into(&mut cluster, 0xa3, &[0x81, 0, 0]).unwrap();
+        write_element_into(&mut cluster, 0xe7, &u64::MAX.to_be_bytes()).unwrap();
+        write_element_into(&mut cluster, 0xa3, &[0x81, 0, 1, 0x80, 0x99]).unwrap();
+        let mut blocks = Vec::new();
+        parse_cluster(&cluster, &mut blocks).unwrap();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(
+            (
+                blocks[0].track_id,
+                blocks[0].timestamp_ms,
+                blocks[0].keyframe
+            ),
+            (128, 5, true)
+        );
+        assert_eq!(blocks[0].data, [0xde, 0xad]);
+        assert_eq!((blocks[1].timestamp_ms, blocks[1].keyframe), (0, false));
+        assert_eq!(blocks[2].timestamp_ms, u64::MAX);
     }
 }
 

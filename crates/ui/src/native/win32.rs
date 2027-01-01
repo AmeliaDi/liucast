@@ -72,6 +72,7 @@ struct BitmapInfo {
 }
 
 const WM_SIZE: Uint = 0x0005;
+const WM_KILLFOCUS: Uint = 0x0008;
 const WM_DESTROY: Uint = 0x0002;
 const WM_CLOSE: Uint = 0x0010;
 const WM_KEYDOWN: Uint = 0x0100;
@@ -79,9 +80,20 @@ const WM_CHAR: Uint = 0x0102;
 const WM_LBUTTONDOWN: Uint = 0x0201;
 const WM_LBUTTONUP: Uint = 0x0202;
 const WM_MOUSEMOVE: Uint = 0x0200;
+const WM_MBUTTONDOWN: Uint = 0x0207;
+const WM_MBUTTONUP: Uint = 0x0208;
+const WM_MOUSEWHEEL: Uint = 0x020a;
+const WM_CAPTURECHANGED: Uint = 0x0215;
+
+#[repr(C)]
+struct ClientPoint {
+    x: i32,
+    y: i32,
+}
 
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn ScreenToClient(window: Hwnd, point: *mut ClientPoint) -> c_int;
     fn RegisterClassW(class: *const WndClassW) -> Word;
     fn UnregisterClassW(class_name: *const u16, instance: Hinstance) -> c_int;
     #[allow(clippy::too_many_arguments)]
@@ -155,7 +167,11 @@ enum RawInput {
     Char(u32),
     PointerDown(i32, i32, Modifiers),
     PointerMove(i32, i32),
-    PointerUp,
+    PointerUp(i32, i32),
+    CancelNodeDrag,
+    PanStart(i32, i32),
+    PanEnd,
+    Wheel(i32, i32, i32),
     Resize(i32, i32),
 }
 
@@ -240,8 +256,42 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_LBUTTONUP => {
+                push_input(RawInput::PointerUp(
+                    (l_param & 0xffff) as i16 as i32,
+                    ((l_param >> 16) & 0xffff) as i16 as i32,
+                ));
                 ReleaseCapture();
-                push_input(RawInput::PointerUp);
+                0
+            }
+            WM_KILLFOCUS | WM_CAPTURECHANGED => {
+                push_input(RawInput::CancelNodeDrag);
+                0
+            }
+            WM_MBUTTONDOWN => {
+                SetCapture(window);
+                push_input(RawInput::PanStart(
+                    (l_param & 0xffff) as i16 as i32,
+                    ((l_param >> 16) & 0xffff) as i16 as i32,
+                ));
+                0
+            }
+            WM_MBUTTONUP => {
+                ReleaseCapture();
+                push_input(RawInput::PanEnd);
+                0
+            }
+            WM_MOUSEWHEEL => {
+                let mut point = ClientPoint {
+                    x: (l_param & 0xffff) as i16 as i32,
+                    y: ((l_param >> 16) & 0xffff) as i16 as i32,
+                };
+                if ScreenToClient(window, &mut point) != 0 {
+                    push_input(RawInput::Wheel(
+                        point.x,
+                        point.y,
+                        ((w_param >> 16) & 0xffff) as i16 as i32,
+                    ));
+                }
                 0
             }
             _ => DefWindowProcW(window, message, w_param, l_param),
@@ -258,6 +308,7 @@ pub(super) struct Win32Backend {
     events: VecDeque<UiEvent>,
     width: usize,
     height: usize,
+    wheel_delta: i32,
 }
 
 impl Win32Backend {
@@ -303,6 +354,7 @@ impl Win32Backend {
                 events: VecDeque::new(),
                 width: WIDE_WIDTH,
                 height: WIDE_HEIGHT,
+                wheel_delta: 0,
             };
             backend.window = CreateWindowExW(
                 0,
@@ -382,9 +434,21 @@ impl Win32Backend {
                     self.interaction
                         .pointer_move(&self.hitmap, x, y, &mut self.events)
                 }
-                RawInput::PointerUp => {
+                RawInput::PointerUp(x, y) => {
                     liucast_log::debug!("ui::win32", "event ButtonUp");
-                    self.interaction.pointer_up(&mut self.events)
+                    self.interaction
+                        .pointer_release(&self.hitmap, x, y, &mut self.events);
+                }
+                RawInput::CancelNodeDrag => {
+                    self.interaction.cancel_node_drag(&mut self.events);
+                }
+                RawInput::PanStart(x, y) => self.interaction.pan_start(&self.hitmap, x, y),
+                RawInput::PanEnd => self.interaction.pan_end(),
+                RawInput::Wheel(x, y, delta) => {
+                    let delta = self.wheel_delta + delta;
+                    self.wheel_delta = delta % 120;
+                    self.interaction
+                        .wheel(&self.hitmap, x, y, delta / 120, &mut self.events);
                 }
                 RawInput::Resize(width, height) => {
                     if width > 0 && height > 0 {

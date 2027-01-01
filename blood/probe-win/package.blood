@@ -2,11 +2,16 @@ Package {
     name: "liucast_blood_probe_win"
     version: "0.2.0"
     caps: []
-    deps: [Dep { name: "liucast_blood_core", source: .Path { path: "../core" }, caps: [] }]
+    deps: [
+        Dep { name: "liucast_blood_core", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "liucast_blood_engine", source: .Path { path: "../engine" }, caps: [] }
+    ]
     ffi: Ffi {
         symbols: [
             "liucast_blood_probe_pure"
             "liucast_blood_studio_layout_v1"
+            "liucast_blood_video_pacing_v1"
+            "liucast_blood_dag_order_v1"
         ]
     }
 }

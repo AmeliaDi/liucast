@@ -72,6 +72,7 @@ version = "0.2.0"
 name = "liucast-container"
 version = "0.2.0"
 dependencies = [
+ "liucast-blood",
  "liucast-codec",
  "liucast-encoding",
  "liucast-mkv",
@@ -113,9 +114,11 @@ version = "0.2.0"
 name = "liucast-graph"
 version = "0.2.0"
 dependencies = [
+ "liucast-blood",
  "liucast-capture",
  "liucast-codec",
  "liucast-encoding",
+ "liucast-log",
  "liucast-platform",
  "liucast-transport",
 ]
@@ -147,6 +150,7 @@ dependencies = [
  "liucast-codec",
  "liucast-container",
  "liucast-core",
+ "liucast-log",
  "liucast-mkv",
 ]
 
@@ -154,6 +158,7 @@ dependencies = [
 name = "liucast-mkv"
 version = "0.2.0"
 dependencies = [
+ "liucast-blood",
  "liucast-codec",
  "liucast-encoding",
 ]
@@ -185,6 +190,7 @@ dependencies = [
 name = "liucast-replay"
 version = "0.2.0"
 dependencies = [
+ "liucast-blood",
  "liucast-codec",
  "liucast-container",
  "liucast-media",
@@ -225,7 +231,10 @@ version = "0.2.0"
 dependencies = [
  "liucast-codec",
  "liucast-container",
+ "liucast-encoder",
  "liucast-encoding",
+ "liucast-media",
+ "liucast-mkv",
  "liucast-net",
  "liucast-rtmp",
  "liucast-stream",
@@ -251,6 +260,7 @@ version = "0.2.0"
 dependencies = [
  "liucast-control",
  "liucast-core",
+ "liucast-encoding",
  "liucast-graph",
  "liucast-platform",
  "liucast-transport",
@@ -269,6 +279,7 @@ dependencies = [
 name = "liucast-widget"
 version = "0.2.0"
 dependencies = [
+ "liucast-blood",
  "liucast-core",
  "liucast-encoding",
 ]

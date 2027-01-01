@@ -133,41 +133,18 @@ impl PacketRingBuffer {
         if self.packets.is_empty() {
             return Err(ReplayError::Empty);
         }
-        let end_ms = self
-            .packets
-            .iter()
-            .map(|packet| packet.pts_ms())
-            .max()
-            .unwrap_or(0);
-        let start_ms = duration
-            .map(|duration| end_ms.saturating_sub(duration.as_millis() as u64))
-            .unwrap_or(0);
-        let mut start_index = self
-            .packets
-            .iter()
-            .position(|packet| packet.pts_ms() >= start_ms)
-            .unwrap_or(0);
-        let has_video = self.packets.iter().any(|packet| packet.codec.is_video());
-        if self.config.start_on_keyframe && has_video {
-            let keyframe = self
-                .packets
+        let window_ms = duration.map_or(u64::MAX, |window| {
+            window.as_millis().min(u64::MAX.into()) as u64
+        });
+        let start_index = liucast_blood::replay_start(
+            self.packets
                 .iter()
-                .enumerate()
-                .take(start_index + 1)
-                .filter(|(_, packet)| packet.codec.is_video() && packet.keyframe)
-                .map(|(index, _)| index)
-                .next_back()
-                .or_else(|| {
-                    self.packets
-                        .iter()
-                        .enumerate()
-                        .skip(start_index)
-                        .find(|(_, packet)| packet.codec.is_video() && packet.keyframe)
-                        .map(|(index, _)| index)
-                })
-                .ok_or(ReplayError::NoKeyframe)?;
-            start_index = keyframe;
-        }
+                .map(|packet| (packet.pts_ms(), packet.codec.is_video(), packet.keyframe)),
+            window_ms,
+            self.config.start_on_keyframe,
+        )
+        .map_err(|error| ReplayError::Media(format!("Blood replay: {error}")))?
+        .ok_or(ReplayError::NoKeyframe)?;
         Ok(self.packets.iter().skip(start_index).cloned().collect())
     }
 
@@ -312,6 +289,24 @@ mod tests {
                 .unwrap()
                 .keyframe
         );
+    }
+
+    #[test]
+    fn clip_uses_the_latest_timestamp_even_when_packets_arrive_out_of_order() {
+        let mut replay = PacketRingBuffer::new(ReplayConfig::default(), tracks()).unwrap();
+        for packet in [
+            video_packet(0, true),
+            video_packet(90_000, true),
+            audio_packet(144_000),
+            video_packet(180_000, true),
+        ] {
+            replay.push(packet).unwrap();
+        }
+        let clip = replay
+            .clip_packets(Some(Duration::from_millis(200)))
+            .unwrap();
+        let timeline: Vec<_> = clip.iter().map(EncodedPacket::pts_ms).collect();
+        assert_eq!(timeline, [1_000, 3_000, 2_000]);
     }
 
     #[test]

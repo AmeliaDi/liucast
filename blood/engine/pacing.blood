@@ -1,0 +1,84 @@
+namespace liucast_pacing
+
+// Metadata only: version, fps, capture PTS ns, has deadline, deadline ns.
+// Reply: version, accept frame, next deadline ns. No state or media is retained.
+pub fn video(input: [u64], mut output: [u64]) -> i32 {
+    if input.len() != 5 || output.len() < 3 { return 1 }
+    let limit: u64 = 9223372036854775807
+    if input[0] != 1 || input[1] == 0 || input[1] > 1000000000
+        || input[2] > limit || input[3] > 1 || input[4] > limit
+        || (input[3] == 0 && input[4] != 0) { return 2 }
+
+    let period: u64 = 1000000000 / input[1]
+    let pts = input[2]
+    let due = input[4]
+    let next: u64 = 0
+    let accept: u64 = 1
+    if input[3] == 0 {
+        if pts > limit - period { return 3 }
+        next = pts + period
+    } else if pts + period / 8 < due {
+        accept = 0
+        next = due
+    } else {
+        if due > limit - period { return 3 }
+        next = due + period
+        let target = pts + period / 2
+        if next <= target {
+            // Constant work even after a long pause; preserve the deadline grid.
+            let steps = (target - next) / period + 1
+            if steps > (limit - next) / period { return 3 }
+            next = next + steps * period
+        }
+    }
+    output[0] = 1
+    output[1] = accept
+    output[2] = next
+    0
+}
+
+test "first frame and early margin preserve capture timestamps" {
+    let output = Vec.filled<u64>(3, 99)
+    let first: [u64] = [1, 30, 1000000, 0, 0]
+    assert video(first, mut output) == 0
+    assert output[1] == 1 && output[2] == 34333333
+    let early: [u64] = [1, 30, 30166666, 1, 34333333]
+    assert video(early, mut output) == 0
+    assert output[1] == 0 && output[2] == 34333333
+    let boundary: [u64] = [1, 30, 30166667, 1, 34333333]
+    assert video(boundary, mut output) == 0
+    assert output[1] == 1 && output[2] == 67666666
+}
+
+test "late frames advance on the original grid in constant work" {
+    let output = Vec.filled<u64>(3, 0)
+    let late: [u64] = [1, 30, 1000000000, 1, 33333333]
+    assert video(late, mut output) == 0
+    assert output[1] == 1 && output[2] == 1033333323
+    let pause: [u64] = [1, 1000000000, 1000000000000, 1, 1]
+    assert video(pause, mut output) == 0
+    assert output[2] == 1000000000001
+}
+
+test "invalid metadata and overflow never partially write a reply" {
+    let output = Vec.filled<u64>(3, 99)
+    let invalid: [u64] = [1, 0, 0, 0, 0]
+    assert video(invalid, mut output) == 2
+    let version: [u64] = [2, 30, 0, 0, 0]
+    assert video(version, mut output) == 2
+    let flag: [u64] = [1, 30, 0, 2, 0]
+    assert video(flag, mut output) == 2
+    let unused: [u64] = [1, 30, 0, 0, 1]
+    assert video(unused, mut output) == 2
+    let short: [u64] = [1, 30]
+    assert video(short, mut output) == 1
+    let small = Vec.filled<u64>(2, 99)
+    let valid: [u64] = [1, 30, 0, 0, 0]
+    assert video(valid, mut small) == 1
+    assert small[0] == 99 && small[1] == 99
+    let overflow: [u64] = [1, 30, 9223372036854775807, 0, 0]
+    assert video(overflow, mut output) == 3
+    let late_overflow: [u64] = [1, 30, 9223372036854775807, 1, 0]
+    assert video(late_overflow, mut output) == 3
+    assert output[0] == 99 && output[1] == 99 && output[2] == 99
+}

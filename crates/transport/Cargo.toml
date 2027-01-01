@@ -14,6 +14,9 @@ liucast-rtmp = { path = "../rtmp" }
 liucast-stream = { path = "../stream" }
 
 [dev-dependencies]
+liucast-encoder = { path = "../encoder" }
+liucast-media = { path = "../media" }
+liucast-mkv = { path = "../mkv" }
 liucast-net = { path = "../net", features = ["test-support"] }
 
 [lib]

@@ -1,4 +1,4 @@
 Workspace {
-    members: ["core", "probe", "probe-win"]
+    members: ["core", "engine", "probe", "probe-win"]
     toolchain: "0.0.23"
 }

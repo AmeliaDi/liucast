@@ -118,7 +118,11 @@ impl<'a> ByteReader<'a> {
     }
 
     pub fn remaining(&self) -> usize {
-        self.data.len().saturating_sub(self.position)
+        self.remaining_bytes().len()
+    }
+
+    pub fn remaining_bytes(&self) -> &'a [u8] {
+        &self.data[self.position..]
     }
 
     pub fn read_u8(&mut self) -> Result<u8, EncodingError> {

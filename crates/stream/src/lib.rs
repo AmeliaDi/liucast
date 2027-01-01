@@ -73,7 +73,10 @@ impl Default for ReconnectPolicy {
 
 impl ReconnectPolicy {
     pub fn delay_for(&self, attempt: u32) -> Duration {
-        let mut delay = self.initial_delay;
+        let mut delay = self.initial_delay.min(self.max_delay);
+        if delay.is_zero() {
+            return delay;
+        }
         for _ in 0..attempt {
             delay = delay.saturating_mul(2);
             if delay >= self.max_delay {
@@ -187,6 +190,10 @@ pub struct OutputStats {
     pub connected: bool,
     pub queued: u64,
     pub packets_sent: u64,
+    pub audio_packets_sent: u64,
+    pub video_packets_sent: u64,
+    /// At least one connection sent both audio and video successfully.
+    pub sent_av_on_same_connection: bool,
     pub bytes_sent: u64,
     pub packets_dropped: u64,
     pub drop_reasons: DropCounters,
@@ -200,6 +207,9 @@ pub struct OutputStats {
 struct SharedStats {
     connected: AtomicBool,
     packets_sent: AtomicU64,
+    audio_packets_sent: AtomicU64,
+    video_packets_sent: AtomicU64,
+    sent_av_on_same_connection: AtomicBool,
     bytes_sent: AtomicU64,
     packets_dropped: AtomicU64,
     queue_full_drops: AtomicU64,
@@ -209,7 +219,6 @@ struct SharedStats {
     synthetic_blocked_drops: AtomicU64,
     reconnects: AtomicU64,
     resyncs: AtomicU64,
-    needs_keyframe: AtomicBool,
     awaiting_keyframe: AtomicBool,
     last_error: Mutex<Option<String>>,
     started: Instant,
@@ -220,6 +229,9 @@ impl SharedStats {
         Self {
             connected: AtomicBool::new(false),
             packets_sent: AtomicU64::new(0),
+            audio_packets_sent: AtomicU64::new(0),
+            video_packets_sent: AtomicU64::new(0),
+            sent_av_on_same_connection: AtomicBool::new(false),
             bytes_sent: AtomicU64::new(0),
             packets_dropped: AtomicU64::new(0),
             queue_full_drops: AtomicU64::new(0),
@@ -229,7 +241,6 @@ impl SharedStats {
             synthetic_blocked_drops: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
             resyncs: AtomicU64::new(0),
-            needs_keyframe: AtomicBool::new(false),
             awaiting_keyframe: AtomicBool::new(false),
             last_error: Mutex::new(None),
             started: Instant::now(),
@@ -256,6 +267,9 @@ impl SharedStats {
             connected: self.connected.load(Ordering::Relaxed),
             queued,
             packets_sent: self.packets_sent.load(Ordering::Relaxed),
+            audio_packets_sent: self.audio_packets_sent.load(Ordering::Relaxed),
+            video_packets_sent: self.video_packets_sent.load(Ordering::Relaxed),
+            sent_av_on_same_connection: self.sent_av_on_same_connection.load(Ordering::Relaxed),
             bytes_sent: bytes,
             packets_dropped: self.packets_dropped.load(Ordering::Relaxed),
             drop_reasons: DropCounters {
@@ -330,6 +344,7 @@ enum WorkerCommand {
 struct QueueState {
     commands: VecDeque<WorkerCommand>,
     closed: bool,
+    discontinuity: bool,
 }
 
 /// Bounded per-output command queue. Unlike `mpsc::sync_channel`, the
@@ -353,6 +368,7 @@ impl OutputQueue {
             state: Mutex::new(QueueState {
                 commands: VecDeque::new(),
                 closed: false,
+                discontinuity: false,
             }),
             ready: Condvar::new(),
             capacity,
@@ -382,6 +398,8 @@ impl OutputQueue {
                 }
             }
         }
+        // Publish the eviction and gap atomically with respect to dequeue.
+        state.discontinuity |= evicted_packets != 0;
         state.commands.push_back(WorkerCommand::Packet(packet));
         self.ready.notify_one();
         PushOutcome::Accepted { evicted_packets }
@@ -397,11 +415,13 @@ impl OutputQueue {
         Ok(())
     }
 
-    fn pop_blocking(&self) -> Option<WorkerCommand> {
+    fn pop_blocking(&self) -> Option<(WorkerCommand, bool)> {
         let mut state = self.state.lock().unwrap();
         loop {
             if let Some(command) = state.commands.pop_front() {
-                return Some(command);
+                let gap = matches!(command, WorkerCommand::Packet(_))
+                    && std::mem::take(&mut state.discontinuity);
+                return Some((command, gap));
             }
             if state.closed {
                 return None;
@@ -484,7 +504,6 @@ impl OutputHandle {
                     self.stats.record_drop(DropReason::QueueFull);
                 }
                 if evicted_packets > 0 {
-                    self.stats.needs_keyframe.store(true, Ordering::Release);
                     liucast_log::debug!(
                         "stream",
                         "output {} queue full (policy={:?}): evicted {evicted_packets} oldest packet(s), requesting resync on next keyframe (queue_full_total={})",
@@ -605,23 +624,23 @@ impl MultiStream {
                 let mut sink = sink;
                 let mut backoff_attempt = 0_u32;
                 let mut awaiting_keyframe = false;
+                let mut needs_reconnect = false;
+                let mut automatic_reconnect_blocked = false;
+                let mut connection_media = 0_u8;
+                let mark_resync = |awaiting: &mut bool| {
+                    if !*awaiting {
+                        *awaiting = true;
+                        worker_stats.awaiting_keyframe.store(true, Ordering::Release);
+                        worker_stats.resyncs.fetch_add(1, Ordering::Relaxed);
+                        liucast_log::info!("stream", "output {output_id} resync: discarding until next valid video keyframe");
+                    }
+                };
                 liucast_log::debug!("stream", "worker started output={output_id}");
-                while let Some(command) = worker_queue.pop_blocking() {
+                while let Some((command, gap)) = worker_queue.pop_blocking() {
                     match command {
                         WorkerCommand::Packet(packet) => {
-                            if worker_stats.needs_keyframe.swap(false, Ordering::AcqRel)
-                                && !awaiting_keyframe
-                            {
-                                awaiting_keyframe = true;
-                                worker_stats
-                                    .awaiting_keyframe
-                                    .store(true, Ordering::Release);
-                                let resyncs =
-                                    worker_stats.resyncs.fetch_add(1, Ordering::Relaxed) + 1;
-                                liucast_log::info!(
-                                    "stream",
-                                    "output {output_id} resync: awaiting_keyframe=true (resyncs={resyncs}); discarding until next valid video keyframe"
-                                );
+                            if gap {
+                                mark_resync(&mut awaiting_keyframe);
                             }
                             if awaiting_keyframe && !is_valid_keyframe(&packet) {
                                 worker_stats.record_drop(DropReason::AwaitingKeyframe);
@@ -640,8 +659,41 @@ impl MultiStream {
                             let mut delivered = false;
                             let mut attempts = 0;
                             loop {
+                                if needs_reconnect {
+                                    if automatic_reconnect_blocked || attempts >= policy.max_attempts { break; }
+                                    let delay = policy.delay_for(backoff_attempt);
+                                    backoff_attempt = backoff_attempt.saturating_add(1);
+                                    attempts += 1;
+                                    thread::sleep(delay);
+                                    match sink.reconnect() {
+                                        Ok(()) => {
+                                            needs_reconnect = false;
+                                            connection_media = 0;
+                                            worker_stats.reconnects.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        Err(error) => {
+                                            liucast_log::warn!("stream", "output {output_id} reconnect failed: {}", error.message);
+                                            worker_stats.set_error(error.message);
+                                            if !error.retryable {
+                                                automatic_reconnect_blocked = true;
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
                                 match sink.send(&packet) {
                                     Ok(()) => {
+                                        if packet.codec.is_audio() {
+                                            worker_stats.audio_packets_sent.fetch_add(1, Ordering::Relaxed);
+                                            connection_media |= 1;
+                                        } else if packet.codec.is_video() {
+                                            worker_stats.video_packets_sent.fetch_add(1, Ordering::Relaxed);
+                                            connection_media |= 2;
+                                        }
+                                        if connection_media == 3 && !worker_stats.sent_av_on_same_connection.load(Ordering::Relaxed) {
+                                            worker_stats.sent_av_on_same_connection.store(true, Ordering::Relaxed);
+                                        }
                                         worker_stats.packets_sent.fetch_add(1, Ordering::Relaxed);
                                         worker_stats
                                             .bytes_sent
@@ -664,57 +716,26 @@ impl MultiStream {
                                                 error.message
                                             );
                                         }
-                                        if !error.retryable || attempts >= policy.max_attempts {
-                                            liucast_log::error!(
-                                                "stream",
-                                                "output {output_id} giving up on packet after {attempts} reconnect attempt(s): {}",
-                                                error.message
-                                            );
-                                            break;
-                                        }
-                                        let delay = policy.delay_for(backoff_attempt);
-                                        backoff_attempt = backoff_attempt.saturating_add(1);
-                                        attempts += 1;
-                                        liucast_log::debug!(
-                                            "stream",
-                                            "output {output_id} reconnect attempt {attempts}/{} in {} ms",
-                                            policy.max_attempts,
-                                            delay.as_millis()
-                                        );
-                                        thread::sleep(delay);
-                                        match sink.reconnect() {
-                                            Ok(()) => {
-                                                let reconnects = worker_stats
-                                                    .reconnects
-                                                    .fetch_add(1, Ordering::Relaxed)
-                                                    + 1;
-                                                liucast_log::info!(
-                                                    "stream",
-                                                    "output {output_id} reconnect succeeded (reconnects={reconnects})"
-                                                );
-                                                continue;
-                                            }
-                                            Err(reconnect_error) => {
-                                                liucast_log::warn!(
-                                                    "stream",
-                                                    "output {output_id} reconnect failed: {}",
-                                                    reconnect_error.message
-                                                );
-                                                worker_stats.set_error(reconnect_error.message);
-                                            }
+                                        if !error.retryable { break; }
+                                        needs_reconnect = true;
+                                        if external {
+                                            mark_resync(&mut awaiting_keyframe);
+                                            if !is_valid_keyframe(&packet) { break; }
                                         }
                                     }
                                 }
                             }
                             if delivered {
                                 if awaiting_keyframe {
-                                    awaiting_keyframe = false;
-                                    worker_stats
-                                        .awaiting_keyframe
-                                        .store(false, Ordering::Release);
+                                    // A gap may have formed behind the keyframe being
+                                    // retried. It belongs to the same recovery epoch;
+                                    // do not deliver queued deltas across that gap.
+                                    let gap_pending = worker_queue.state.lock().unwrap().discontinuity;
+                                    awaiting_keyframe = gap_pending;
+                                    worker_stats.awaiting_keyframe.store(gap_pending, Ordering::Release);
                                     liucast_log::info!(
                                         "stream",
-                                        "output {output_id} resync complete: keyframe delivered, awaiting_keyframe=false"
+                                        "output {output_id} keyframe delivered, awaiting_keyframe={gap_pending}"
                                     );
                                 }
                             } else {
@@ -729,8 +750,15 @@ impl MultiStream {
                             }
                         }
                         WorkerCommand::Reconnect => {
+                            connection_media = 0;
+                            if external {
+                                mark_resync(&mut awaiting_keyframe);
+                                worker_stats.connected.store(false, Ordering::Relaxed);
+                            }
                             match sink.reconnect() {
                                 Ok(()) => {
+                                    needs_reconnect = false;
+                                    automatic_reconnect_blocked = false;
                                     let reconnects = worker_stats
                                         .reconnects
                                         .fetch_add(1, Ordering::Relaxed)
@@ -741,6 +769,10 @@ impl MultiStream {
                                     );
                                 }
                                 Err(error) => {
+                                    if external {
+                                        needs_reconnect = true;
+                                        automatic_reconnect_blocked = !error.retryable;
+                                    }
                                     liucast_log::warn!(
                                         "stream",
                                         "output {output_id} manual reconnect failed: {}",
@@ -1078,6 +1110,28 @@ mod tests {
     }
 
     #[test]
+    fn eviction_gap_belongs_to_the_next_queued_packet_not_an_inflight_one() {
+        let queue = OutputQueue::new(2);
+        let push = |pts, key| queue.push_packet(frame(1, pts, key), DropPolicy::DropOldest);
+        assert!(matches!(
+            push(0, true),
+            PushOutcome::Accepted { evicted_packets: 0 }
+        ));
+        let inflight = queue.pop_blocking().unwrap();
+        queue.push_reconnect().unwrap();
+        push(1, false);
+        push(2, true); // displaces the reconnect command, not media
+        push(3, false); // displaces frame 1; frame 2 is the recovery keyframe
+        assert!(matches!(inflight, (WorkerCommand::Packet(packet), false) if packet.pts == 0));
+        assert!(
+            matches!(queue.pop_blocking(), Some((WorkerCommand::Packet(packet), true)) if packet.pts == 2 && is_valid_keyframe(&packet))
+        );
+        assert!(
+            matches!(queue.pop_blocking(), Some((WorkerCommand::Packet(packet), false)) if packet.pts == 3)
+        );
+    }
+
+    #[test]
     fn drop_oldest_evicts_old_frames_and_resumes_only_at_keyframe() {
         let entered = Arc::new((Mutex::new(false), Condvar::new()));
         let release = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1290,6 +1344,145 @@ mod tests {
         wait_for(|| sent.load(Ordering::SeqCst) == 1);
         assert_eq!(reconnects.load(Ordering::SeqCst), 1);
         assert_eq!(stream.output_stats(1).unwrap().reconnects, 1);
+    }
+
+    #[test]
+    fn network_loss_skips_audio_and_delta_until_reconnect_at_keyframe() {
+        struct Network {
+            attempts: Arc<Mutex<Vec<i64>>>,
+            reconnects: Arc<AtomicUsize>,
+        }
+        impl PacketSink for Network {
+            fn send(&mut self, packet: &EncodedPacket) -> Result<(), SinkError> {
+                self.attempts.lock().unwrap().push(packet.pts);
+                if packet.pts == 10 {
+                    Err(SinkError::retryable("link down"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn reconnect(&mut self) -> Result<(), SinkError> {
+                if self.reconnects.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(SinkError::retryable("still offline"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let reconnects = Arc::new(AtomicUsize::new(0));
+        let mut config = OutputConfig::new(1, "network", Canvas::landscape_1080p60());
+        config.drop_policy = DropPolicy::DropOldest;
+        config.reconnect.max_attempts = 1;
+        config.reconnect.initial_delay = Duration::from_millis(1);
+        config.reconnect.max_delay = Duration::from_millis(2);
+        let mut stream = MultiStream::start(vec![(
+            config,
+            Box::new(Network {
+                attempts: attempts.clone(),
+                reconnects: reconnects.clone(),
+            }),
+        )])
+        .unwrap();
+        for packet in [
+            frame(1, 0, true),
+            frame(1, 10, false),
+            audio_packet(2, 11),
+            frame(1, 12, false),
+            frame(1, 20, true),
+            frame(1, 30, true),
+            frame(1, 31, false),
+        ] {
+            assert!(stream.broadcast(&packet)[0].accepted);
+        }
+        wait_for(|| stream.output_stats(1).unwrap().packets_sent == 3);
+        let stats = stream.output_stats(1).unwrap();
+        assert_eq!(*attempts.lock().unwrap(), [0, 10, 30, 31]);
+        assert_eq!(reconnects.load(Ordering::SeqCst), 2);
+        assert_eq!(stats.drop_reasons.awaiting_keyframe, 2);
+        assert_eq!(stats.drop_reasons.sink_failed, 2);
+        assert_eq!(stats.resyncs, 1);
+        assert!(!stats.awaiting_keyframe);
+    }
+
+    #[test]
+    fn delivery_evidence_does_not_combine_media_across_connections() {
+        struct Link;
+        impl PacketSink for Link {
+            fn send(&mut self, packet: &EncodedPacket) -> Result<(), SinkError> {
+                if packet.pts == 10 {
+                    Err(SinkError::retryable("link down"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn reconnect(&mut self) -> Result<(), SinkError> {
+                Ok(())
+            }
+        }
+        let mut config = OutputConfig::new(1, "network", Canvas::landscape_1080p60());
+        config.reconnect.initial_delay = Duration::ZERO;
+        let mut stream = MultiStream::start(vec![(config, Box::new(Link))]).unwrap();
+        for packet in [audio_packet(2, 0), frame(1, 10, false), frame(1, 20, true)] {
+            assert!(stream.broadcast(&packet)[0].accepted);
+        }
+        wait_for(|| stream.output_stats(1).unwrap().packets_sent == 2);
+        let stats = stream.output_stats(1).unwrap();
+        assert_eq!(
+            (
+                stats.audio_packets_sent,
+                stats.video_packets_sent,
+                stats.reconnects
+            ),
+            (1, 1, 1)
+        );
+        assert!(!stats.sent_av_on_same_connection);
+        assert!(stream.broadcast(&audio_packet(2, 21))[0].accepted);
+        assert!(stream.stop()[0].sent_av_on_same_connection);
+    }
+
+    #[test]
+    fn fatal_reconnect_blocks_automatic_attempts_until_manual_recovery() {
+        struct Network(Arc<AtomicUsize>);
+        impl PacketSink for Network {
+            fn send(&mut self, packet: &EncodedPacket) -> Result<(), SinkError> {
+                if packet.pts == 10 {
+                    Err(SinkError::retryable("link down"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn reconnect(&mut self) -> Result<(), SinkError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(SinkError::fatal("configuration rejected"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let reconnects = Arc::new(AtomicUsize::new(0));
+        let mut config = OutputConfig::new(1, "network", Canvas::landscape_1080p60());
+        config.reconnect.initial_delay = Duration::ZERO;
+        let mut stream =
+            MultiStream::start(vec![(config, Box::new(Network(reconnects.clone())))]).unwrap();
+        for pts in [0, 10, 20] {
+            assert!(stream.broadcast(&frame(1, pts, true))[0].accepted);
+        }
+        wait_for(|| stream.output_stats(1).unwrap().drop_reasons.sink_failed == 2);
+        assert_eq!(reconnects.load(Ordering::SeqCst), 1);
+        stream.reconnect(1).unwrap();
+        assert!(stream.broadcast(&frame(1, 21, false))[0].accepted);
+        assert!(stream.broadcast(&frame(1, 30, true))[0].accepted);
+        wait_for(|| stream.output_stats(1).unwrap().packets_sent == 2);
+        assert_eq!(reconnects.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            stream
+                .output_stats(1)
+                .unwrap()
+                .drop_reasons
+                .awaiting_keyframe,
+            1
+        );
     }
 
     #[test]

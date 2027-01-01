@@ -1474,13 +1474,13 @@ mod tests {
                 let frame = if live {
                     render_live(&snapshot, state, 1280, 720).unwrap()
                 } else {
-                    super::super::render_ui_sized(&snapshot, 1280, 720)
+                    super::super::nodal::render(&snapshot, 1280, 720).unwrap()
                 };
                 std::hint::black_box(frame);
             }
             eprintln!(
                 "renderer={} frames=100 average_ms={:.3}",
-                if live { "blood-live" } else { "legacy" },
+                if live { "blood-live" } else { "studio-lite" },
                 start.elapsed().as_secs_f64() * 10.0
             );
         }

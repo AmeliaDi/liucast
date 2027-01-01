@@ -3,6 +3,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-changed=../../blood/engine/dag.blood");
+    println!("cargo:rerun-if-changed=../../blood/engine/ebml.blood");
+    println!("cargo:rerun-if-changed=../../blood/engine/isobmff.blood");
+    println!("cargo:rerun-if-changed=../../blood/engine/pacing.blood");
+    println!("cargo:rerun-if-changed=../../blood/engine/package.blood");
     println!("cargo:rerun-if-changed=../../blood/core/design.blood");
     println!("cargo:rustc-check-cfg=cfg(blood_stub)");
     println!("cargo:rustc-check-cfg=cfg(blood_skip_build)");

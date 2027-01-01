@@ -67,6 +67,26 @@ pub fn format_duration(secs: u64) -> str {
     "$hh:$mm:$ss"
 }
 
+// Integer clamp shared by every layout rule. design.blood and studio.blood
+// both derived their own copy; keeping one here makes the core rules the
+// single source of truth for the production render path.
+pub fn clamp(value: u32, low: u32, high: u32) -> u32 {
+    if value < low { low } else if value > high { high } else { value }
+}
+
+// Node card width from the zoom percentage (state[5]). The card grows with
+// zoom but stays inside the grid cell so labels never overlap.
+pub fn node_width(zoom: u32) -> u32 {
+    clamp(120 * zoom / 100, 60, 150)
+}
+
+// Filled length of a horizontal meter bar. `milli` is a 0..1000 level and
+// `span` is the track width in pixels; the level is clamped before scaling so
+// a corrupt sample cannot overflow the track.
+pub fn bar_width(milli: u32, span: u32) -> u32 {
+    clamp(milli, 0, 1000) * span / 1000
+}
+
 test "volume is clamped without wrapping" {
     assert clamp01(-0.5) == 0.0
     assert clamp01(0.25) == 0.25
@@ -83,4 +103,27 @@ test "fit and duration are deterministic" {
     assert fit_scale(640.0, 480.0, 1920.0, 1080.0) == 2.25
     assert fit_scale(0.0, 480.0, 1920.0, 1080.0) == 0.0
     assert format_duration(3723) == "01:02:03"
+}
+
+test "integer clamp keeps values inside the inclusive range" {
+    assert clamp(5, 0, 10) == 5
+    assert clamp(0, 0, 10) == 0
+    assert clamp(99, 0, 10) == 10
+    assert clamp(240, 148, 320) == 240
+    assert clamp(100, 148, 320) == 148
+    assert clamp(99999, 148, 320) == 320
+}
+
+test "node width tracks zoom inside the grid cell" {
+    assert node_width(100) == 120
+    assert node_width(50) == 60
+    assert node_width(180) == 150
+    assert node_width(0) == 60
+}
+
+test "bar width scales a 0..1000 level into the track span" {
+    assert bar_width(1000, 130) == 130
+    assert bar_width(500, 130) == 65
+    assert bar_width(0, 130) == 0
+    assert bar_width(2000, 130) == 130
 }

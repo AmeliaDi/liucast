@@ -28,12 +28,10 @@ fn plain_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     output
 }
 
-fn matrix() -> Vec<u8> {
-    let mut payload = Vec::new();
-    for value in [0x0001_0000_u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
-        payload.extend_from_slice(&value.to_be_bytes());
+fn append_words(output: &mut Vec<u8>, words: &[u32]) {
+    for word in words {
+        output.extend_from_slice(&word.to_be_bytes());
     }
-    payload
 }
 
 fn descriptor(tag: u8, payload: &[u8]) -> Vec<u8> {
@@ -47,29 +45,19 @@ fn descriptor(tag: u8, payload: &[u8]) -> Vec<u8> {
     output
 }
 
-fn video_sample_entry(kind: &[u8; 4], width: u16, height: u16, codec_box: &[u8]) -> Vec<u8> {
-    // ISO/IEC 14496-12 VisualSampleEntry: 8-byte SampleEntry header,
-    // pre_defined(2) + reserved(2) + pre_defined[3](12), width/height(4),
-    // resolutions(8), reserved(4), frame_count(2), compressorname(32),
-    // depth(2), pre_defined(-1)(2) = 78 bytes before child boxes.
-    let mut payload = vec![0; 6];
-    payload.extend_from_slice(&1_u16.to_be_bytes());
-    payload.extend_from_slice(&0_u16.to_be_bytes());
-    payload.extend_from_slice(&0_u16.to_be_bytes());
-    for _ in 0..3 {
-        payload.extend_from_slice(&0_u32.to_be_bytes());
-    }
-    payload.extend_from_slice(&width.to_be_bytes());
-    payload.extend_from_slice(&height.to_be_bytes());
-    payload.extend_from_slice(&0x0048_0000_u32.to_be_bytes());
-    payload.extend_from_slice(&0x0048_0000_u32.to_be_bytes());
-    payload.extend_from_slice(&0_u32.to_be_bytes());
-    payload.extend_from_slice(&1_u16.to_be_bytes());
-    payload.extend_from_slice(&[0; 32]);
-    payload.extend_from_slice(&0x0018_u16.to_be_bytes());
-    payload.extend_from_slice(&(-1_i16).to_be_bytes());
-    payload.extend_from_slice(codec_box);
-    plain_box(kind, &payload)
+fn video_sample_entry(
+    kind: &[u8; 4],
+    width: u32,
+    height: u32,
+    child: &[u8],
+) -> Result<Vec<u8>, ContainerError> {
+    liucast_blood::mp4_sample_entry(
+        true,
+        *kind,
+        [width, height].map(|value| value.min(u32::from(u16::MAX))),
+        child,
+    )
+    .map_err(ContainerError::Blood)
 }
 
 fn audio_sample_entry(
@@ -77,18 +65,9 @@ fn audio_sample_entry(
     sample_rate: u32,
     channels: u16,
     codec_box: &[u8],
-) -> Vec<u8> {
-    let mut payload = vec![0; 6];
-    payload.extend_from_slice(&1_u16.to_be_bytes());
-    payload.extend_from_slice(&0_u32.to_be_bytes());
-    payload.extend_from_slice(&0_u32.to_be_bytes());
-    payload.extend_from_slice(&channels.to_be_bytes());
-    payload.extend_from_slice(&16_u16.to_be_bytes());
-    payload.extend_from_slice(&0_u16.to_be_bytes());
-    payload.extend_from_slice(&0_u16.to_be_bytes());
-    payload.extend_from_slice(&(sample_rate << 16).to_be_bytes());
-    payload.extend_from_slice(codec_box);
-    plain_box(kind, &payload)
+) -> Result<Vec<u8>, ContainerError> {
+    liucast_blood::mp4_sample_entry(false, *kind, [sample_rate, u32::from(channels)], codec_box)
+        .map_err(ContainerError::Blood)
 }
 
 fn esds_box(config: &CodecConfig) -> Vec<u8> {
@@ -140,47 +119,47 @@ fn sample_entry(config: &CodecConfig) -> Result<Vec<u8>, ContainerError> {
             let video = config.video.as_ref().ok_or(ContainerError::Invalid(
                 "H.264 track needs video parameters",
             ))?;
-            Ok(video_sample_entry(
+            video_sample_entry(
                 b"avc1",
-                video.width.min(u16::MAX as u32) as u16,
-                video.height.min(u16::MAX as u32) as u16,
+                video.width,
+                video.height,
                 &plain_box(b"avcC", &config.codec_private),
-            ))
+            )
         }
         Codec::Video(VideoCodec::H265) => {
             let video = config.video.as_ref().ok_or(ContainerError::Invalid(
                 "H.265 track needs video parameters",
             ))?;
-            Ok(video_sample_entry(
+            video_sample_entry(
                 b"hvc1",
-                video.width.min(u16::MAX as u32) as u16,
-                video.height.min(u16::MAX as u32) as u16,
+                video.width,
+                video.height,
                 &plain_box(b"hvcC", &config.codec_private),
-            ))
+            )
         }
         Codec::Video(VideoCodec::Av1) => {
             let video = config
                 .video
                 .as_ref()
                 .ok_or(ContainerError::Invalid("AV1 track needs video parameters"))?;
-            Ok(video_sample_entry(
+            video_sample_entry(
                 b"av01",
-                video.width.min(u16::MAX as u32) as u16,
-                video.height.min(u16::MAX as u32) as u16,
+                video.width,
+                video.height,
                 &plain_box(b"av1C", &config.codec_private),
-            ))
+            )
         }
         Codec::Video(VideoCodec::Vp9) => {
             let video = config
                 .video
                 .as_ref()
                 .ok_or(ContainerError::Invalid("VP9 track needs video parameters"))?;
-            Ok(video_sample_entry(
+            video_sample_entry(
                 b"vp09",
-                video.width.min(u16::MAX as u32) as u16,
-                video.height.min(u16::MAX as u32) as u16,
+                video.width,
+                video.height,
                 &plain_box(b"vpcC", &config.codec_private),
-            ))
+            )
         }
         Codec::Video(VideoCodec::RawRgba) => Err(ContainerError::Unsupported(
             "fMP4 raw video sample entries are not implemented",
@@ -190,24 +169,24 @@ fn sample_entry(config: &CodecConfig) -> Result<Vec<u8>, ContainerError> {
                 .audio
                 .as_ref()
                 .ok_or(ContainerError::Invalid("AAC track needs audio parameters"))?;
-            Ok(audio_sample_entry(
+            audio_sample_entry(
                 b"mp4a",
                 audio.sample_rate,
                 audio.channels,
                 &esds_box(config),
-            ))
+            )
         }
         Codec::Audio(AudioCodec::Opus) => {
             let audio = config
                 .audio
                 .as_ref()
                 .ok_or(ContainerError::Invalid("Opus track needs audio parameters"))?;
-            Ok(audio_sample_entry(
+            audio_sample_entry(
                 b"Opus",
                 audio.sample_rate,
                 audio.channels,
                 &dops_box(config)?,
-            ))
+            )
         }
         Codec::Audio(AudioCodec::Flac) => {
             let audio = config
@@ -217,12 +196,12 @@ fn sample_entry(config: &CodecConfig) -> Result<Vec<u8>, ContainerError> {
             let mut df_la = Vec::new();
             df_la.extend_from_slice(&[0, 0, 0, 0]);
             df_la.extend_from_slice(config.codec_private.get(4..).unwrap_or(&[]));
-            Ok(audio_sample_entry(
+            audio_sample_entry(
                 b"fLaC",
                 audio.sample_rate,
                 audio.channels,
                 &plain_box(b"dfLa", &df_la),
-            ))
+            )
         }
         Codec::Audio(AudioCodec::PcmS16Le) => {
             let audio = config
@@ -230,40 +209,19 @@ fn sample_entry(config: &CodecConfig) -> Result<Vec<u8>, ContainerError> {
                 .as_ref()
                 .ok_or(ContainerError::Invalid("PCM track needs audio parameters"))?;
             let pcm = plain_box(b"pcmC", &[0, 0, 0, 0, 1, 16]);
-            Ok(audio_sample_entry(
-                b"ipcm",
-                audio.sample_rate,
-                audio.channels,
-                &pcm,
-            ))
+            audio_sample_entry(b"ipcm", audio.sample_rate, audio.channels, &pcm)
         }
     }
 }
 
 fn build_init_segment(tracks: &[Fmp4Track]) -> Result<Vec<u8>, ContainerError> {
     let mut output = Vec::new();
-    let mut ftyp = Vec::new();
-    ftyp.extend_from_slice(b"isom");
-    ftyp.extend_from_slice(&0x200_u32.to_be_bytes());
-    for brand in [b"isom", b"iso6", b"mp41"] {
-        ftyp.extend_from_slice(brand);
-    }
-    output.extend_from_slice(&plain_box(b"ftyp", &ftyp));
-
-    let mut mvhd = Vec::new();
-    mvhd.extend_from_slice(&0_u32.to_be_bytes());
-    mvhd.extend_from_slice(&0_u32.to_be_bytes());
-    mvhd.extend_from_slice(&1_000_u32.to_be_bytes());
-    mvhd.extend_from_slice(&0_u32.to_be_bytes());
-    mvhd.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
-    mvhd.extend_from_slice(&0x0100_u16.to_be_bytes());
-    mvhd.extend_from_slice(&0_u16.to_be_bytes());
-    mvhd.extend_from_slice(&0_u32.to_be_bytes());
-    mvhd.extend_from_slice(&0_u32.to_be_bytes());
-    mvhd.extend_from_slice(&matrix());
-    mvhd.extend_from_slice(&[0; 24]);
-    mvhd.extend_from_slice(&(tracks.len() as u32 + 1).to_be_bytes());
-    let mvhd = full_box(b"mvhd", 0, 0, &mvhd);
+    let next_track = u32::try_from(tracks.len())
+        .ok()
+        .and_then(|count| count.checked_add(1))
+        .ok_or(ContainerError::Invalid("fMP4 track count exceeds 32 bits"))?;
+    let (ftyp, mvhd) = liucast_blood::mp4_movie_init(next_track).map_err(ContainerError::Blood)?;
+    append_words(&mut output, &ftyp);
 
     let mut traks = Vec::new();
     let mut trex_boxes = Vec::new();
@@ -276,104 +234,43 @@ fn build_init_segment(tracks: &[Fmp4Track]) -> Result<Vec<u8>, ContainerError> {
             .as_ref()
             .map(|video| (video.width, video.height))
             .unwrap_or((0, 0));
-        let mut tkhd = Vec::new();
-        tkhd.extend_from_slice(&0_u32.to_be_bytes());
-        tkhd.extend_from_slice(&0_u32.to_be_bytes());
-        tkhd.extend_from_slice(&track.track_id.to_be_bytes());
-        tkhd.extend_from_slice(&0_u32.to_be_bytes());
-        tkhd.extend_from_slice(&0_u32.to_be_bytes());
-        tkhd.extend_from_slice(&0_u32.to_be_bytes());
-        tkhd.extend_from_slice(&0_u32.to_be_bytes());
-        tkhd.extend_from_slice(&0_u16.to_be_bytes());
-        tkhd.extend_from_slice(&0_u16.to_be_bytes());
-        tkhd.extend_from_slice(&(if is_video { 0_u16 } else { 0x0100 }).to_be_bytes());
-        tkhd.extend_from_slice(&0_u16.to_be_bytes());
-        tkhd.extend_from_slice(&matrix());
-        tkhd.extend_from_slice(&(width << 16).to_be_bytes());
-        tkhd.extend_from_slice(&(height << 16).to_be_bytes());
-        let tkhd = full_box(b"tkhd", 0, 0x000007, &tkhd);
+        let name = track.spec.name.as_bytes();
+        let entry = sample_entry(&track.spec.config)?;
+        let lengths = [name.len(), entry.len()].map(u32::try_from);
+        let [Ok(name_len), Ok(entry_len)] = lengths else {
+            return Err(ContainerError::Invalid(
+                "fMP4 track metadata exceeds 32 bits",
+            ));
+        };
+        let init = liucast_blood::mp4_track_init(
+            track.track_id,
+            [width, height],
+            track.spec.timescale,
+            track.spec.sample_duration,
+            is_video,
+            [name_len, entry_len],
+        )
+        .map_err(ContainerError::Blood)?;
 
-        let mut mdhd = Vec::new();
-        mdhd.extend_from_slice(&0_u32.to_be_bytes());
-        mdhd.extend_from_slice(&0_u32.to_be_bytes());
-        mdhd.extend_from_slice(&track.spec.timescale.max(1).to_be_bytes());
-        mdhd.extend_from_slice(&0_u32.to_be_bytes());
-        mdhd.extend_from_slice(&0x55c4_u16.to_be_bytes());
-        mdhd.extend_from_slice(&0_u16.to_be_bytes());
-        let mdhd = full_box(b"mdhd", 0, 0, &mdhd);
-
-        let mut hdlr = Vec::new();
-        hdlr.extend_from_slice(&0_u32.to_be_bytes());
-        hdlr.extend_from_slice(if is_video { b"vide" } else { b"soun" });
-        hdlr.extend_from_slice(&[0; 12]);
-        hdlr.extend_from_slice(track.spec.name.as_bytes());
-        hdlr.push(0);
-        let hdlr = full_box(b"hdlr", 0, 0, &hdlr);
-
-        let media_header = if is_video {
-            full_box(b"vmhd", 0, 1, &[0; 8])
-        } else {
-            full_box(b"smhd", 0, 0, &[0; 4])
-        };
-        let dref = full_box(b"dref", 0, 0, &{
-            let mut payload = Vec::new();
-            payload.extend_from_slice(&1_u32.to_be_bytes());
-            payload.extend_from_slice(&full_box(b"url ", 0, 1, &[]));
-            payload
-        });
-        let dinf = {
-            let mut payload = Vec::new();
-            payload.extend_from_slice(&dref);
-            plain_box(b"dinf", &payload)
-        };
-        let stbl = {
-            let mut payload = Vec::new();
-            let mut stsd = Vec::new();
-            stsd.extend_from_slice(&1_u32.to_be_bytes());
-            stsd.extend_from_slice(&sample_entry(&track.spec.config)?);
-            payload.extend_from_slice(&full_box(b"stsd", 0, 0, &stsd));
-            payload.extend_from_slice(&full_box(b"stts", 0, 0, &[0; 4]));
-            payload.extend_from_slice(&full_box(b"stsc", 0, 0, &[0; 4]));
-            let mut stsz = Vec::new();
-            stsz.extend_from_slice(&0_u32.to_be_bytes());
-            stsz.extend_from_slice(&0_u32.to_be_bytes());
-            payload.extend_from_slice(&full_box(b"stsz", 0, 0, &stsz));
-            payload.extend_from_slice(&full_box(b"stco", 0, 0, &[0; 4]));
-            plain_box(b"stbl", &payload)
-        };
-        let minf = {
-            let mut payload = Vec::new();
-            payload.extend_from_slice(&media_header);
-            payload.extend_from_slice(&dinf);
-            payload.extend_from_slice(&stbl);
-            plain_box(b"minf", &payload)
-        };
-        let mdia = {
-            let mut payload = Vec::new();
-            payload.extend_from_slice(&mdhd);
-            payload.extend_from_slice(&hdlr);
-            payload.extend_from_slice(&minf);
-            plain_box(b"mdia", &payload)
-        };
-        let trak = {
-            let mut payload = Vec::new();
-            payload.extend_from_slice(&tkhd);
-            payload.extend_from_slice(&mdia);
-            plain_box(b"trak", &payload)
-        };
-        traks.extend_from_slice(&trak);
-
-        let mut trex = Vec::new();
-        trex.extend_from_slice(&track.track_id.to_be_bytes());
-        trex.extend_from_slice(&1_u32.to_be_bytes());
-        trex.extend_from_slice(&track.spec.sample_duration.to_be_bytes());
-        trex.extend_from_slice(&0_u32.to_be_bytes());
-        trex.extend_from_slice(&0_u32.to_be_bytes());
-        trex_boxes.extend_from_slice(&full_box(b"trex", 0, 0, &trex));
+        append_words(&mut traks, &init.trak);
+        append_words(&mut traks, &init.tkhd);
+        append_words(&mut traks, &init.mdia_and_handler[..2]);
+        append_words(&mut traks, &init.mdhd);
+        append_words(&mut traks, &init.mdia_and_handler[2..]);
+        traks.extend_from_slice(name);
+        traks.push(0);
+        append_words(
+            &mut traks,
+            &init.media_prefix[..if is_video { 7 } else { 6 }],
+        );
+        append_words(&mut traks, &init.media_prefix[7..]);
+        traks.extend_from_slice(&entry);
+        append_words(&mut traks, &init.sample_suffix);
+        append_words(&mut trex_boxes, &init.trex);
     }
     let mvex = plain_box(b"mvex", &trex_boxes);
     let mut moov = Vec::new();
-    moov.extend_from_slice(&mvhd);
+    append_words(&mut moov, &mvhd);
     moov.extend_from_slice(&traks);
     moov.extend_from_slice(&mvex);
     output.extend_from_slice(&plain_box(b"moov", &moov));
@@ -678,47 +575,14 @@ pub fn parse_fmp4(data: &[u8]) -> Result<Fmp4Summary, ContainerError> {
     let mut summary = Fmp4Summary::default();
     let mut offset = 0_usize;
     let mut pending_moof: Option<(usize, u32, Vec<Fmp4SampleInfo>)> = None;
-    while offset + 8 <= data.len() {
-        let size = u32::from_be_bytes(match data[offset..offset + 4].try_into() {
-            Ok(bytes) => bytes,
-            Err(_) => unreachable!("slice length checked above"),
-        });
-        let kind: [u8; 4] = match data[offset + 4..offset + 8].try_into() {
-            Ok(bytes) => bytes,
-            Err(_) => unreachable!("slice length checked above"),
-        };
-        let (box_size, header_len) = if size == 1 {
-            if offset + 16 > data.len() {
-                summary.truncated = true;
-                break;
-            }
-            let large = u64::from_be_bytes(match data[offset + 8..offset + 16].try_into() {
-                Ok(bytes) => bytes,
-                Err(_) => unreachable!("slice length checked above"),
-            });
-            (
-                usize::try_from(large)
-                    .map_err(|_| ContainerError::Invalid("fMP4 box size exceeds address space"))?,
-                16,
-            )
-        } else if size == 0 {
-            (data.len() - offset, 8)
-        } else {
-            (size as usize, 8)
-        };
-        if box_size < header_len {
-            summary.truncated = true;
-            break;
-        }
-        let Some(end) = offset.checked_add(box_size) else {
-            summary.truncated = true;
+    while offset < data.len() {
+        let liucast_blood::Mp4Box::Complete { kind, header, size } =
+            liucast_blood::mp4_box(&data[offset..], false).map_err(ContainerError::Blood)?
+        else {
             break;
         };
-        if end > data.len() {
-            summary.truncated = true;
-            break;
-        }
-        let payload = &data[offset + header_len..end];
+        let end = offset + size;
+        let payload = &data[offset + header..end];
         match &kind {
             b"ftyp" => summary.has_ftyp = true,
             b"moov" => summary.has_moov = true,
@@ -764,9 +628,12 @@ fn parse_moof(payload: &[u8]) -> Result<(u32, Vec<Fmp4SampleInfo>), ContainerErr
         };
         match &kind {
             b"mfhd" => {
-                let mut mfhd = BoxCursor::new(body);
-                mfhd.skip(4)?;
-                sequence_number = mfhd.u32()?;
+                let liucast_blood::Mp4FragmentFields::Sequence(sequence) =
+                    fragment_fields(liucast_blood::Mp4FragmentBox::Sequence, body)?
+                else {
+                    return Err(fragment_reply_error());
+                };
+                sequence_number = sequence;
             }
             b"traf" => parse_traf(body, &mut samples)?,
             _ => {}
@@ -776,6 +643,7 @@ fn parse_moof(payload: &[u8]) -> Result<(u32, Vec<Fmp4SampleInfo>), ContainerErr
 }
 
 fn parse_traf(payload: &[u8], samples: &mut Vec<Fmp4SampleInfo>) -> Result<(), ContainerError> {
+    use liucast_blood::{Mp4FragmentBox as BoxKind, Mp4FragmentFields as Fields};
     let mut cursor = BoxCursor::new(payload);
     let mut track_id = 0_u32;
     let mut base_decode_time = 0_u64;
@@ -788,111 +656,55 @@ fn parse_traf(payload: &[u8], samples: &mut Vec<Fmp4SampleInfo>) -> Result<(), C
         };
         match &kind {
             b"tfhd" => {
-                let mut tfhd = BoxCursor::new(body);
-                tfhd.skip(1)?;
-                let flags = tfhd.u24()?;
-                track_id = tfhd.u32()?;
-                if flags & 0x000001 != 0 {
-                    tfhd.skip(8)?;
-                }
-                if flags & 0x000002 != 0 {
-                    tfhd.skip(4)?;
-                }
-                if flags & 0x000008 != 0 {
-                    default_duration = tfhd.u32()?;
-                }
-                if flags & 0x000010 != 0 {
-                    default_size = tfhd.u32()?;
-                }
-                if flags & 0x000020 != 0 {
-                    default_flags = tfhd.u32()?;
+                let Fields::Track { id, defaults } = fragment_fields(BoxKind::Track, body)? else {
+                    return Err(fragment_reply_error());
+                };
+                track_id = id;
+                for (current, replacement) in
+                    [&mut default_duration, &mut default_size, &mut default_flags]
+                        .into_iter()
+                        .zip(defaults)
+                {
+                    if let Some(value) = replacement {
+                        *current = value;
+                    }
                 }
             }
             b"tfdt" => {
-                let mut tfdt = BoxCursor::new(body);
-                let version = tfdt.u8()?;
-                tfdt.skip(3)?;
-                base_decode_time = if version == 1 {
-                    tfdt.u64()?
-                } else {
-                    u64::from(tfdt.u32()?)
+                let Fields::DecodeTime(time) = fragment_fields(BoxKind::DecodeTime, body)? else {
+                    return Err(fragment_reply_error());
                 };
+                base_decode_time = time;
             }
             b"trun" => {
-                let mut trun = BoxCursor::new(body);
-                // Low 8 bits are the signedness of `composition_offset`; the
-                // bit pattern is identical when reinterpreted as `i32`.
-                let _version = trun.u8()?;
-                let flags = trun.u24()?;
-                let count = trun.u32()? as usize;
-                if flags & 0x000001 != 0 {
-                    trun.skip(4)?;
-                }
-                let first_flags = if flags & 0x000004 != 0 {
-                    Some(trun.u32()?)
-                } else {
-                    None
+                let Fields::Run {
+                    count,
+                    fields: flags,
+                    first_flags,
+                    header,
+                } = fragment_fields(BoxKind::Run, body)?
+                else {
+                    return Err(fragment_reply_error());
                 };
-                // Every per-sample field is 4 bytes. `count` is attacker
-                // controlled, so reject impossible counts before looping:
-                // a malformed `trun` must never amplify a tiny box into
-                // millions of allocations.
-                let per_sample = 4
-                    * (usize::from(flags & 0x000100 != 0)
-                        + usize::from(flags & 0x000200 != 0)
-                        + usize::from(flags & 0x000400 != 0)
-                        + usize::from(flags & 0x000800 != 0));
-                if per_sample > 0 {
-                    if trun
-                        .remaining()
-                        .checked_div(per_sample)
-                        .is_none_or(|limit| count > limit)
-                    {
-                        return Err(ContainerError::Invalid(
-                            "trun sample count exceeds box payload",
-                        ));
-                    }
-                } else if count > 16_384 {
-                    // Defaults-only `trun` boxes consume no body bytes; bound
-                    // the implicit sample list so parsing stays O(input).
-                    return Err(ContainerError::Invalid(
-                        "trun default-only sample count exceeds limit",
-                    ));
-                }
-                let mut decode_time = base_decode_time;
-                for index in 0..count {
-                    let duration = if flags & 0x000100 != 0 {
-                        trun.u32()?
-                    } else {
-                        default_duration
-                    };
-                    let size = if flags & 0x000200 != 0 {
-                        trun.u32()?
-                    } else {
-                        default_size
-                    };
-                    let sample_flags = if flags & 0x000400 != 0 {
-                        trun.u32()?
-                    } else if index == 0 {
-                        first_flags.unwrap_or(default_flags)
-                    } else {
-                        default_flags
-                    };
-                    let composition_offset = if flags & 0x000800 != 0 {
-                        trun.u32()? as i32
-                    } else {
-                        0
-                    };
-                    samples.push(Fmp4SampleInfo {
-                        track_id,
-                        decode_time,
-                        duration,
-                        size,
-                        sample_flags,
-                        composition_offset,
-                    });
-                    decode_time = decode_time.saturating_add(u64::from(duration));
-                }
+                liucast_blood::mp4_run_samples(
+                    &body[header..],
+                    count,
+                    flags,
+                    base_decode_time,
+                    [default_duration, default_size, default_flags],
+                    first_flags,
+                    |sample| {
+                        samples.push(Fmp4SampleInfo {
+                            track_id,
+                            decode_time: sample.decode_time,
+                            duration: sample.duration,
+                            size: sample.size,
+                            sample_flags: sample.flags,
+                            composition_offset: sample.composition_offset,
+                        })
+                    },
+                )
+                .map_err(ContainerError::Blood)?;
             }
             _ => {}
         }
@@ -901,6 +713,23 @@ fn parse_traf(payload: &[u8], samples: &mut Vec<Fmp4SampleInfo>) -> Result<(), C
 }
 
 type BoxView<'a> = ([u8; 4], &'a [u8]);
+
+fn fragment_reply_error() -> ContainerError {
+    ContainerError::Blood(liucast_blood::BloodError::BloodStatus(-1))
+}
+
+fn fragment_fields(
+    kind: liucast_blood::Mp4FragmentBox,
+    body: &[u8],
+) -> Result<liucast_blood::Mp4FragmentFields, ContainerError> {
+    use liucast_blood::BloodError::BloodStatus;
+    liucast_blood::mp4_fragment_fields(kind, body).map_err(|error| match error {
+        BloodStatus(30) => ContainerError::Invalid("truncated fMP4 box field"),
+        BloodStatus(31) => ContainerError::Invalid("trun sample count exceeds box payload"),
+        BloodStatus(32) => ContainerError::Invalid("trun default-only sample count exceeds limit"),
+        other => ContainerError::Blood(other),
+    })
+}
 
 struct BoxCursor<'a> {
     data: &'a [u8],
@@ -927,48 +756,21 @@ impl<'a> BoxCursor<'a> {
         Ok(slice)
     }
 
-    fn skip(&mut self, count: usize) -> Result<(), ContainerError> {
-        self.take(count).map(|_| ())
-    }
-
-    fn u8(&mut self) -> Result<u8, ContainerError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u24(&mut self) -> Result<u32, ContainerError> {
-        let bytes = self.take(3)?;
-        Ok((u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]))
-    }
-
-    fn u32(&mut self) -> Result<u32, ContainerError> {
-        let bytes = self.take(4)?;
-        Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    fn u64(&mut self) -> Result<u64, ContainerError> {
-        let bytes = self.take(8)?;
-        Ok(u64::from_be_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
-    }
-
     fn next_box(&mut self) -> Result<Option<BoxView<'a>>, ContainerError> {
         if self.remaining() == 0 {
             return Ok(None);
         }
-        if self.remaining() < 8 {
-            return Err(ContainerError::Invalid("truncated fMP4 box header"));
+        use liucast_blood::Mp4Box;
+        match liucast_blood::mp4_box(&self.data[self.position..], true)
+            .map_err(ContainerError::Blood)?
+        {
+            Mp4Box::Complete { kind, header, size } => {
+                Ok(Some((kind, &self.take(size)?[header..])))
+            }
+            Mp4Box::ShortHeader => Err(ContainerError::Invalid("truncated fMP4 box header")),
+            Mp4Box::InvalidSize => Err(ContainerError::Invalid("invalid fMP4 box size")),
+            Mp4Box::ShortBody => Err(ContainerError::Invalid("truncated fMP4 box field")),
         }
-        let size = self.u32()? as usize;
-        let kind: [u8; 4] = match self.take(4)?.try_into() {
-            Ok(bytes) => bytes,
-            Err(_) => unreachable!("slice length checked above"),
-        };
-        let payload_len = size
-            .checked_sub(8)
-            .ok_or(ContainerError::Invalid("invalid fMP4 box size"))?;
-        let body = self.take(payload_len)?;
-        Ok(Some((kind, body)))
     }
 }
 
@@ -976,6 +778,225 @@ impl<'a> BoxCursor<'a> {
 mod tests {
     use super::*;
     use liucast_codec::{AudioParameters, FrameRate, VideoParameters};
+
+    #[test]
+    fn sample_entry_prefixes_match_the_original_bytes() {
+        let child = b"\0\0\0\x08test";
+        let mut video = vec![0; 86];
+        video[..8].copy_from_slice(b"\0\0\0\x5eavc1");
+        video[14..16].copy_from_slice(&1_u16.to_be_bytes());
+        video[32..44].copy_from_slice(b"\xff\xff\0\x24\0\x48\0\0\0\x48\0\0");
+        video[48..50].copy_from_slice(&1_u16.to_be_bytes());
+        video[82..86].copy_from_slice(b"\0\x18\xff\xff");
+        video.extend_from_slice(child);
+        assert_eq!(
+            video_sample_entry(b"avc1", 70_000, 36, child).unwrap(),
+            video
+        );
+
+        let mut audio = vec![0; 36];
+        audio[..8].copy_from_slice(b"\0\0\0\x2cmp4a");
+        audio[14..16].copy_from_slice(&1_u16.to_be_bytes());
+        audio[24..28].copy_from_slice(b"\0\x02\0\x10");
+        audio[32..36].copy_from_slice(&(96_000_u32 << 16).to_be_bytes());
+        audio.extend_from_slice(child);
+        assert_eq!(
+            audio_sample_entry(b"mp4a", 96_000, 2, child).unwrap(),
+            audio
+        );
+    }
+
+    #[test]
+    fn init_track_shell_preserves_handler_names_and_sample_entries() {
+        for config in [
+            CodecConfig::video(VideoParameters::new(
+                VideoCodec::H264,
+                64,
+                36,
+                FrameRate::fps(30),
+            ))
+            .unwrap(),
+            CodecConfig::audio(AudioParameters::new(AudioCodec::AacLc, 48_000, 2)).unwrap(),
+        ] {
+            let video = config.codec.is_video();
+            let entry = sample_entry(&config).unwrap();
+            let track = Fmp4Track::new(TrackSpec::new(9, config).named("Cámara")).unwrap();
+            let init = build_init_segment(&[track]).unwrap();
+            let mut movie = BoxCursor::new(&init);
+            movie.next_box().unwrap().unwrap();
+            let (_, moov) = movie.next_box().unwrap().unwrap();
+            let mut moov = BoxCursor::new(moov);
+            moov.next_box().unwrap().unwrap();
+            let (_, trak) = moov.next_box().unwrap().unwrap();
+            let mut trak = BoxCursor::new(trak);
+            trak.next_box().unwrap().unwrap();
+            let (_, mdia) = trak.next_box().unwrap().unwrap();
+            assert!(trak.next_box().unwrap().is_none());
+            let mut mdia = BoxCursor::new(mdia);
+            mdia.next_box().unwrap().unwrap();
+            let (kind, handler) = mdia.next_box().unwrap().unwrap();
+            assert_eq!(&kind, b"hdlr");
+            assert_eq!(&handler[8..12], if video { b"vide" } else { b"soun" });
+            assert_eq!(&handler[24..], "Cámara\0".as_bytes());
+            let (_, minf) = mdia.next_box().unwrap().unwrap();
+            let mut minf = BoxCursor::new(minf);
+            let (kind, media) = minf.next_box().unwrap().unwrap();
+            assert_eq!(&kind, if video { b"vmhd" } else { b"smhd" });
+            assert_eq!(media.len(), if video { 12 } else { 8 });
+            assert_eq!(&minf.next_box().unwrap().unwrap().0, b"dinf");
+            let (_, stbl) = minf.next_box().unwrap().unwrap();
+            let mut stbl = BoxCursor::new(stbl);
+            let (kind, stsd) = stbl.next_box().unwrap().unwrap();
+            assert_eq!(&kind, b"stsd");
+            assert_eq!(&stsd[8..], entry);
+            for kind in [b"stts", b"stsc", b"stsz", b"stco"] {
+                assert_eq!(&stbl.next_box().unwrap().unwrap().0, kind);
+            }
+            assert!(stbl.next_box().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn fixed_init_boxes_match_the_original_wire_layout() {
+        let config = CodecConfig::video(VideoParameters::new(
+            VideoCodec::H264,
+            64,
+            36,
+            FrameRate::fps(30),
+        ))
+        .unwrap();
+        let track = Fmp4Track::new(TrackSpec::new(9, config)).unwrap();
+        let duration = track.spec.sample_duration;
+        let timescale = track.spec.timescale;
+        let init = build_init_segment(&[track]).unwrap();
+        assert_eq!(&init[..28], b"\0\0\0\x1cftypisom\0\0\x02\0isomiso6mp41");
+        let words = |offset, expected: &[u32]| {
+            let mut bytes = Vec::new();
+            append_words(&mut bytes, expected);
+            assert_eq!(&init[offset..offset + bytes.len()], bytes);
+        };
+        words(
+            36,
+            &[
+                108, 0x6d766864, 0, 0, 0, 1000, 0, 65536, 0x01000000, 0, 0, 65536, 0, 0, 0, 65536,
+                0, 0, 0, 0x40000000, 0, 0, 0, 0, 0, 0, 2,
+            ],
+        );
+        words(
+            152,
+            &[
+                92,
+                0x746b6864,
+                7,
+                0,
+                0,
+                9,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                65536,
+                0,
+                0,
+                0,
+                65536,
+                0,
+                0,
+                0,
+                0x40000000,
+                64 << 16,
+                36 << 16,
+            ],
+        );
+        words(252, &[32, 0x6d646864, 0, 0, 0, timescale, 0, 0x55c40000]);
+        words(init.len() - 32, &[32, 0x74726578, 0, 9, 1, duration, 0, 0]);
+    }
+
+    #[test]
+    fn fragment_run_keeps_decode_time_and_flag_precedence_across_batches() {
+        let mut body = 65_u32.to_be_bytes().to_vec();
+        body.extend_from_slice(&12_u32.to_be_bytes());
+        for _ in 0..65 {
+            body.extend_from_slice(&3_u32.to_be_bytes());
+            body.extend_from_slice(&(-4_i32).to_be_bytes());
+        }
+        body.push(0xff); // Unused bytes after the declared samples are ignored.
+        let mut samples = Vec::new();
+        parse_traf(&full_box(b"trun", 1, 0x904, &body), &mut samples).unwrap();
+        assert_eq!(samples.len(), 65);
+        assert_eq!(samples[0].sample_flags, 12);
+        assert_eq!(samples[64].sample_flags, 0);
+        assert_eq!(samples[64].decode_time, 192);
+        assert_eq!(samples[64].composition_offset, -4);
+    }
+
+    #[test]
+    fn fragment_defaults_and_first_flags_survive_optional_prefix_fields() {
+        let mut track = Vec::new();
+        track.extend_from_slice(&7_u32.to_be_bytes());
+        track.extend_from_slice(&123_u64.to_be_bytes());
+        for word in [2_u32, 4, 0, 9] {
+            track.extend_from_slice(&word.to_be_bytes());
+        }
+        let mut traf = full_box(b"tfhd", 0, 0x3b, &track);
+        traf.extend_from_slice(&full_box(b"tfdt", 1, 0, &(u64::MAX - 1).to_be_bytes()));
+        traf.extend_from_slice(&full_box(
+            b"trun",
+            0,
+            5,
+            &[0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 11],
+        ));
+        let mut samples = Vec::new();
+        parse_traf(&traf, &mut samples).unwrap();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(
+            (
+                samples[0].track_id,
+                samples[0].duration,
+                samples[0].size,
+                samples[0].sample_flags
+            ),
+            (7, 4, 0, 11)
+        );
+        assert_eq!(
+            (
+                samples[0].decode_time,
+                samples[1].decode_time,
+                samples[1].sample_flags
+            ),
+            (u64::MAX - 1, u64::MAX, 9)
+        );
+        assert!(matches!(
+            parse_traf(
+                &full_box(b"trun", 0, 0, &16_385_u32.to_be_bytes()),
+                &mut Vec::new()
+            ),
+            Err(ContainerError::Invalid(
+                "trun default-only sample count exceeds limit"
+            ))
+        ));
+    }
+
+    #[test]
+    fn outer_extended_and_open_ended_boxes_do_not_relax_nested_validation() {
+        let mut bytes = b"\x00\x00\x00\x01ftyp".to_vec();
+        bytes.extend_from_slice(&16_u64.to_be_bytes());
+        bytes.extend_from_slice(b"\x00\x00\x00\x00moov");
+        let summary = parse_fmp4(&bytes).unwrap();
+        assert!(summary.has_ftyp && summary.has_moov && !summary.truncated);
+        let summary = parse_fmp4(&bytes[..15]).unwrap();
+        assert!(summary.truncated && !summary.has_ftyp);
+        assert!(matches!(
+            parse_fmp4(b"\x00\x00\x00\x10moof\x00\x00\x00\x00traf"),
+            Err(ContainerError::Invalid("invalid fMP4 box size"))
+        ));
+        assert!(matches!(
+            parse_fmp4(b"\x00\x00\x00\x10moof\x00\x00\x00\x09traf"),
+            Err(ContainerError::Invalid("truncated fMP4 box field"))
+        ));
+    }
 
     #[test]
     fn writes_init_segment_and_fragments_for_all_codec_families() {

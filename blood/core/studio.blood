@@ -1,7 +1,205 @@
 namespace liucast_studio
 
+// Studio Lite v5: physical size, requested scale, logical panel preferences.
+pub fn lite(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 7 || output.len() != 11 { return 1 }
+    if input[0] != 5 || input[1] == 0 || input[2] == 0 { return 2 }
+    let width = clamp(input[1], 960, 3840)
+    let height = clamp(input[2], 540, 2160)
+    let scale_width = clamp(input[3], 100, clamp(width * 100 / 960, 100, 150))
+    let scale = clamp(scale_width, 100, clamp(height * 100 / 540, 100, 150))
+    let w = (width * 100 + scale - 1) / scale
+    let h = (height * 100 + scale - 1) / scale
+    let left = clamp(input[4], 120, w / 4)
+    let right = clamp(input[5], 140, w / 3)
+    let monitors = clamp(input[6], 100, h / 2)
+    output[0] = 5
+    output[1] = width
+    output[2] = height
+    output[3] = scale
+    output[4] = w
+    output[5] = h
+    output[6] = left
+    output[7] = right
+    output[8] = monitors
+    output[9] = w - left - right - 8
+    output[10] = h - 103 - monitors
+    0
+}
+
+test "studio lite respects the smaller DPI axis and logical canvas bounds" {
+    let output = Vec.filled<u32>(11, 0)
+    let input: [u32] = [5, 1440, 675, 150, 180, 220, 160]
+    assert lite(input, mut output) == 0
+    assert output[3] == 125 && output[4] == 1152 && output[5] == 540
+    assert output[9] == 744 && output[10] == 277
+    let small: [u32] = [5, 640, 480, 150, 0, 9999, 9999]
+    assert lite(small, mut output) == 0
+    assert output[1] == 960 && output[2] == 540 && output[3] == 100
+    assert output[6] == 120 && output[7] == 320 && output[8] == 270
+    let invalid: [u32] = [5, 0, 480, 150, 180, 220, 160]
+    assert lite(invalid, mut output) == 2 && output[1] == 960
+}
+
+// Studio Lite v6: sampled luminance only, never frame buffers.
+pub fn luma_scope(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 2 || input.len() > 257 || input[0] != 6 || output.len() != 17 { return 2 }
+    for i in 1..input.len() {
+        if input[i] > 255 { return 2 }
+    }
+    for i in 1..17u64 { output[i] = 0 }
+    for i in 1..input.len() {
+        let bin = 1 + input[i].to_u64() / 16
+        output[bin] = output[bin] + 1
+    }
+    output[0] = 6
+    0
+}
+
+test "studio scope bins luminance and rejects invalid samples atomically" {
+    let output = Vec.filled<u32>(17, 99)
+    let input: [u32] = [6, 0, 15, 16, 255]
+    assert luma_scope(input, mut output) == 0
+    assert output[1] == 2 && output[2] == 1 && output[3] == 0 && output[16] == 1
+    let invalid: [u32] = [6, 255, 256]
+    assert luma_scope(invalid, mut output) == 2 && output[1] == 2 && output[16] == 1
+}
+
+// Studio Lite v7: viewport size, source size, then fitted geometry and safe insets.
+pub fn monitor_fit(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 5 || output.len() != 9 || input[0] != 7 { return 2 }
+    let w = input[1].to_u64()
+    let h = input[2].to_u64()
+    let sw = input[3].to_u64()
+    let sh = input[4].to_u64()
+    if w == 0 || h == 0 || sw == 0 || sh == 0 { return 2 }
+    let width_limited = w * sh <= h * sw
+    let fw = if width_limited { w } else { h * sw / sh }
+    let fh = if width_limited { w * sh / sw } else { h }
+    let fitted_w = if fw == 0 { 1 } else { fw }
+    let fitted_h = if fh == 0 { 1 } else { fh }
+    output[0] = 7
+    output[1] = ((w - fitted_w) / 2).to_u32()
+    output[2] = ((h - fitted_h) / 2).to_u32()
+    output[3] = fitted_w.to_u32()
+    output[4] = fitted_h.to_u32()
+    output[5] = (fitted_w / 20).to_u32()
+    output[6] = (fitted_h / 20).to_u32()
+    output[7] = (fitted_w / 10).to_u32()
+    output[8] = (fitted_h / 10).to_u32()
+    0
+}
+
+test "studio monitor fits both orientations and retains a pixel at extreme ratios" {
+    let out = Vec.filled<u32>(9, 0)
+    assert monitor_fit([7, 200, 100, 1920, 1080], mut out) == 0
+    assert out[1] == 11 && out[2] == 0 && out[3] == 177 && out[4] == 100
+    assert out[5] == 8 && out[6] == 5 && out[7] == 17 && out[8] == 10
+    assert monitor_fit([7, 200, 100, 1, 4294967295], mut out) == 0
+    assert out[1] == 99 && out[3] == 1 && out[4] == 100
+    assert monitor_fit([7, 200, 100, 4294967295, 1], mut out) == 0
+    assert out[2] == 49 && out[3] == 200 && out[4] == 1
+    assert monitor_fit([7, 200, 100, 0, 1], mut out) == 2 && out[4] == 1
+}
+
+// Studio Lite v8: zoom, signed wheel steps, cursor offsets and current pan.
+pub fn graph_zoom(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 7 || output.len() != 4 || input[0] != 8 || input[1] < 25 || input[1] > 200 { return 2 }
+    let previous = input[1].to_i64()
+    let proposed = previous + 10 * input[2].to_i32().to_i64()
+    let zoom = if proposed < 25 { 25 } else if proposed > 200 { 200 } else { proposed }
+    let denominator = previous * zoom
+    for axis in 0..2u64 {
+        let offset = input[3 + axis].to_i32().to_i64()
+        let numerator = offset * 100 * (zoom - previous)
+        let pan = input[5 + axis].to_i32().to_i64() + round_ratio(numerator, denominator)
+        output[2 + axis] = signed_word(pan)
+    }
+    output[0] = 8
+    output[1] = zoom.to_u32()
+    0
+}
+
+test "graph zoom rounds both signs and clamps extreme wheel steps" {
+    let out = Vec.filled<u32>(4, 0)
+    assert graph_zoom([8, 100, 10, 1, 4294967295, 0, 0], mut out) == 0
+    assert out[1] == 200 && out[2] == 1 && out[3] == 4294967295
+    assert graph_zoom([8, 100, 2147483648, 0, 0, 7, 4294967293], mut out) == 0
+    assert out[1] == 25 && out[2] == 7 && out[3] == 4294967293
+    assert graph_zoom([8, 25, 2147483648, 100, 200, 7, 4294967293], mut out) == 0
+    assert out[1] == 25 && out[2] == 7 && out[3] == 4294967293
+}
+
+priv fn round_ratio(numerator: i64, denominator: i64) -> i64 {
+    let half = denominator / 2
+    (numerator + (if numerator < 0 { -half } else { half })) / denominator
+}
+
+priv fn signed_word(value: i64) -> u32 {
+    let bounded = if value < -2147483648 { -2147483648 } else if value > 2147483647 { 2147483647 } else { value }
+    bounded.to_i32().to_u32()
+}
+
+// Studio Lite v9: point, drag delta, or viewport pan from logical pointer coordinates.
+pub fn graph_pointer(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 9 || output.len() != 3 || input[0] != 9 || input[1] > 2 || input[2] < 25 || input[2] > 200 { return 2 }
+    let mode = input[1]
+    let zoom = input[2].to_i64()
+    for axis in 0..2u64 {
+        let offset = input[3 + axis].to_i32().to_i64() - input[5 + axis].to_i32().to_i64()
+        let pan = input[7 + axis].to_i32().to_i64()
+        let delta = 100 * offset
+        let result = if mode == 0 { round_ratio(delta + pan * zoom, zoom) }
+            else if mode == 1 { round_ratio(delta, zoom) }
+            else { pan - round_ratio(delta, zoom) }
+        output[1 + axis] = signed_word(result)
+    }
+    output[0] = 9
+    0
+}
+
+test "graph pointer applies the three transforms before saturating coordinates" {
+    let out = Vec.filled<u32>(3, 0)
+    assert graph_pointer([9, 0, 200, 11, 20, 10, 21, 4294967295, 1], mut out) == 0
+    assert out[1] == 4294967295 && out[2] == 1
+    assert graph_pointer([9, 1, 200, 11, 20, 10, 21, 0, 0], mut out) == 0
+    assert out[1] == 1 && out[2] == 4294967295
+    assert graph_pointer([9, 2, 200, 11, 20, 10, 21, 4294967295, 1], mut out) == 0
+    assert out[1] == 4294967294 && out[2] == 2
+    assert graph_pointer([9, 1, 25, 2147483647, 2147483648, 2147483648, 2147483647, 0, 0], mut out) == 0
+    assert out[1] == 2147483647 && out[2] == 2147483648
+}
+
+// Studio Lite v10: divider axis, logical window extent, and pointer coordinate.
+pub fn panel_resize(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 4 || output.len() != 2 || input[0] != 10 || input[1] > 2 { return 2 }
+    let axis = input[1]
+    let extent = input[2]
+    let cursor = input[3]
+    if cursor >= extent { return 2 }
+    let minimum: u32 = if axis == 0 { 120 } else if axis == 1 { 140 } else { 100 }
+    let limit = if axis == 0 { clamp(extent / 4, minimum, 320) }
+        else if axis == 1 { clamp(extent / 3, minimum, 360) }
+        else { clamp(extent / 2, minimum, 280) }
+    let requested = if axis == 0 { cursor } else if axis == 1 { extent - cursor }
+        else if cursor > 42 { cursor - 42 } else { 0 }
+    output[0] = 10
+    output[1] = clamp(requested, minimum, limit)
+    0
+}
+
+test "studio splitters follow the pointer and respect their logical limits" {
+    let out = Vec.filled<u32>(2, 0)
+    assert panel_resize([10, 0, 960, 320], mut out) == 0 && out[1] == 240
+    assert panel_resize([10, 1, 960, 730], mut out) == 0 && out[1] == 230
+    assert panel_resize([10, 2, 540, 245], mut out) == 0 && out[1] == 203
+    assert panel_resize([10, 2, 540, 12], mut out) == 0 && out[1] == 100
+    assert panel_resize([10, 0, 320, 150], mut out) == 0 && out[1] == 120
+    assert panel_resize([10, 0, 320, 320], mut out) == 2 && out[1] == 120
+}
+
 priv fn clamp(value: u32, low: u32, high: u32) -> u32 {
-    if value < low { low } else if value > high { high } else { value }
+    liucast_core.clamp(value, low, high)
 }
 
 // Versioned command: version, window width/height, left/right/monitor sizes.

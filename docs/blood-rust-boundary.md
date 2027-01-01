@@ -19,9 +19,14 @@ debe obligar a reescribir el dominio.
    resultado.
 5. Los hilos que llamen a Blood se registran con `blood_thread_enter` y se dan de
    baja con `blood_thread_leave`.
-6. No se envían secretos, tokens, frames de vídeo ni buffers de audio.
+6. No se envían secretos ni tokens a Blood. Las ABI de UI y planificación
+   tampoco reciben frames de vídeo ni buffers de audio. Los kernels de
+   widgets son una excepción explícita: procesan regiones RGBA y máscaras
+   acotadas, con buffers propiedad de Rust.
 7. Los comandos y eventos de negocio llevarán versión de ABI y de esquema.
-8. Blood no se ejecuta en los hilos de captura, codificación, audio ni red.
+8. Las llamadas al motor se documentan por ruta: por ejemplo, el worker de
+   vídeo usa Blood para pacing y composición de widgets. Rust conserva la
+   captura, la codificación, los sockets y el transporte TLS.
 
 ## Paquetes Blood
 
@@ -31,6 +36,9 @@ debe obligar a reescribir el dominio.
   `liucast_blood_probe_pure`), usada para la DLL `cdylib`.
 - `blood/core`: reglas puras de layout y presentación con pruebas y lint;
   ambas sondas comparten su geometría mediante una dependencia interna.
+- `blood/engine`: DAG, pacing, políticas de replay y widgets, y tratamiento
+  de cabeceras EBML e ISO BMFF. Véanse el [DAG](phase1-dag-obs.md) y los
+  [widgets nativos](phase3-native-widgets.md).
 - `blood/workspace.blood`: raíz común y versión de toolchain 0.0.23.
 
 ### Geometría del estudio, ABI v1
@@ -41,12 +49,86 @@ debe obligar a reescribir el dominio.
 1 para tamaños incorrectos y 2 para versión o dimensiones inválidas; valida
 antes de escribir. Los buffers pertenecen a Rust y sólo duran la llamada.
 `studio_geometry` registra el hilo, comprueba traps y valida la respuesta.
-El renderer usa estas reglas reales; si Blood no está disponible, muestra y
-registra explícitamente el fallback Rust. No se trasladan frames ni audio.
+Este mensaje mantiene compatibilidad de ABI; no alimenta Studio Lite.
 
-### Diseño independiente: mensajes v2/v3/v4 sobre la misma exportación
+### Studio Lite: mensaje v5 sobre la misma exportación
 
-La UI nueva usa `blood/core/design.blood`, sin reutilizar el layout legacy.
+Entrada `[5, ancho_físico, alto_físico, escala_pct, izquierda, derecha, monitores]`.
+Respuesta `[5, ancho_físico, alto_físico, escala_efectiva_pct, ancho_lógico,
+alto_lógico, izquierda, derecha, monitores, ancho_grafo, alto_grafo]`, todo
+en `u32`. Blood limita dimensiones, escala y paneles; Rust valida la respuesta
+antes de rasterizar. No hay fallback de geometría: se requiere una biblioteca
+Blood que admita v5. No cruzan píxeles ni audio.
+
+Ambas interfaces headless, incluido el fallback al no poder abrir una ventana,
+usan un controlador offline: no sondean dispositivos de captura ni codificación.
+La captura sintética sigue disponible como capacidad; las fuentes físicas se
+marcan como contrato sin detectar. Las capacidades declaradas de transporte
+no representan sesiones abiertas.
+
+Studio Lite v6 recibe `[6, luminancia...]` (de 1 a 256 muestras de 8 bits)
+y devuelve `[6, frecuencia[16]]`. Rust toma las muestras del snapshot de
+PROGRAM y valida que las frecuencias sumen el número de muestras. No cruza
+el frame ni se añade trabajo a los hilos de captura o transmisión.
+
+Studio Lite v7 recibe `[7, ancho_panel, alto_panel, ancho_fuente, alto_fuente]`
+y devuelve `[7, x, y, ancho, alto, acción_dx, acción_dy, título_dx, título_dy]`.
+Blood centra la imagen con aritmética entera, conserva al menos un píxel por
+eje y calcula los márgenes del 5 % y 10 %. Rust valida y dibuja; solo cruzan
+dimensiones y coordenadas.
+
+Studio Lite v8 recibe `[8, zoom, pasos, cursor_x, cursor_y, pan_x, pan_y]`
+y devuelve `[8, zoom, pan_x, pan_y]`. Los pasos y coordenadas son enteros
+con signo codificados como palabras de 32 bits; el cursor es relativo al
+panel. Blood limita el zoom a 25–200 % y ajusta el paneo con redondeo al
+entero más próximo (empates alejándose de cero). Rust agrupa los eventos
+y conserva el estado anterior si falla el cálculo.
+
+Studio Lite v9 recibe `[9, modo, zoom, x, y, origen_x, origen_y, pan_x, pan_y]`
+y devuelve `[9, x, y]`. Los modos 0, 1 y 2 calculan respectivamente el
+punto de selección, el desplazamiento de arrastre y el paneo resultante.
+Comparte el redondeo de v8 y satura las coordenadas a `i32`. Rust conserva
+el estado del gesto y no publica el evento si falla Blood.
+
+Studio Lite v10 recibe `[10, divisor, extensión, cursor]` en coordenadas
+lógicas y devuelve `[10, tamaño]`. Blood aplica los límites de la bandeja
+izquierda, el inspector derecho o los monitores. Rust solo reemplaza el
+tamaño del divisor activo. Ya no se calculan límites para la UI retirada.
+
+El motor v25 inspecciona hasta 16 bytes de cabecera fMP4 y recibe el
+tamaño restante del contenedor. Blood valida el alcance de cada caja;
+Rust conserva sus datos. Se mantienen las cajas externas de longitud
+extendida o hasta EOF, la recuperación de fragmentos previos ante una
+cola truncada y el rechazo estricto de cajas internas inválidas.
+
+El motor v26 interpreta los prefijos `mfhd`, `tfhd`, `tfdt` y `trun`
+(hasta 32 bytes por caja). Blood valida la cuenta de muestras antes de
+recorrerlas; Rust comprueba los límites de la respuesta y conserva las
+tablas de muestras y los datos multimedia.
+
+El motor v27 descodifica las filas de `trun` en lotes de hasta 64 muestras.
+Blood aplica valores por defecto y banderas de primera muestra, conserva
+el desplazamiento de composición con signo y arrastra el tiempo de
+decodificación saturado al siguiente lote. Solo cruzan filas de metadatos;
+los datos de `mdat` quedan en Rust.
+
+El motor v28 genera las cajas fijas `ftyp`, `mvhd`, `tkhd`, `mdhd` y
+`trex` al abrir el muxer fMP4. Rust serializa las palabras en big-endian
+y conserva los nombres, la configuración privada de códecs y la escritura.
+El motor v29 también calcula los tamaños de las cajas anidadas de cada pista a
+partir de las longitudes del nombre y de la entrada de muestra. Rust
+inserta ambos datos en los puntos de unión, sin pasarlos a Blood.
+
+El motor v30 genera el prefijo ISO BMFF de la entrada de muestra de audio
+o vídeo y valida su tamaño de 32 bits. Solo recibe tipo, dimensiones o
+frecuencia y canales, y longitud de la caja hija; Rust conserva sus bytes
+y la política de rechazo de vídeo RAW.
+No se añade ninguna llamada Blood al camino de escritura por frame.
+
+### Maqueta funcional independiente: mensajes v2/v3/v4 sobre la misma exportación
+
+La maqueta `--blood-design` usa `blood/core/design.blood`, sin reutilizar el
+layout legado. No representa el rediseño visual definitivo.
 Se mantiene la exportación `liucast_blood_studio_layout_v1` para no cambiar
 los símbolos de la DLL. La versión del **mensaje** identifica cada ruta:
 
@@ -234,6 +316,11 @@ entrada de transporte Linux; la geometría compartida de `blood/core` ya forma
 parte de la ABI de negocio v1 en Linux y Windows.
 
 ## Evolución prevista
+
+El [núcleo DAG de Fase 1](phase1-dag-obs.md#núcleo-y-contrato) usa una
+exportación independiente: `liucast_blood_dag_order_v1`. Solo transporta
+topología y clases de puerto; el mensaje v31 entrega también el puerto seco
+autorizado por paso. La compilación no se llama desde los hilos de medios.
 
 La ABI de negocio tendrá operaciones equivalentes a:
 

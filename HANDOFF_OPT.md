@@ -1,3 +1,11 @@
+## Estado vigente (2027-01-01)
+
+Usar [PROGRESO.md](PROGRESO.md#estado-actual-y-siguientes-pasos) como punto de
+partida. El shell operativo es Studio Lite; `--blood-design` es una maqueta
+funcional separada. El **rediseño definitivo** queda pendiente: desde cero,
+sin pixel art, tipografía pixelada ni estética retro. Los datos, rutas y
+mediciones de las secciones siguientes corresponden a fases históricas.
+
 ## 1. Árbol de módulos y estado funcional
 
 ```text

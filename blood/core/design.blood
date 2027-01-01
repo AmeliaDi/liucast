@@ -1,7 +1,15 @@
 namespace liucast_design
 
+// ABI robustness: the Rust rasterizer rejects any non-ASCII design label, so a
+// single accent or emoji in a scene/node name would blank the entire studio.
+// Every live label byte is funnelled through this so names always render, with
+// unknown glyphs shown as '?' instead of taking down the frame.
+pub fn glyph(code: u32) -> u32 {
+    if code >= 32 && code <= 126 { code } else { 63 }
+}
+
 priv fn bound(v: u32, low: u32, high: u32) -> u32 {
-    if v < low { low } else if v > high { high } else { v }
+    liucast_core.clamp(v, low, high)
 }
 
 // Commands are eight words followed by ASCII text; kind 4 blocks background input.
@@ -31,7 +39,7 @@ priv fn control(mut out: Vec<u32>, x: u32, y: u32, w: u32, value: str, hit: u32,
 priv fn live_text(mut out: Vec<u32>, input: [u32], start: u32, x: u32, y: u32, w: u32, color: u32) {
     out.push(2); out.push(x); out.push(y); out.push(w); out.push(9)
     out.push(color); out.push(0); out.push(input[start])
-    for i in 0..input[start] { out.push(input[start + 1 + i]) }
+    for i in 0..input[start] { out.push(glyph(input[start + 1 + i])) }
 }
 
 priv fn live_control(mut out: Vec<u32>, input: [u32], start: u32, x: u32, y: u32, w: u32, hit: u32, color: u32) {
@@ -150,6 +158,10 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
             let e = cursor + 1 + i * 5
             if input[e] >= input[17] || input[e + 2] >= input[17] || input[e + 1] >= 8 || input[e + 3] >= 8 || input[e + 4] < 1 || input[e + 4] > 4 { return 1 }
         }
+        // Graph invariants enforced in Blood: no self loops, duplicate wires,
+        // doubly driven inputs or kind-mismatched edges. Cycles stay a Rust
+        // concern because the payload cannot separate feedback from forward.
+        if liucast_graph.validate(input, 25, edge_start) != 0 { return 1 }
     }
     let width = input[1]
     let height = input[2]
@@ -257,7 +269,7 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     for line in 0..((bottom - graph_y - 16) / 24) {
         box(mut out, gx + 4, graph_y + line * 24, gw - 8, 1, 0x162538, 0)
     }
-    let nw = bound(120 * state[5] / 100, 60, 150)
+    let nw = liucast_core.node_width(state[5])
     let nh: u32 = if live { 96 } else { 64 }
     if live {
         for i in 0..input[edge_start] {
@@ -339,8 +351,8 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
         control(mut out, 320, bottom + 28, 60, if input[22] != 0 { "MUTE" } else { "MAST" }, 81, ink)
         control(mut out, 384, bottom + 28, 28, "-", 85, ink)
         control(mut out, 416, bottom + 28, 28, "+", 86, ink)
-        box(mut out, 20, bottom + 56, bound(input[23], 0, 1000) * 130 / 1000, 6, cyan, 0)
-        box(mut out, 320, bottom + 56, bound(input[24], 0, 1000) * 130 / 1000, 6, cyan, 0)
+        box(mut out, 20, bottom + 56, liucast_core.bar_width(input[23], 130), 6, cyan, 0)
+        box(mut out, 320, bottom + 56, liucast_core.bar_width(input[24], 130), 6, cyan, 0)
     }
     control(mut out, width - 264, bottom + 16, 116, if live && input[16] & 1 != 0 { "DETENER / REC" } else if live && input[16] & 32 != 0 { "GRABAR" } else { "GRABAR [--]" }, if live && input[16] & 33 == 0 { 0 } else { 3 }, magenta)
     control(mut out, width - 140, bottom + 16, 116, "EMITIR [--]", 4, cyan)
@@ -439,4 +451,50 @@ test "LUT editor rejects truncated v4 labels without writes" {
     assert render(input, mut output) == 0 && output[0] == 2
     output[0] = 99; input[49] = 512
     assert render(input, mut output) == 1 && output[0] == 99
+}
+
+// Two-node live v3 payload: 37 header/word slots, ten empty labels (37..46),
+// one edge count word at 47 and a five-word edge at 48..52.
+priv fn graph_case(out_of: u32, in_of: u32, edge: [u32]) -> Vec<u32> {
+    let input = Vec.filled<u32>(53, 0)
+    input[0] = 3; input[1] = 1280; input[2] = 720
+    input[17] = 2
+    input[26] = out_of
+    input[27] = in_of
+    input[47] = 1
+    for i in 0..5 { input[48 + i] = edge[i] }
+    input
+}
+
+test "live render enforces graph rules through the wired export" {
+    let output = Vec.filled<u32>(8192, 0)
+    // A well-formed video wire renders successfully.
+    assert render(graph_case(1, 1, [0, 0, 1, 0, 1]), mut output) == 0
+    // A self loop never reaches the rasterizer.
+    assert render(graph_case(1, 1, [0, 0, 0, 0, 1]), mut output) == 1
+    // A kind-mismatched edge (video out into audio in) is rejected too.
+    assert render(graph_case(1, 2, [0, 0, 1, 0, 1]), mut output) == 1
+}
+
+test "abi glyph sanitizer keeps every label ASCII-safe" {
+    assert glyph(65) == 65    // 'A' passes through
+    assert glyph(32) == 32    // space is the lower printable bound
+    assert glyph(126) == 126  // '~' is the upper printable bound
+    assert glyph(241) == 63   // 'ñ' collapses to '?'
+    assert glyph(8364) == 63  // euro sign collapses to '?'
+    assert glyph(10) == 63    // newline would break layout, becomes '?'
+    assert glyph(0) == 63     // NUL becomes '?'
+}
+
+test "live_text sanitizes non-ASCII label bytes before emitting" {
+    let input = Vec.filled<u32>(16, 0)
+    // One label: length 3 with codes 'A'(65), 'ñ'(241), '\n'(10).
+    input[0] = 3; input[1] = 65; input[2] = 241; input[3] = 10
+    let out = Vec.with_capacity<u32>(32)
+    live_text(mut out, input, 0, 0, 0, 200, 0xffffff)
+    assert out.len() == 8 + 3
+    assert out[7] == 3      // length word preserved verbatim
+    assert out[8] == 65     // printable ASCII kept
+    assert out[9] == 63     // accent replaced
+    assert out[10] == 63    // control char replaced
 }

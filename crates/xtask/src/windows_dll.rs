@@ -7,6 +7,8 @@ const DLL_NAME: &str = "liucast_blood_probe.dll";
 const REQUIRED_EXPORTS: &[&str] = &[
     "liucast_blood_probe_pure",
     "liucast_blood_studio_layout_v1",
+    "liucast_blood_video_pacing_v1",
+    "liucast_blood_dag_order_v1",
     "blood_thread_enter",
     "blood_thread_leave",
     "blood_last_trap_code",

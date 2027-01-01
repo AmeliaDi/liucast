@@ -37,6 +37,14 @@ Unavailable}` en `liucast-ui-core`.
 
 ## 1. Grafo DAG de nodos y presupuestos de tiempo
 
+El [shell nodal de fase 2](phase2-nodal-editor.md) documenta Studio Lite, el
+flujo de autoría vigente y el retiro del prototipo visual. El rediseño
+definitivo desde cero, sin estética pixel art ni retro, sigue pendiente;
+las referencias a la interfaz retro de esta especificación son históricas.
+
+Consulta [Fase 1: núcleo DAG y frontera OBS](phase1-dag-obs.md) para el ABI de
+planificación Blood, los contratos del ejecutor y la auditoría upstream.
+
 ### 1.1 Estado real
 
 **El grafo tipado existe como modelo (`crates/graph`, `liucast-graph`)**: define

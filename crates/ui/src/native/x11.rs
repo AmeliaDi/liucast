@@ -219,6 +219,7 @@ struct InputEvent {
     x_root: c_int,
     y_root: c_int,
     state: c_uint,
+    detail: c_uint,
 }
 
 /// Shared prefix of `XConfigureEvent` (kind/serial/display/event/window).
@@ -253,6 +254,7 @@ const KEY_PRESS: c_int = 2;
 const BUTTON_PRESS: c_int = 4;
 const BUTTON_RELEASE: c_int = 5;
 const MOTION_NOTIFY: c_int = 6;
+const FOCUS_OUT: c_int = 10;
 const EXPOSE: c_int = 12;
 const CONFIGURE_NOTIFY: c_int = 22;
 const CLIENT_MESSAGE: c_int = 33;
@@ -263,6 +265,7 @@ const BUTTON_RELEASE_MASK: c_long = 1 << 3;
 const POINTER_MOTION_MASK: c_long = 1 << 6;
 const EXPOSURE_MASK: c_long = 1 << 15;
 const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
+const FOCUS_CHANGE_MASK: c_long = 1 << 21;
 
 pub(super) struct X11Backend {
     api: Api,
@@ -338,7 +341,8 @@ impl X11Backend {
                     | BUTTON_RELEASE_MASK
                     | POINTER_MOTION_MASK
                     | EXPOSURE_MASK
-                    | STRUCTURE_NOTIFY_MASK,
+                    | STRUCTURE_NOTIFY_MASK
+                    | FOCUS_CHANGE_MASK,
             );
             liucast_log::info!(
                 "ui::x11",
@@ -471,24 +475,48 @@ impl X11Backend {
                             "event ButtonPress x={} y={} button={}",
                             input.x,
                             input.y,
-                            input.state
+                            input.detail
                         );
                         let mods = Modifiers {
                             shift: input.state & 0x1 != 0,
                             ctrl: input.state & 0x4 != 0,
                             alt: input.state & 0x8 != 0,
                         };
-                        self.interaction.pointer_down_with(
-                            &self.hitmap,
-                            input.x,
-                            input.y,
-                            mods,
-                            &mut self.events,
-                        );
+                        match input.detail {
+                            1 => self.interaction.pointer_down_with(
+                                &self.hitmap,
+                                input.x,
+                                input.y,
+                                mods,
+                                &mut self.events,
+                            ),
+                            2 => self.interaction.pan_start(&self.hitmap, input.x, input.y),
+                            4 | 5 => self.interaction.wheel(
+                                &self.hitmap,
+                                input.x,
+                                input.y,
+                                if input.detail == 4 { 1 } else { -1 },
+                                &mut self.events,
+                            ),
+                            _ => {}
+                        }
                     }
                     BUTTON_RELEASE => {
                         liucast_log::debug!("ui::x11", "event ButtonRelease");
-                        self.interaction.pointer_up(&mut self.events);
+                        let input = event.input;
+                        match input.detail {
+                            1 => self.interaction.pointer_release(
+                                &self.hitmap,
+                                input.x,
+                                input.y,
+                                &mut self.events,
+                            ),
+                            2 => self.interaction.pan_end(),
+                            _ => {}
+                        }
+                    }
+                    FOCUS_OUT => {
+                        self.interaction.cancel_node_drag(&mut self.events);
                     }
                     MOTION_NOTIFY => {
                         let input = event.input;

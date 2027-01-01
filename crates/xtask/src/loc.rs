@@ -153,7 +153,7 @@ fn walk(path: &Path, totals: &mut BTreeMap<&'static str, usize>) -> Result<(), S
     Ok(())
 }
 
-pub fn command(root: &Path) -> Result<(), String> {
+pub fn command(root: &Path, require_half: bool) -> Result<(), String> {
     let mut totals = BTreeMap::new();
     for folder in ["crates", "blood"] {
         walk(&root.join(folder), &mut totals)?;
@@ -174,6 +174,13 @@ pub fn command(root: &Path) -> Result<(), String> {
         blood as f64 * 100.0 / all as f64
     );
     println!("Excludes tests, manifests, generated/vendor directories and symlinks; only crates/ and blood/ are traversed.");
+    let replace = all.div_ceil(2).saturating_sub(blood);
+    println!(
+        "At constant total size, replace at least {replace} non-Blood production lines with Blood."
+    );
+    if require_half && replace != 0 {
+        return Err("Blood production share is below 50%".into());
+    }
     Ok(())
 }
 

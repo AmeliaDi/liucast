@@ -223,7 +223,23 @@ pub use liucast_graph::NodeThumbnail;
 
 impl StudioController {
     pub fn new(profile: StudioProfile) -> Self {
-        Self::new_with_availability(profile, liucast_graph::node_availability)
+        Self::with_availability(profile, liucast_graph::node_availability)
+    }
+
+    /// Snapshot-only controller: do not discover or open host media devices.
+    pub fn offline(profile: StudioProfile) -> Self {
+        Self::build(
+            profile,
+            EncoderRegistry::new(Vec::new()),
+            CaptureRegistry::new(vec![Box::new(liucast_capture::SyntheticCaptureBackend)]),
+            |kind| match kind {
+                NodeKind::Capture(liucast_graph::CaptureNodeKind::SyntheticVideo) => {
+                    NodeAvailability::Live
+                }
+                NodeKind::Capture(_) => NodeAvailability::Contract,
+                _ => liucast_graph::node_availability(kind),
+            },
+        )
     }
 
     /// Same as [`StudioController::new`] but compiles graph plans through an
@@ -233,11 +249,18 @@ impl StudioController {
         profile: StudioProfile,
         availability: fn(NodeKind) -> NodeAvailability,
     ) -> Self {
-        Self::new_with_availability(profile, availability)
+        Self::build(
+            profile,
+            EncoderRegistry::platform(),
+            CaptureRegistry::platform(),
+            availability,
+        )
     }
 
-    fn new_with_availability(
+    fn build(
         profile: StudioProfile,
+        encoder_registry: EncoderRegistry,
+        capture_registry: CaptureRegistry,
         availability: fn(NodeKind) -> NodeAvailability,
     ) -> Self {
         let synthetic_source = profile.video.codec == VideoCodec::RawRgba;
@@ -248,8 +271,8 @@ impl StudioController {
         let graph_runner = GraphRunner::new(&graph_plan);
         Self {
             profile,
-            encoder_registry: EncoderRegistry::platform(),
-            capture_registry: CaptureRegistry::platform(),
+            encoder_registry,
+            capture_registry,
             encoder: None,
             encoder_settings: None,
             active: None,
@@ -266,6 +289,10 @@ impl StudioController {
             frame_seq: 0,
             last_output_drops: BTreeMap::new(),
         }
+    }
+
+    pub fn node_availability(&self, kind: NodeKind) -> NodeAvailability {
+        (self.availability)(kind)
     }
 
     /// Current typed node graph (preset `local-mkv-1min` by default).
@@ -510,10 +537,12 @@ impl StudioController {
         encoder_registry: EncoderRegistry,
         capture_registry: CaptureRegistry,
     ) -> Self {
-        let mut controller = Self::new(profile);
-        controller.encoder_registry = encoder_registry;
-        controller.capture_registry = capture_registry;
-        controller
+        Self::build(
+            profile,
+            encoder_registry,
+            capture_registry,
+            liucast_graph::node_availability,
+        )
     }
 
     pub fn profile(&self) -> &StudioProfile {
@@ -1762,15 +1791,22 @@ mod tests {
             portrait.drop_counters.sink_failed >= 1,
             "sink failures must be attributed to the 9:16 node: {portrait:?}"
         );
-        // The 16:9 recording lane keeps receiving broadcasts.
+        // Wait for the earlier packets before asserting delivery after the failure.
+        wait_until(|| {
+            controller
+                .telemetry()
+                .outputs
+                .iter()
+                .any(|stats| stats.id == 1 && stats.packets_sent == 2)
+        });
         assert!(controller.broadcast(&test_packet(1, 2, false)).is_ok());
-        let landscape = controller
-            .telemetry()
-            .outputs
-            .into_iter()
-            .find(|stats| stats.id == 1)
-            .unwrap();
-        assert!(landscape.packets_sent >= 1);
+        wait_until(|| {
+            controller
+                .telemetry()
+                .outputs
+                .iter()
+                .any(|stats| stats.id == 1 && stats.packets_sent == 3)
+        });
         controller.stop_outputs().unwrap();
     }
 

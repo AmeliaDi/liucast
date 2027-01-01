@@ -7,16 +7,136 @@
 //! real capture/transport/platform layers so the UI never shows a fake live
 //! state.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use liucast_blood::{DagAvailability, DagDependency, DagEffectiveness};
 use liucast_capture::{CaptureAvailability, CaptureBackendKind, CaptureRegistry};
 use liucast_codec::{AudioCodec, VideoCodec};
 use liucast_encoding::{parse_json, to_json, JsonValue};
 use liucast_platform::{PlatformKind, PlatformRegistry};
 use liucast_transport::{protocol_statuses, TransportAvailability, TransportProtocol};
+
+#[cfg(feature = "obs-sidecar")]
+pub mod obs;
+pub mod realtime;
+
+fn topology(sources: &[bool], edges: &[(u32, u32)]) -> Result<(Vec<u32>, Vec<bool>), GraphError> {
+    use liucast_blood::{dag_reachability, BloodError, DagOrderError};
+    match dag_reachability(sources, edges) {
+        Ok(plan) => Ok(plan),
+        Err(DagOrderError::Cycle) => Err(GraphError::Cycle),
+        Err(DagOrderError::Bounds) => Err(GraphError::TopologyBounds),
+        Err(DagOrderError::Ports) => Err(GraphError::TopologyRuntime(BloodError::BloodStatus(4))),
+        // Preserve offline/project validation in builds without a Blood library.
+        Err(DagOrderError::Runtime(error @ BloodError::Unavailable(_))) => {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| liucast_log::warn!("graph", "using Rust topology fallback: {error}"));
+            fallback_topology(sources, edges)
+        }
+        Err(DagOrderError::Runtime(error)) => Err(GraphError::TopologyRuntime(error)),
+    }
+}
+
+fn fallback_topology(
+    sources: &[bool],
+    edges: &[(u32, u32)],
+) -> Result<(Vec<u32>, Vec<bool>), GraphError> {
+    let nodes = sources.len();
+    let mut reached = sources.to_vec();
+    let mut incoming = vec![0; nodes];
+    let mut outgoing = vec![Vec::new(); nodes];
+    for &(a, b) in edges {
+        let to = incoming
+            .get_mut(b as usize)
+            .ok_or(GraphError::TopologyBounds)?;
+        *to += 1;
+        outgoing
+            .get_mut(a as usize)
+            .ok_or(GraphError::TopologyBounds)?
+            .push(b);
+    }
+    let mut ready: BTreeSet<_> = (0..nodes as u32)
+        .filter(|&i| incoming[i as usize] == 0)
+        .collect();
+    let mut order = Vec::with_capacity(nodes);
+    while let Some(node) = ready.pop_first() {
+        order.push(node);
+        for &next in &outgoing[node as usize] {
+            reached[next as usize] |= reached[node as usize];
+            incoming[next as usize] -= 1;
+            if incoming[next as usize] == 0 {
+                ready.insert(next);
+            }
+        }
+    }
+    if order.len() != nodes {
+        return Err(GraphError::Cycle);
+    }
+    Ok((order, reached))
+}
+
+fn branch_masks(
+    nodes: usize,
+    targets: &[u32],
+    edges: &[(u32, u32)],
+) -> Result<Vec<u32>, GraphError> {
+    use liucast_blood::{dag_branch_masks, BloodError, DagOrderError};
+    match dag_branch_masks(nodes, targets, edges) {
+        Ok(masks) => Ok(masks),
+        Err(DagOrderError::Runtime(BloodError::Unavailable(_))) => {
+            // Inputs have already been validated and indexed in topological order.
+            let mut incoming = vec![Vec::new(); nodes];
+            for &(from, to) in edges {
+                incoming[to as usize].push(from as usize);
+            }
+
+            let mut masks = vec![0; nodes];
+            for (bit, &target) in targets.iter().enumerate() {
+                masks[target as usize] = 1 << bit;
+            }
+            for (to, upstream) in incoming.iter().enumerate().rev() {
+                for &from in upstream {
+                    masks[from] |= masks[to];
+                }
+            }
+            Ok(masks)
+        }
+        Err(DagOrderError::Bounds) => Err(GraphError::TopologyBounds),
+        Err(DagOrderError::Cycle) => Err(GraphError::Cycle),
+        Err(DagOrderError::Ports) => Err(GraphError::TopologyRuntime(BloodError::BloodStatus(4))),
+        Err(DagOrderError::Runtime(error)) => Err(GraphError::TopologyRuntime(error)),
+    }
+}
+
+fn fallback_degradation(nodes: &[DagAvailability]) -> Vec<DagEffectiveness> {
+    use DagEffectiveness::*;
+    let mut states = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let state = if node.muted {
+            Muted
+        } else if node.outside_solo {
+            OutsideSolo
+        } else if node.bypassed {
+            Transparent
+        } else if node.unavailable {
+            Unavailable
+        } else {
+            node.required
+                .iter()
+                .copied()
+                .find(|dependency| match dependency {
+                    DagDependency::Producer(slot) => states.get(*slot as usize) != Some(&Active),
+                    DagDependency::BrokenBypass(_) => true,
+                })
+                .map_or(Active, Blocked)
+        };
+        states.push(state);
+    }
+    states
+}
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -512,6 +632,20 @@ const WIDGET_IN: &[PortSpec] = &[PortSpec::new(
     Some(PortFallback::IgnoreControl),
 )];
 
+const fn overlay_input(name: &'static str) -> PortSpec {
+    PortSpec::new(
+        name,
+        PortPayload::WidgetOverlay,
+        PortCodec::Any,
+        false,
+        Some(PortFallback::EmptyOverlay),
+    )
+}
+
+const OVERLAY_STACK_IN: &[PortSpec] = &[overlay_input("bottom"), overlay_input("top")];
+const OVERLAY_EFFECT_IN: &[PortSpec] = &[overlay_input("overlay"), overlay_input("mask")];
+const OVERLAY_OUT: &[PortSpec] = &[WIDGET_OUT[0]];
+
 const VIDEO_IN: &[PortSpec] = &[PortSpec::new(
     "video",
     PortPayload::VideoFrame(VideoLayout::Bgra8),
@@ -661,10 +795,12 @@ pub enum WidgetNodeKind {
     Alert,
     Donation,
     Metrics,
+    Stack,
+    Effect,
 }
 
 impl WidgetNodeKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Camera,
         Self::Text,
         Self::Image,
@@ -672,6 +808,8 @@ impl WidgetNodeKind {
         Self::Alert,
         Self::Donation,
         Self::Metrics,
+        Self::Stack,
+        Self::Effect,
     ];
 
     pub const fn label_es(self) -> &'static str {
@@ -683,6 +821,8 @@ impl WidgetNodeKind {
             Self::Alert => "ALERTA",
             Self::Donation => "DONAC",
             Self::Metrics => "METRIC",
+            Self::Stack => "CAPAS",
+            Self::Effect => "EFECTO",
         }
     }
 
@@ -695,6 +835,8 @@ impl WidgetNodeKind {
             Self::Alert => "alert",
             Self::Donation => "donation",
             Self::Metrics => "metrics",
+            Self::Stack => "stack",
+            Self::Effect => "effect",
         }
     }
 }
@@ -800,6 +942,8 @@ impl NodeKind {
             | Self::Filter(FilterKind::Lut)
             | Self::Filter(FilterKind::ChromaKey) => (VIDEO_IN, VIDEO_BGRA_OUT),
             Self::Filter(FilterKind::AudioMix) => (AUDIO_MIX_IN, AUDIO_MIX_OUT),
+            Self::Widget(WidgetNodeKind::Stack) => (OVERLAY_STACK_IN, OVERLAY_OUT),
+            Self::Widget(WidgetNodeKind::Effect) => (OVERLAY_EFFECT_IN, OVERLAY_OUT),
             Self::Widget(_) => (WIDGET_IN, WIDGET_OUT),
             Self::Output(_) => (OUTPUT_IN, NO_PORTS),
         }
@@ -985,6 +1129,8 @@ fn parse_node_kind(type_name: &str, kind: &str) -> Option<NodeKind> {
         ("widget", "alert") => Some(NodeKind::Widget(WidgetNodeKind::Alert)),
         ("widget", "donation") => Some(NodeKind::Widget(WidgetNodeKind::Donation)),
         ("widget", "metrics") => Some(NodeKind::Widget(WidgetNodeKind::Metrics)),
+        ("widget", "stack") => Some(NodeKind::Widget(WidgetNodeKind::Stack)),
+        ("widget", "effect") => Some(NodeKind::Widget(WidgetNodeKind::Effect)),
         ("output", "mkv") => Some(NodeKind::Output(OutputNodeKind::Mkv)),
         ("output", "fmp4") => Some(NodeKind::Output(OutputNodeKind::Fmp4)),
         ("output", "twitch") => Some(NodeKind::Output(OutputNodeKind::Twitch)),
@@ -1491,6 +1637,8 @@ pub enum GraphError {
         port: u8,
     },
     Cycle,
+    TopologyBounds,
+    TopologyRuntime(liucast_blood::BloodError),
     Unreachable(u64),
     Json(String),
     UnknownPreset(String),
@@ -1551,6 +1699,10 @@ impl fmt::Display for GraphError {
                 write!(formatter, "grafo: falta entrada {port} en nodo {node}")
             }
             Self::Cycle => write!(formatter, "grafo: ciclo detectado"),
+            Self::TopologyBounds => {
+                write!(formatter, "grafo: topologia fuera de los limites del ABI")
+            }
+            Self::TopologyRuntime(error) => write!(formatter, "grafo: planificador Blood: {error}"),
             Self::Unreachable(id) => write!(formatter, "grafo: nodo {id} sin origen"),
             Self::Json(message) => write!(formatter, "grafo: JSON invalido ({message})"),
             Self::UnknownPreset(name) => write!(formatter, "grafo: preset {name} desconocido"),
@@ -2006,11 +2158,11 @@ impl Graph {
     ///    required input leave the plan (`Muted` / `SourceInactive`).
     /// 2. When any node is `solo`, only solo nodes plus their ancestors and
     ///    descendants stay (`NotSolo` for the rest).
-    /// 3. Availability `Contract`/`Unavailable` degrades the node and its
-    ///    required-input descendants (`NodeAvailability` / `SourceInactive`).
-    /// 4. `bypass` skips the node and forwards its upstream wire to consumers;
+    /// 3. Eligible live `bypass` skips the node and forwards its wire to consumers;
     ///    if a required consumer ends up without a compatible source, it is
     ///    reported as `Bypassed`.
+    /// 4. Availability `Contract`/`Unavailable` degrades the node and its
+    ///    required-input descendants (`NodeAvailability` / `SourceInactive`).
     pub fn compile_with_availability<F>(&self, availability: F) -> Result<BranchPlan, GraphError>
     where
         F: Fn(NodeKind) -> NodeAvailability,
@@ -2022,76 +2174,75 @@ impl Graph {
             availability_of.insert(node.id, availability(node.kind));
         }
 
-        // Solo scope: solo nodes plus their ancestors and descendants through
-        // forward edges.
-        let mut solo_scope: BTreeSet<u64> = BTreeSet::new();
-        if soloing {
-            let seeds: Vec<u64> = self
-                .nodes
-                .iter()
-                .filter(|node| node.solo)
-                .map(|node| node.id)
-                .collect();
-            for seed in seeds {
-                solo_scope.insert(seed);
-                let mut queue = VecDeque::new();
-                queue.push_back(seed);
-                let mut seen = BTreeSet::new();
-                seen.insert(seed);
-                while let Some(current) = queue.pop_front() {
-                    for edge in self
-                        .edges
-                        .iter()
-                        .filter(|edge| edge.from_node == current && !edge.is_feedback())
-                    {
-                        if seen.insert(edge.to_node) {
-                            solo_scope.insert(edge.to_node);
-                            queue.push_back(edge.to_node);
-                        }
-                    }
-                }
-                let mut queue = VecDeque::new();
-                queue.push_back(seed);
-                let mut seen = BTreeSet::new();
-                seen.insert(seed);
-                while let Some(current) = queue.pop_front() {
-                    for edge in self
-                        .edges
-                        .iter()
-                        .filter(|edge| edge.to_node == current && !edge.is_feedback())
-                    {
-                        if seen.insert(edge.from_node) {
-                            solo_scope.insert(edge.from_node);
-                            queue.push_back(edge.from_node);
-                        }
-                    }
-                }
-            }
-        }
+        let solo_scope = if soloing {
+            self.solo_scope()?
+        } else {
+            BTreeSet::new()
+        };
 
         // Bypassed nodes: evaluated-skipped nodes whose wires forward the
         // upstream producer straight to consumers. Sources have no upstream to
         // forward and outputs have no consumers, so neither is bypassed.
-        let bypassed: BTreeSet<u64> = self
+        use liucast_blood::{
+            dag_bypass_scope, dag_degradation, BloodError, DagBypass, DagOrderError,
+        };
+        let eligibility: Vec<_> = self
             .nodes
             .iter()
-            .filter(|node| {
-                node.bypass
-                    && !node.muted
-                    && !node.kind.is_output()
-                    && !node.inputs().is_empty()
-                    && (!soloing || solo_scope.contains(&node.id))
-                    && availability_of
-                        .get(&node.id)
-                        .is_some_and(|avail| *avail == NodeAvailability::Live)
+            .map(|node| DagBypass {
+                requested: node.bypass,
+                muted: node.muted,
+                outside_solo: soloing && !solo_scope.contains(&node.id),
+                live: availability_of[&node.id] == NodeAvailability::Live,
+                can_forward: !node.kind.is_output() && !node.inputs().is_empty(),
             })
-            .map(|node| node.id)
+            .collect();
+        let selected = match dag_bypass_scope(&eligibility) {
+            Ok(selected) => selected,
+            Err(DagOrderError::Runtime(error @ BloodError::Unavailable(_))) => {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| {
+                    liucast_log::warn!("graph", "using Rust bypass fallback: {error}")
+                });
+                eligibility
+                    .iter()
+                    .map(|node| {
+                        node.requested
+                            && !node.muted
+                            && !node.outside_solo
+                            && node.live
+                            && node.can_forward
+                    })
+                    .collect()
+            }
+            Err(DagOrderError::Bounds) => return Err(GraphError::TopologyBounds),
+            Err(DagOrderError::Cycle) => return Err(GraphError::Cycle),
+            Err(DagOrderError::Ports) => {
+                return Err(GraphError::TopologyRuntime(BloodError::BloodStatus(4)))
+            }
+            Err(DagOrderError::Runtime(error)) => return Err(GraphError::TopologyRuntime(error)),
+        };
+        let bypassed: BTreeSet<_> = self
+            .nodes
+            .iter()
+            .zip(selected)
+            .filter_map(|(node, bypass)| bypass.then_some(node.id))
             .collect();
 
         // Resolve every input port (bypass chains solved to the real producer).
-        let mut resolved: BTreeMap<u64, Vec<BranchInput>> = BTreeMap::new();
-        for node in &self.nodes {
+        let positions: BTreeMap<_, _> = base
+            .order
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(slot, id)| (id, slot as u32))
+            .collect();
+        let mut availability_inputs = Vec::with_capacity(base.order.len());
+        let mut steps_for = BTreeMap::new();
+        for &id in &base.order {
+            let node = self.node(id).ok_or(GraphError::UnknownNode(id))?;
             let mut inputs = Vec::with_capacity(node.inputs().len());
+            let mut required = Vec::new();
             for (index, port) in node.inputs().iter().enumerate() {
                 let port_index = u8::try_from(index).unwrap_or(u8::MAX);
                 let source = self.input_source(node.id, port_index);
@@ -2099,6 +2250,12 @@ impl Graph {
                     Some(_) => self.resolved_input(node.id, port_index, &bypassed),
                     None => None,
                 };
+                if let (true, Some((original, _))) = (port.required, source) {
+                    required.push(match computed {
+                        Some((producer, _, _)) => DagDependency::Producer(positions[&producer]),
+                        None => DagDependency::BrokenBypass(positions[&original]),
+                    });
+                }
                 let input = match computed {
                     Some((from_node, from_port, conversion)) => BranchInput {
                         from: Some((from_node, from_port)),
@@ -2113,143 +2270,106 @@ impl Graph {
                 };
                 inputs.push(input);
             }
-            resolved.insert(node.id, inputs);
-        }
-
-        let mut reasons: BTreeMap<u64, DegradeReason> = BTreeMap::new();
-        let mut effective: BTreeSet<u64> = BTreeSet::new();
-
-        for id in &base.order {
-            let Some(node) = self.node(*id) else {
-                continue;
-            };
-            if node.muted {
-                reasons.insert(*id, DegradeReason::Muted(*id));
-                continue;
-            }
-            if soloing && !solo_scope.contains(id) {
-                reasons.insert(*id, DegradeReason::NotSolo(*id));
-                continue;
-            }
-            if bypassed.contains(id) {
-                // Transparent: not evaluated, not listed inactive.
-                continue;
-            }
-            let availability = availability_of
-                .get(id)
-                .copied()
-                .unwrap_or(NodeAvailability::Live);
-            if availability != NodeAvailability::Live {
-                reasons.insert(*id, DegradeReason::NodeAvailability(availability));
-                continue;
-            }
-            let mut degrade: Option<DegradeReason> = None;
-            let inputs = resolved.get(id).cloned().unwrap_or_default();
-            for (index, port) in node.inputs().iter().enumerate() {
-                if !port.required {
-                    continue;
-                }
-                let port_index = u8::try_from(index).unwrap_or(u8::MAX);
-                let Some(source) = self.input_source(*id, port_index) else {
-                    continue;
-                };
-                let input = inputs.get(index);
-                let from = input.and_then(|entry| entry.from);
-                let real_from = match from {
-                    Some((real, _)) => real,
-                    None => {
-                        // The wire went through a bypassed node that had no
-                        // compatible upstream to forward.
-                        degrade = Some(DegradeReason::Bypassed(source.0));
-                        break;
-                    }
-                };
-                if reasons.contains_key(&real_from) || !effective.contains(&real_from) {
-                    degrade = Some(DegradeReason::SourceInactive(real_from));
-                    break;
-                }
-            }
-            if let Some(reason) = degrade {
-                reasons.insert(*id, reason);
-            } else {
-                effective.insert(*id);
-            }
-        }
-
-        let mut steps_for: BTreeMap<u64, BranchStep> = BTreeMap::new();
-        for id in &base.order {
-            let Some(node) = self.node(*id) else {
-                continue;
-            };
+            let availability = availability_of[&id];
+            let bypassed = bypassed.contains(&id);
+            availability_inputs.push(DagAvailability {
+                muted: node.muted,
+                outside_solo: soloing && !solo_scope.contains(&id),
+                bypassed,
+                unavailable: availability != NodeAvailability::Live,
+                required,
+            });
             steps_for.insert(
-                *id,
+                id,
                 BranchStep {
-                    node: *id,
-                    availability: availability_of
-                        .get(id)
-                        .copied()
-                        .unwrap_or_else(|| node_availability(node.kind)),
-                    bypassed: bypassed.contains(id),
-                    inputs: resolved.get(id).cloned().unwrap_or_default(),
+                    node: id,
+                    availability,
+                    bypassed,
+                    inputs,
                 },
             );
         }
 
-        let active_order: Vec<u64> = base
-            .order
-            .iter()
-            .copied()
-            .filter(|id| effective.contains(id) && !bypassed.contains(id))
-            .collect();
-
-        let mut output_ids: Vec<u64> = self
-            .nodes
-            .iter()
-            .filter(|node| node.kind.is_output())
-            .map(|node| node.id)
-            .collect();
-        output_ids.sort_unstable();
-        if output_ids.is_empty() {
-            output_ids = self
-                .nodes
-                .iter()
-                .filter(|node| {
-                    !self
-                        .edges
-                        .iter()
-                        .any(|edge| !edge.is_feedback() && edge.from_node == node.id)
-                })
-                .map(|node| node.id)
-                .collect();
-            output_ids.sort_unstable();
+        let states = match dag_degradation(&availability_inputs) {
+            Ok(states) => states,
+            Err(DagOrderError::Runtime(error @ BloodError::Unavailable(_))) => {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| {
+                    liucast_log::warn!("graph", "using Rust degradation fallback: {error}")
+                });
+                fallback_degradation(&availability_inputs)
+            }
+            Err(DagOrderError::Bounds) => return Err(GraphError::TopologyBounds),
+            Err(DagOrderError::Cycle) => return Err(GraphError::Cycle),
+            Err(DagOrderError::Ports) => {
+                return Err(GraphError::TopologyRuntime(BloodError::BloodStatus(4)));
+            }
+            Err(DagOrderError::Runtime(error)) => return Err(GraphError::TopologyRuntime(error)),
+        };
+        let mut reasons = BTreeMap::new();
+        let mut effective = BTreeSet::new();
+        let mut active_order = Vec::new();
+        for (&id, state) in base.order.iter().zip(states) {
+            let reason = match state {
+                DagEffectiveness::Active => {
+                    effective.insert(id);
+                    active_order.push(id);
+                    continue;
+                }
+                DagEffectiveness::Transparent => continue,
+                DagEffectiveness::Muted => DegradeReason::Muted(id),
+                DagEffectiveness::OutsideSolo => DegradeReason::NotSolo(id),
+                DagEffectiveness::Unavailable => {
+                    DegradeReason::NodeAvailability(availability_of[&id])
+                }
+                DagEffectiveness::Blocked(DagDependency::Producer(slot)) => {
+                    DegradeReason::SourceInactive(base.order[slot as usize])
+                }
+                DagEffectiveness::Blocked(DagDependency::BrokenBypass(slot)) => {
+                    DegradeReason::Bypassed(base.order[slot as usize])
+                }
+            };
+            reasons.insert(id, reason);
         }
 
+        let output_ids = self.branch_targets()?;
+
         let mut branches = Vec::with_capacity(output_ids.len());
-        for output in output_ids {
-            let reachable = self.ancestors_inclusive(output);
-            let steps: Vec<BranchStep> = base
-                .order
-                .iter()
-                .filter(|id| reachable.contains(id))
-                .filter_map(|id| steps_for.get(id).cloned())
-                .collect();
-            let reason = reasons.get(&output).copied();
-            let is_active = effective.contains(&output) && reason.is_none();
-            let drop_policy = self
-                .node(output)
-                .map(|node| match node.kind {
-                    NodeKind::Output(kind) => drop_policy_for_node(kind),
-                    _ => BranchDropPolicy::NeverDrop,
-                })
-                .unwrap_or(BranchDropPolicy::NeverDrop);
-            branches.push(Branch {
-                source_node: output,
-                output_node: Some(output),
-                steps,
-                active: is_active,
-                reason,
-                drop_policy,
-            });
+        let edges: Vec<_> = self
+            .edges
+            .iter()
+            .filter(|edge| !edge.is_feedback())
+            .map(|edge| (positions[&edge.from_node], positions[&edge.to_node]))
+            .collect();
+        for batch in output_ids.chunks(32) {
+            let targets: Vec<_> = batch.iter().map(|id| positions[id]).collect();
+            let membership = branch_masks(base.order.len(), &targets, &edges)?;
+            for (bit, &output) in batch.iter().enumerate() {
+                let steps: Vec<BranchStep> = base
+                    .order
+                    .iter()
+                    .zip(&membership)
+                    .filter(|(_, mask)| *mask & (1 << bit) != 0)
+                    .filter_map(|(id, _)| steps_for.get(id).cloned())
+                    .collect();
+                let reason = reasons.get(&output).copied();
+                let is_active = effective.contains(&output) && reason.is_none();
+                let drop_policy = self
+                    .node(output)
+                    .map(|node| match node.kind {
+                        NodeKind::Output(kind) => drop_policy_for_node(kind),
+                        _ => BranchDropPolicy::NeverDrop,
+                    })
+                    .unwrap_or(BranchDropPolicy::NeverDrop);
+                branches.push(Branch {
+                    source_node: output,
+                    output_node: Some(output),
+                    steps,
+                    active: is_active,
+                    reason,
+                    drop_policy,
+                });
+            }
         }
 
         let inactive: Vec<InactiveNode> =
@@ -2292,24 +2412,98 @@ impl Graph {
         self.compile_with_availability(node_availability)
     }
 
-    /// Nodes that can reach `target` following forward edges, including it.
-    fn ancestors_inclusive(&self, target: u64) -> BTreeSet<u64> {
-        let mut set = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        queue.push_back(target);
-        set.insert(target);
-        while let Some(current) = queue.pop_front() {
-            for edge in self
-                .edges
-                .iter()
-                .filter(|edge| edge.to_node == current && !edge.is_feedback())
-            {
-                if set.insert(edge.from_node) {
-                    queue.push_back(edge.from_node);
-                }
+    /// Called only after validation: endpoint IDs are known.
+    fn branch_targets(&self) -> Result<Vec<u64>, GraphError> {
+        use liucast_blood::{dag_branch_targets, BloodError, DagOrderError};
+        let mut nodes: Vec<_> = self.nodes.iter().collect();
+        nodes.sort_unstable_by_key(|node| node.id);
+        let outputs: Vec<_> = nodes.iter().map(|node| node.kind.is_output()).collect();
+        let producers: Vec<_> = self
+            .edges
+            .iter()
+            .filter(|edge| !edge.is_feedback())
+            .map(|edge| {
+                nodes
+                    .binary_search_by_key(&edge.from_node, |node| node.id)
+                    .map(|slot| slot as u32)
+                    .map_err(|_| GraphError::UnknownNode(edge.from_node))
+            })
+            .collect::<Result<_, _>>()?;
+        let targets = match dag_branch_targets(&outputs, &producers) {
+            Ok(targets) => targets,
+            Err(DagOrderError::Runtime(error @ BloodError::Unavailable(_))) => {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| {
+                    liucast_log::warn!("graph", "using Rust branch target fallback: {error}")
+                });
+                let explicit = outputs.contains(&true);
+                let outgoing: BTreeSet<_> = producers.into_iter().collect();
+                outputs
+                    .iter()
+                    .zip(0u32..)
+                    .filter_map(|(&output, slot)| {
+                        (if explicit {
+                            output
+                        } else {
+                            !outgoing.contains(&slot)
+                        })
+                        .then_some(slot)
+                    })
+                    .collect()
             }
-        }
-        set
+            Err(DagOrderError::Bounds) => return Err(GraphError::TopologyBounds),
+            Err(DagOrderError::Cycle) => return Err(GraphError::Cycle),
+            Err(DagOrderError::Ports) => {
+                return Err(GraphError::TopologyRuntime(BloodError::BloodStatus(4)))
+            }
+            Err(DagOrderError::Runtime(error)) => return Err(GraphError::TopologyRuntime(error)),
+        };
+        Ok(targets
+            .into_iter()
+            .map(|slot| nodes[slot as usize].id)
+            .collect())
+    }
+
+    /// Called only after validation: endpoint IDs and acyclicity are known.
+    fn solo_scope(&self) -> Result<BTreeSet<u64>, GraphError> {
+        use liucast_blood::{dag_solo_scope, BloodError, DagOrderError};
+        let positions: BTreeMap<_, _> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| (node.id, index as u32))
+            .collect();
+        let seeds: Vec<_> = self.nodes.iter().map(|node| node.solo).collect();
+        let edges: Vec<_> = self
+            .edges
+            .iter()
+            .filter(|edge| !edge.is_feedback())
+            .map(|edge| (positions[&edge.from_node], positions[&edge.to_node]))
+            .collect();
+        let scope = match dag_solo_scope(&seeds, &edges) {
+            Ok(scope) => scope,
+            Err(DagOrderError::Runtime(BloodError::Unavailable(_))) => {
+                let (_, mut forward) = fallback_topology(&seeds, &edges)?;
+                let reverse: Vec<_> = edges.iter().map(|&(a, b)| (b, a)).collect();
+                let (_, backward) = fallback_topology(&seeds, &reverse)?;
+                for (mark, ancestor) in forward.iter_mut().zip(backward) {
+                    *mark |= ancestor;
+                }
+                forward
+            }
+            Err(DagOrderError::Cycle) => return Err(GraphError::Cycle),
+            Err(DagOrderError::Bounds) => return Err(GraphError::TopologyBounds),
+            Err(DagOrderError::Ports) => {
+                return Err(GraphError::TopologyRuntime(BloodError::BloodStatus(4)))
+            }
+            Err(DagOrderError::Runtime(error)) => return Err(GraphError::TopologyRuntime(error)),
+        };
+        Ok(self
+            .nodes
+            .iter()
+            .zip(scope)
+            .filter_map(|(node, marked)| marked.then_some(node.id))
+            .collect())
     }
 
     pub fn edge_exists(&self, from_node: u64, from_port: u8, to_node: u64, to_port: u8) -> bool {
@@ -2330,29 +2524,47 @@ impl Graph {
     }
 
     /// True when `to` is reachable from `from` following forward edges.
-    pub fn reaches(&self, from: u64, to: u64) -> bool {
-        if from == to {
-            return true;
-        }
-        let mut visited = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        queue.push_back(from);
-        visited.insert(from);
-        while let Some(current) = queue.pop_front() {
-            for edge in self
-                .edges
-                .iter()
-                .filter(|edge| edge.from_node == current && !edge.is_feedback())
-            {
-                if edge.to_node == to {
-                    return true;
-                }
-                if visited.insert(edge.to_node) {
-                    queue.push_back(edge.to_node);
-                }
+    pub fn reaches(&self, from: u64, to: u64) -> Result<bool, GraphError> {
+        use liucast_blood::{dag_reaches, BloodError, DagOrderError};
+        let positions: BTreeMap<_, _> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| (node.id, index as u32))
+            .collect();
+        let slot = |id| {
+            positions
+                .get(&id)
+                .copied()
+                .ok_or(GraphError::UnknownNode(id))
+        };
+        let start = slot(from)?;
+        let target = slot(to)?;
+        let edges = self
+            .edges
+            .iter()
+            .filter(|edge| !edge.is_feedback())
+            .map(|edge| Ok((slot(edge.from_node)?, slot(edge.to_node)?)))
+            .collect::<Result<Vec<_>, GraphError>>()?;
+        match dag_reaches(self.nodes.len(), start, target, &edges) {
+            Ok(reaches) => Ok(reaches),
+            Err(DagOrderError::Bounds) => Err(GraphError::TopologyBounds),
+            Err(DagOrderError::Cycle) => Err(GraphError::Cycle),
+            Err(DagOrderError::Ports) => {
+                Err(GraphError::TopologyRuntime(BloodError::BloodStatus(4)))
             }
+            Err(DagOrderError::Runtime(error @ BloodError::Unavailable(_))) => {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| {
+                    liucast_log::warn!("graph", "using Rust reachability fallback: {error}")
+                });
+                let mut seeds = vec![false; self.nodes.len()];
+                seeds[start as usize] = true;
+                let (_, reached) = fallback_topology(&seeds, &edges)?;
+                Ok(reached[target as usize])
+            }
+            Err(DagOrderError::Runtime(error)) => Err(GraphError::TopologyRuntime(error)),
         }
-        false
     }
 
     pub fn connect(
@@ -2440,7 +2652,7 @@ impl Graph {
                 port: to_port,
             });
         }
-        if kind == EdgeKind::Forward && self.reaches(to_node, from_node) {
+        if kind == EdgeKind::Forward && self.reaches(to_node, from_node)? {
             return Err(GraphError::Cycle);
         }
         self.edges.push(GraphEdge {
@@ -2470,6 +2682,10 @@ impl Graph {
     /// from source nodes. Returns every node in execution order; use [`Graph::plan`]
     /// for the degraded active subset.
     pub fn validate(&self) -> Result<TopologicalPlan, GraphError> {
+        self.validate_topology(true)
+    }
+
+    fn validate_topology(&self, require_complete: bool) -> Result<TopologicalPlan, GraphError> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(GraphError::SchemaVersion(self.schema_version));
         }
@@ -2555,9 +2771,14 @@ impl Graph {
             }
         }
 
-        for node in &self.nodes {
-            for (index, port) in node.inputs().iter().enumerate() {
-                if port.required {
+        if require_complete {
+            for node in &self.nodes {
+                for (index, _) in node
+                    .inputs()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, port)| port.required)
+                {
                     let port_index = u8::try_from(index).unwrap_or(u8::MAX);
                     if !occupied.contains(&(node.id, port_index)) {
                         return Err(GraphError::MissingRequiredInput {
@@ -2569,35 +2790,32 @@ impl Graph {
             }
         }
 
-        let order = self.kahn_order(&node_ids, &nodes)?;
-
-        // Every node must be reachable from a source node (no inputs) through
-        // forward edges; feedback edges do not activate a node.
-        let mut reached: BTreeSet<u64> = BTreeSet::new();
-        let mut queue: VecDeque<u64> = VecDeque::new();
-        for node in &self.nodes {
-            if node.is_source() {
-                reached.insert(node.id);
-                queue.push_back(node.id);
-            }
-        }
-        while let Some(current) = queue.pop_front() {
-            for edge in self
-                .edges
+        let indices: BTreeMap<_, _> = node_ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, i as u32))
+            .collect();
+        let edges: Vec<_> = self
+            .edges
+            .iter()
+            .filter(|edge| !edge.is_feedback())
+            .map(|edge| (indices[&edge.from_node], indices[&edge.to_node]))
+            .collect();
+        let ids: Vec<_> = node_ids.into_iter().collect();
+        let sources: Vec<_> = ids.iter().map(|id| nodes[id].is_source()).collect();
+        let (order, reached) = topology(&sources, &edges)?;
+        if require_complete {
+            if let Some(node) = self
+                .nodes
                 .iter()
-                .filter(|edge| edge.from_node == current && !edge.is_feedback())
+                .find(|node| !reached[indices[&node.id] as usize])
             {
-                if reached.insert(edge.to_node) {
-                    queue.push_back(edge.to_node);
-                }
+                return Err(GraphError::Unreachable(node.id));
             }
-        }
-        if let Some(node) = self.nodes.iter().find(|node| !reached.contains(&node.id)) {
-            return Err(GraphError::Unreachable(node.id));
         }
 
         Ok(TopologicalPlan {
-            order,
+            order: order.into_iter().map(|index| ids[index as usize]).collect(),
             inactive: Vec::new(),
         })
     }
@@ -2741,50 +2959,6 @@ impl Graph {
             subgraph.params.push(PublishedParam::new(key, value));
         }
         Ok(())
-    }
-
-    fn kahn_order(
-        &self,
-        node_ids: &BTreeSet<u64>,
-        nodes: &BTreeMap<u64, &GraphNode>,
-    ) -> Result<Vec<u64>, GraphError> {
-        let mut indegree: BTreeMap<u64, usize> = node_ids.iter().map(|id| (*id, 0usize)).collect();
-        for edge in self.edges.iter().filter(|edge| !edge.is_feedback()) {
-            if !nodes.contains_key(&edge.from_node) {
-                return Err(GraphError::UnknownNode(edge.from_node));
-            }
-            if !nodes.contains_key(&edge.to_node) {
-                return Err(GraphError::UnknownNode(edge.to_node));
-            }
-            if let Some(count) = indegree.get_mut(&edge.to_node) {
-                *count += 1;
-            }
-        }
-        let mut ready: BTreeSet<u64> = indegree
-            .iter()
-            .filter_map(|(id, count)| (*count == 0).then_some(*id))
-            .collect();
-        let mut order = Vec::with_capacity(node_ids.len());
-        while let Some(current) = ready.iter().next().copied() {
-            ready.remove(&current);
-            order.push(current);
-            for edge in self
-                .edges
-                .iter()
-                .filter(|edge| edge.from_node == current && !edge.is_feedback())
-            {
-                if let Some(count) = indegree.get_mut(&edge.to_node) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        ready.insert(edge.to_node);
-                    }
-                }
-            }
-        }
-        if order.len() != node_ids.len() {
-            return Err(GraphError::Cycle);
-        }
-        Ok(order)
     }
 
     pub fn topological_order(&self) -> Result<Vec<u64>, GraphError> {
@@ -2966,6 +3140,16 @@ impl Graph {
     }
 
     pub fn from_json(text: &str) -> Result<Self, GraphError> {
+        Self::decode_json(text, true)
+    }
+
+    /// Reads an editor draft without requiring every input to be wired.
+    /// References, port compatibility and forward acyclicity remain mandatory.
+    pub fn from_draft_json(text: &str) -> Result<Self, GraphError> {
+        Self::decode_json(text, false)
+    }
+
+    fn decode_json(text: &str, require_complete: bool) -> Result<Self, GraphError> {
         let root = parse_json(text).map_err(|error| GraphError::Json(error.to_string()))?;
         let schema_version = root
             .get("schema_version")
@@ -2974,6 +3158,15 @@ impl Graph {
             .ok_or_else(|| GraphError::Json("falta schema_version".into()))?;
         if schema_version != SCHEMA_VERSION {
             return Err(GraphError::SchemaVersion(schema_version));
+        }
+        if !require_complete {
+            for key in ["subgraphs", "nodes", "edges"] {
+                if !matches!(root.get(key), Some(JsonValue::Array(_))) {
+                    return Err(GraphError::Json(format!(
+                        "borrador: {key} debe ser un array"
+                    )));
+                }
+            }
         }
 
         let mut subgraphs = Vec::new();
@@ -3180,7 +3373,7 @@ impl Graph {
             nodes,
             edges,
         };
-        graph.validate()?;
+        graph.validate_topology(require_complete)?;
         Ok(graph)
     }
 }
@@ -3804,6 +3997,33 @@ mod tests {
     }
 
     #[test]
+    fn draft_json_accepts_unwired_inputs_but_rejects_cycles() {
+        let mut draft = Graph::new();
+        let a = draft
+            .add_node(NodeKind::Filter(FilterKind::Lut), 0, 0, None)
+            .unwrap();
+        let b = draft
+            .add_node(NodeKind::Filter(FilterKind::ChromaKey), 120, 0, None)
+            .unwrap();
+        draft.connect(a, 0, b, 0).unwrap();
+        let json = draft.to_json().unwrap();
+        assert_eq!(Graph::from_draft_json(&json).unwrap(), draft);
+        assert!(matches!(
+            Graph::from_json(&json),
+            Err(GraphError::MissingRequiredInput { .. })
+        ));
+        draft.edges.push(GraphEdge::forward(b, 0, a, 0));
+        assert!(matches!(
+            Graph::from_draft_json(&draft.to_json().unwrap()),
+            Err(GraphError::Cycle)
+        ));
+        assert!(Graph::from_draft_json(
+            r#"{"schema_version":1,"subgraphs":[],"nodes":[],"edges":null}"#
+        )
+        .is_err());
+    }
+
+    #[test]
     fn json_round_trip_is_deterministic_and_rejects_bad_input() {
         let graph = Graph::preset_local_mkv_1min();
         let first = graph.to_json().unwrap();
@@ -4197,8 +4417,12 @@ mod tests {
         let after = graph.validate().unwrap();
         assert_eq!(after.order, before);
         assert!(after.is_fully_active());
-        assert!(graph.reaches(widget, alert));
-        assert!(!graph.reaches(alert, widget));
+        assert_eq!(graph.reaches(widget, alert), Ok(true));
+        assert_eq!(graph.reaches(alert, widget), Ok(false));
+        assert_eq!(
+            graph.reaches(widget, u64::MAX),
+            Err(GraphError::UnknownNode(u64::MAX))
+        );
         let planned = graph.plan_with_availability(nominal_availability).unwrap();
         assert!(planned.is_active(widget) && planned.is_active(alert));
         // Feedback survives the deterministic JSON round-trip.
@@ -4358,6 +4582,29 @@ mod tests {
         assert_eq!(statuses[1], PortStatus::Fallback(PortFallback::Silence));
     }
     #[test]
+    fn branch_plan_batches_more_than_thirty_two_terminal_nodes() {
+        let mut graph = Graph::new();
+        for id in (1..=35).rev() {
+            graph.nodes.push(GraphNode::new(
+                id,
+                NodeKind::Capture(CaptureNodeKind::WaylandPortal),
+                0,
+                0,
+                None,
+            ));
+        }
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        assert_eq!(plan.branches.len(), 35);
+        for (index, branch) in plan.branches.iter().enumerate() {
+            assert_eq!(branch.output_node, Some(index as u64 + 1));
+            assert_eq!(branch.steps.len(), 1);
+            assert_eq!(Some(branch.steps[0].node), branch.output_node);
+        }
+    }
+
+    #[test]
     fn branch_plan_has_one_branch_per_output_and_keeps_drop_policies() {
         let graph = Graph::preset_local_mkv_1min();
         let plan = graph
@@ -4475,6 +4722,49 @@ mod tests {
     }
 
     #[test]
+    fn studio_degradation_keeps_first_blocked_port_and_matches_offline_path() {
+        use DagDependency::{BrokenBypass, Producer};
+        use DagEffectiveness::{Active, Blocked, Muted, OutsideSolo, Transparent, Unavailable};
+        let node = |flags: u8, required| DagAvailability {
+            muted: flags & 1 != 0,
+            outside_solo: flags & 2 != 0,
+            bypassed: flags & 4 != 0,
+            unavailable: flags & 8 != 0,
+            required,
+        };
+        let nodes = [
+            node(15, vec![]),
+            node(14, vec![]),
+            node(12, vec![]),
+            node(8, vec![]),
+            node(0, vec![Producer(6)]),
+            node(0, vec![Producer(2), BrokenBypass(2)]),
+            node(0, vec![]),
+            node(0, vec![Producer(6), BrokenBypass(2), Producer(0)]),
+            node(0, vec![Producer(7)]),
+        ];
+        let expected = [
+            Muted,
+            OutsideSolo,
+            Transparent,
+            Unavailable,
+            Blocked(Producer(6)),
+            Blocked(Producer(2)),
+            Active,
+            Blocked(BrokenBypass(2)),
+            Blocked(Producer(7)),
+        ];
+        assert_eq!(fallback_degradation(&nodes), expected);
+        match liucast_blood::dag_degradation(&nodes) {
+            Ok(states) => assert_eq!(states, expected),
+            Err(liucast_blood::DagOrderError::Runtime(liucast_blood::BloodError::Unavailable(
+                _,
+            ))) => {}
+            Err(error) => panic!("Blood degradation failed: {error:?}"),
+        }
+    }
+
+    #[test]
     fn mute_and_solo_leave_unrelated_recording_lanes_running() {
         // Mute the TikTok output: MKV keeps recording.
         let mut graph = Graph::preset_local_mkv_1min();
@@ -4575,8 +4865,7 @@ mod tests {
         assert_eq!(step4.inputs[2].fallback, Some(PortFallback::EmptyOverlay));
         assert_eq!(step4.inputs[3].from, None);
         assert_eq!(step4.inputs[3].fallback, Some(PortFallback::IgnoreControl));
-        // Byanassing a filter whose consumer needs the wire fails only if the
-        // filter has no upstream: build a 1-input filter chain to check.
+        // A bypassed filter forwards the upstream producer to its consumer.
         let mut bare = Graph::new();
         let capture = bare
             .add_node(
@@ -4612,6 +4901,17 @@ mod tests {
         // Synthetic RGBA source forwards directly into NV12 via Rgba->Nv12.
         assert_eq!(out_step.inputs[0].from, Some((capture, 0)));
         assert_eq!(out_step.inputs[0].conversion, Conversion::RgbaToNv12);
+        bare.set_node_muted(capture, true).unwrap();
+        let plan = bare
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        let blocked = plan
+            .inactive
+            .iter()
+            .find(|entry| entry.node == output)
+            .unwrap();
+        assert_eq!(blocked.reason, DegradeReason::SourceInactive(capture));
+        assert!(!plan.inactive.iter().any(|entry| entry.node == filter));
         // A bypassed node that is itself a source keeps evaluating its output.
         let mut src_bypass = Graph::preset_local_mkv_1min();
         src_bypass.set_node_bypass(1, true).unwrap();

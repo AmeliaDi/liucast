@@ -5,11 +5,16 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+obs-sidecar = []
+
 [dependencies]
+liucast-blood = { path = "../blood" }
 liucast-capture = { path = "../capture" }
 liucast-codec = { path = "../codec" }
 liucast-encoding = { path = "../encoding" }
 liucast-platform = { path = "../platform" }
+liucast-log = { path = "../log" }
 liucast-transport = { path = "../transport" }
 
 [lib]

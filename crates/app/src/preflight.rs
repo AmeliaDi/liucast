@@ -256,7 +256,7 @@ fn credential_detail(platform: PlatformKind, service: &str) -> String {
     )
 }
 
-fn load_platform_credential<S: SecretStore>(
+pub(crate) fn load_platform_credential<S: SecretStore>(
     store: &S,
     platform: PlatformKind,
 ) -> Result<String, String> {
@@ -445,6 +445,82 @@ fn check_external_policy(options: &PreflightOptions) -> Result<String, String> {
 }
 
 pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
+    if let [flag, profile, rest @ ..] = arguments {
+        if flag == "--profile" {
+            match profile.as_str() {
+                "widgets" | "assets" => return offline_profile(profile, rest),
+                "ingest" => return run_ingest(rest),
+                _ => return Err("preflight profile must be ingest, widgets or assets".into()),
+            }
+        }
+    }
+    run_ingest(arguments)
+}
+
+fn offline_profile(profile: &str, args: &[String]) -> Result<(), String> {
+    use std::path::Path;
+
+    match (profile, args) {
+        ("assets", [flag, path]) if flag == "--lut" => {
+            let lut = liucast_video::lut::read_cube(Path::new(path))
+                .map_err(|error| format!("preflight/assets {path}: {error}"))?;
+            println!(
+                "preflight/assets: ok ({}D LUT, size {})",
+                if lut.is_3d() { 3 } else { 1 },
+                lut.size()
+            );
+        }
+        ("widgets", [graph_flag, graph, widgets_flag, widgets, rest @ ..])
+            if graph_flag == "--graph" && widgets_flag == "--widgets" =>
+        {
+            let events = match rest {
+                [] => None,
+                [flag, path] if flag == "--widget-events" => Some(path),
+                _ => return Err("expected --widget-events PATH".into()),
+            };
+            let text = std::fs::read_to_string(graph)
+                .map_err(|error| format!("preflight/widgets {graph}: {error}"))?;
+            let graph = liucast_graph::Graph::from_lcg(&text).map_err(|error| error.to_string())?;
+            let profile = crate::widget_runtime::load_profile(Path::new(widgets), &graph)?;
+            let plan = graph
+                .compile_with_availability(|_| liucast_graph::NodeAvailability::Live)
+                .map_err(|error| error.to_string())?;
+            let mut sources = std::collections::BTreeSet::new();
+            for output in [4, 6] {
+                sources.extend(crate::widget_runtime::widget_sources(
+                    &graph, &plan, output,
+                )?);
+            }
+            crate::widget_runtime::validate_shaders(&graph, &plan)?;
+            if sources.is_empty() {
+                return Err("preflight/widgets: no active widget sources on outputs 4 or 6".into());
+            }
+            for node in &sources {
+                if !profile
+                    .definitions()
+                    .iter()
+                    .any(|definition| definition.node == *node)
+                {
+                    return Err(format!(
+                        "preflight/widgets: missing definition for attached widget {node}"
+                    ));
+                }
+            }
+            if let Some(path) = events {
+                crate::widget_runtime::load_events(Path::new(path))?;
+            }
+            println!("preflight/widgets: ok (widget sources {sources:?}; offline)");
+        }
+        _ => {
+            return Err(format!(
+                "invalid arguments for preflight profile `{profile}`"
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn run_ingest(arguments: &[String]) -> Result<(), String> {
     let options = parse_preflight_options(arguments)?;
     let mut checks: Vec<(&'static str, Result<String, String>)> = Vec::new();
 
@@ -525,6 +601,79 @@ mod tests {
     use super::*;
     use liucast_secrets::MemorySecretStore;
     use std::cell::RefCell;
+
+    #[test]
+    fn offline_profiles_verify_graph_feed_and_lut_without_devices() {
+        let dir = crate::temporary_output().with_extension("preflight");
+        std::fs::create_dir(&dir).unwrap();
+        let graph = dir.join("graph.lcg");
+        let profile = dir.join("profile.json");
+        let events = dir.join("events.json");
+        let lut = dir.join("test.cube");
+        let result = (|| -> Result<(), String> {
+            let write = |path: &std::path::Path, text: &str| {
+                std::fs::write(path, text).map_err(|e| e.to_string())
+            };
+            write(
+                &graph,
+                &liucast_graph::Graph::preset_local_mkv_1min()
+                    .to_lcg()
+                    .unwrap(),
+            )?;
+            write(
+                &profile,
+                r##"{"schema_version":1,"theme":{"foreground":"#ffffff","background":"#101010","accent":"#2200ff"},"nodes":[{"node":5,"kind":"label","x":0,"y":0,"width":90}]}"##,
+            )?;
+            write(
+                &events,
+                r#"{"schema_version":1,"events":[{"sequence":1,"kind":"label","node":5,"text":"Live"}]}"#,
+            )?;
+            write(&lut, "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n")?;
+            let path = |path: &std::path::Path| path.to_string_lossy().into_owned();
+            let widgets = [
+                "--profile".into(),
+                "widgets".into(),
+                "--graph".into(),
+                path(&graph),
+                "--widgets".into(),
+                path(&profile),
+                "--widget-events".into(),
+                path(&events),
+            ];
+            let assets = [
+                "--profile".into(),
+                "assets".into(),
+                "--lut".into(),
+                path(&lut),
+            ];
+            run(&widgets)?;
+            run(&assets)?;
+            for (file, args) in [
+                (&events, widgets.as_slice()),
+                (&profile, widgets.as_slice()),
+                (&lut, assets.as_slice()),
+            ] {
+                write(file, "corrupt")?;
+                match run(args) {
+                    Err(error) if error.contains(&path(file)) => {}
+                    other => {
+                        return Err(format!(
+                            "expected failure for {}: {other:?}",
+                            file.display()
+                        ))
+                    }
+                }
+            }
+            Ok(())
+        })();
+        for path in [&graph, &profile, &events, &lut] {
+            if path.exists() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        std::fs::remove_dir(&dir).unwrap();
+        result.unwrap();
+    }
 
     fn ready_info(
         kind: CaptureBackendKind,

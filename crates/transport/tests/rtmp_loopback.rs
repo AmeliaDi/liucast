@@ -3,6 +3,7 @@ use liucast_codec::{
     VideoCodec, VideoParameters,
 };
 use liucast_encoding::ByteWriter;
+use liucast_media::{EncodedRecordingConfig, PacketRecorder, RecordingContainer};
 use liucast_net::tls::test_support::{accept_tls, loopback_identity, Fault, LoopbackTlsConnector};
 use liucast_net::{NetError, TlsConnector, Transport};
 use liucast_rtmp::amf::{decode_amf, encode_amf};
@@ -11,10 +12,11 @@ use liucast_rtmp::{
     AmfValue, RtmpChunkDecoder, RtmpChunkWriter, RtmpMessage, MSG_AUDIO, MSG_COMMAND_AMF0,
     MSG_DATA_AMF0, MSG_SET_CHUNK_SIZE, MSG_VIDEO,
 };
-use liucast_stream::PacketSink;
+use liucast_stream::{Canvas, MultiStream, OutputConfig, PacketSink, SinkError, TransportKind};
 use liucast_transport::{RtmpSink, RtmpSinkConfig, RtmpsSink};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -264,6 +266,7 @@ fn ingest<T: Transport>(
     let chunk_size = decoder.read_message(transport).unwrap();
     assert_eq!(chunk_size.type_id, MSG_SET_CHUNK_SIZE);
     assert_eq!(chunk_size.payload, 4096_u32.to_be_bytes());
+    decoder.set_chunk_size(4096);
     (0..4)
         .map(|_| decoder.read_message(transport).unwrap())
         .collect()
@@ -364,6 +367,327 @@ fn trusted_rtmps_ingest(controls: bool) {
     let received = server.join().expect("trusted TLS ingest thread");
     result.expect("authenticated RTMPS sends fixture packets");
     assert_av(&received, &config);
+}
+
+struct RecordingSink(Arc<Mutex<PacketRecorder>>);
+
+impl PacketSink for RecordingSink {
+    fn send(&mut self, packet: &EncodedPacket) -> Result<(), SinkError> {
+        self.0
+            .lock()
+            .map_err(|_| SinkError::fatal("recording lock poisoned"))?
+            .write_packet(packet)
+            .map_err(|error| SinkError::fatal(error.to_string()))
+    }
+}
+
+fn wait_for_outputs(stream: &MultiStream, packets: u64, reconnects: u64) {
+    let start = Instant::now();
+    loop {
+        let stats = stream.stats();
+        if stats.iter().all(|output| {
+            if output.id == 3 {
+                output.packets_dropped == packets
+            } else {
+                output.packets_sent == packets
+                    && (output.id != 1 || output.reconnects == reconnects)
+            }
+        }) {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "local output deadline: {stats:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn shared_recording_and_rtmps(
+    config: RtmpSinkConfig,
+    mut video: EncodedPacket,
+    mut audio: EncodedPacket,
+) {
+    video.track_id = 1;
+    audio.track_id = 2;
+    let parameters = config.video.as_ref().unwrap().video.as_ref().unwrap();
+    let canvas = Canvas::new(
+        parameters.width,
+        parameters.height,
+        parameters.frame_rate.numerator / parameters.frame_rate.denominator,
+    );
+    let mut outputs: Vec<(OutputConfig, Box<dyn PacketSink>)> = Vec::new();
+    let mut servers = Vec::new();
+    let (received_first, first_receivers) = mpsc::channel();
+    for id in 1..=3 {
+        let seed = 20 + id as u8;
+        let identity = loopback_identity(seed);
+        let roots = vec![identity.root.clone()];
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let received_first = received_first.clone();
+        servers.push((
+            id,
+            thread::spawn(move || {
+                let mut transport =
+                    accept_tls(listener.try_clone().unwrap(), identity, Fault::None).unwrap();
+                let mut received = ingest(&mut transport, id == 3, false);
+                if id != 3 {
+                    assert_eq!(received.len(), 4);
+                    assert_eq!(received[2].type_id, MSG_VIDEO);
+                    assert_eq!(received[3].type_id, MSG_AUDIO);
+                    received_first.send(id).unwrap();
+                }
+                if id == 1 {
+                    drop(transport);
+                    let mut transport =
+                        accept_tls(listener, loopback_identity(seed), Fault::None).unwrap();
+                    received.extend(ingest(&mut transport, false, false));
+                } else if id == 2 {
+                    let mut decoder = RtmpChunkDecoder::new();
+                    decoder.set_chunk_size(4096);
+                    received.extend((0..2).map(|_| decoder.read_message(&mut transport).unwrap()));
+                }
+                drop(received_first);
+                received
+            }),
+        ));
+        let mut sink_config = config.clone();
+        sink_config.server_url = format!("rtmps://{address}/live");
+        let mut output = OutputConfig::new(id, format!("local TLS {id}"), canvas.clone());
+        output.video_bitrate_kbps = parameters.bitrate_kbps;
+        output.audio_bitrate_bps = config
+            .audio
+            .as_ref()
+            .unwrap()
+            .audio
+            .as_ref()
+            .unwrap()
+            .bitrate_bps;
+        output.transport = TransportKind::Rtmps;
+        output.destination = sink_config.server_url.clone();
+        output.reconnect.max_attempts = 0;
+        outputs.push((
+            output,
+            Box::new(RtmpsSink::new(
+                sink_config,
+                Box::new(LoopbackTlsConnector::new(address.port(), roots)),
+            )),
+        ));
+    }
+    let path = std::env::temp_dir().join(format!(
+        "liucast-shared-tls-{}-{}.mkv",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut recorder = PacketRecorder::new(EncodedRecordingConfig {
+        output_path: path.clone(),
+        container: RecordingContainer::Mkv,
+        tracks: vec![
+            liucast_container::TrackSpec::new(1, config.video.clone().unwrap()),
+            liucast_container::TrackSpec::new(2, config.audio.clone().unwrap()),
+        ],
+    });
+    recorder.start().unwrap();
+    let recorder = Arc::new(Mutex::new(recorder));
+    let mut file_output = OutputConfig::new(4, "local MKV", canvas);
+    file_output.video_bitrate_kbps = parameters.bitrate_kbps;
+    file_output.audio_bitrate_bps = config
+        .audio
+        .as_ref()
+        .unwrap()
+        .audio
+        .as_ref()
+        .unwrap()
+        .bitrate_bps;
+    file_output.transport = TransportKind::File;
+    outputs.push((file_output, Box::new(RecordingSink(Arc::clone(&recorder)))));
+    let mut stream = MultiStream::start(outputs).unwrap();
+    for packet in [&video, &audio] {
+        assert!(stream
+            .broadcast(packet)
+            .iter()
+            .all(|output| output.accepted));
+    }
+    wait_for_outputs(&stream, 2, 0);
+    // Confirm both receivers decoded the first A/V pair on their original
+    // connections before either reconnects or a second pair is broadcast.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut confirmed = [0; 2];
+    for id in &mut confirmed {
+        *id = first_receivers
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("simultaneous receiver A/V deadline");
+    }
+    confirmed.sort_unstable();
+    assert_eq!(confirmed, [1, 2]);
+    recorder.lock().unwrap().checkpoint().unwrap();
+    stream.reconnect(1).unwrap();
+    wait_for_outputs(&stream, 2, 1);
+    let video_duration = i64::try_from(video.duration).unwrap();
+    let audio_duration = i64::try_from(audio.duration).unwrap();
+    video.pts += video_duration;
+    video.dts += video_duration;
+    audio.pts += audio_duration;
+    audio.dts += audio_duration;
+    for packet in [&video, &audio] {
+        assert!(stream
+            .broadcast(packet)
+            .iter()
+            .all(|output| output.accepted));
+    }
+    wait_for_outputs(&stream, 4, 1);
+    for output in stream.stats() {
+        if output.id == 3 {
+            assert!(!output.connected);
+            assert!(!output.sent_av_on_same_connection);
+            assert_eq!(
+                (output.audio_packets_sent, output.video_packets_sent),
+                (0, 0)
+            );
+            let error = output
+                .last_error
+                .expect("rejected output has its own error");
+            assert!(!error.contains("fixture-local-only"));
+        } else {
+            assert!(output.connected);
+            assert!(output.sent_av_on_same_connection);
+            assert_eq!(
+                (output.audio_packets_sent, output.video_packets_sent),
+                (2, 2)
+            );
+            assert_eq!(output.packets_dropped, 0);
+            assert!(output.last_error.is_none());
+        }
+        assert_eq!(output.reconnects, u64::from(output.id == 1));
+    }
+    stream.stop();
+    assert!(recorder.lock().unwrap().finish().unwrap().bytes_written > 0);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let recording = liucast_mkv::parse_mkv(&bytes).unwrap();
+    assert_eq!(recording.blocks.len(), 4);
+    for (id, server) in servers {
+        let received = server.join().expect("shared local ingest thread");
+        if id == 3 {
+            assert!(received.is_empty());
+            continue;
+        }
+        assert_eq!(
+            &received[0].payload[5..],
+            config.video.as_ref().unwrap().codec_private
+        );
+        assert_eq!(
+            &received[1].payload[2..],
+            config.audio.as_ref().unwrap().codec_private
+        );
+        for (block_index, message_index) in [
+            (0, 2),
+            (1, 3),
+            (2, if id == 1 { 6 } else { 4 }),
+            (3, if id == 1 { 7 } else { 5 }),
+        ] {
+            let block = &recording.blocks[block_index];
+            let offset = if block.track_id == 1 { 5 } else { 2 };
+            assert_eq!(block.data, received[message_index].payload[offset..]);
+            if block.track_id == 2 {
+                assert_eq!(
+                    block.timestamp_ms,
+                    u64::from(received[message_index].timestamp)
+                );
+            }
+        }
+        if id == 1 {
+            assert_eq!(
+                received.len(),
+                8,
+                "reconnection resends both sequence headers"
+            );
+            assert_eq!(received[0].payload, received[4].payload);
+            assert_eq!(received[1].payload, received[5].payload);
+        } else {
+            assert_eq!(
+                received.len(),
+                6,
+                "healthy peer keeps its original connection"
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_encoded_packets_reach_mkv_and_two_tls_outputs_despite_a_rejected_peer() {
+    let (config, video, audio) = av_fixture(String::new());
+    shared_recording_and_rtmps(config, video.with_duration(33), audio.with_duration(21));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a usable VA-API H.264 device; run explicitly on the recording host"]
+fn native_h264_and_software_aac_share_mkv_and_authenticated_tls_outputs() {
+    use liucast_encoder::{
+        AudioBuffer, AudioSampleFormat, EncoderRegistry, EncoderSettings, PixelFormat,
+        SoftwareBackend, VaapiBackend, VideoFrame,
+    };
+    let video_parameters = VideoParameters::new(VideoCodec::H264, 1280, 720, FrameRate::fps(30));
+    let audio_parameters = AudioParameters::new(AudioCodec::AacLc, 48_000, 2);
+    let mut encoder = EncoderRegistry::new(vec![Box::new(VaapiBackend::new())])
+        .open(
+            &EncoderSettings::new(Some(video_parameters.clone()), None),
+            None,
+        )
+        .unwrap();
+    let frames = encoder
+        .session
+        .encode_video(&VideoFrame {
+            width: 1280,
+            height: 720,
+            format: PixelFormat::Rgba8,
+            stride: 1280 * 4,
+            pts: 0,
+            dts: 0,
+            timebase_num: 1,
+            timebase_den: 30,
+            data: vec![64; 1280 * 720 * 4],
+        })
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    let video = frames.into_iter().next().unwrap();
+    let mut encoder = EncoderRegistry::new(vec![Box::new(SoftwareBackend)])
+        .open(
+            &EncoderSettings::new(None, Some(audio_parameters.clone())),
+            None,
+        )
+        .unwrap();
+    let packets = encoder
+        .session
+        .encode_audio(&AudioBuffer {
+            sample_rate: 48_000,
+            channels: 2,
+            format: AudioSampleFormat::PcmS16Le,
+            pts: 0,
+            timebase_num: 1,
+            timebase_den: 48_000,
+            data: vec![0; 2048 * 4],
+        })
+        .unwrap();
+    let audio = packets
+        .into_iter()
+        .next()
+        .expect("AAC session produced a frame");
+    let config = RtmpSinkConfig {
+        server_url: String::new(),
+        stream_key: "fixture-local-only".into(),
+        timeout: Duration::from_secs(3),
+        video: Some(
+            liucast_codec::video::h264_config_from_keyframe(video_parameters, &video.data).unwrap(),
+        ),
+        audio: Some(CodecConfig::audio(audio_parameters).unwrap()),
+    };
+    shared_recording_and_rtmps(config, video, audio);
 }
 
 #[test]

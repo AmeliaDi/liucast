@@ -1,0 +1,253 @@
+namespace liucast_isobmff
+
+// v30: SampleEntry prefix before the already-serialized codec-specific child.
+pub fn sample_entry(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 6 || input[0] != 30 || input[1] > 1 || output.len() != 24 { return 2 }
+    let video = input[1] == 1
+    if input[4] > 65535 || (video && input[3] > 65535) { return 2 }
+    let prefix: u64 = if video { 86 } else { 36 }
+    let size = prefix + input[5].to_u64()
+    if size > 4294967295 { return 33 }
+    for i in 2..output.len() { output[i] = 0 }
+    output[2] = size.to_u32()
+    output[3] = input[2]
+    output[5] = 1
+    if video {
+        output[10] = (input[3] << 16) | input[4]
+        output[11] = 0x00480000
+        output[12] = 0x00480000
+        output[14] = 65536
+        output[22] = 24
+        output[23] = 0xffff0000
+    } else {
+        output[8] = (input[4] << 16) | 16
+        output[10] = input[3] << 16
+    }
+    output[0] = 30
+    output[1] = prefix.to_u32()
+    0
+}
+
+priv fn init_matrix(mut output: [u32], at: u64) {
+    output[at] = 65536
+    output[at + 4] = 65536
+    output[at + 8] = 1073741824
+}
+
+// v28: fixed movie/track boxes. v29 adds the track shell around variable data.
+pub fn init_boxes(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 2 { return 2 }
+    let movie = input[0] == 28 && input.len() == 2 && output.len() == 35
+    let old_track = input[0] == 28 && input.len() == 7 && output.len() == 40
+    let shell = input[0] == 29 && input.len() == 9 && output.len() == 91
+    if !movie && ((!old_track && !shell) || input[6] > 1) { return 2 }
+    let name = if shell { input[7].to_u64() + 1 } else { 0u64 }
+    let entry = if shell { input[8].to_u64() } else { 0u64 }
+    let media = if movie || input[6] == 1 { 20u64 } else { 16u64 }
+    let stsd = 16 + entry
+    let stbl = 8 + stsd + 68
+    let minf = 8 + media + 36 + stbl
+    let mdia = 8 + 32 + 32 + name + minf
+    let trak = 8 + 92 + mdia
+    if trak > 4294967295 { return 33 }
+    for i in 1..output.len() { output[i] = 0 }
+    if movie {
+        output[1] = 28
+        output[2] = 0x66747970
+        output[3] = 0x69736f6d
+        output[4] = 512
+        output[5] = 0x69736f6d
+        output[6] = 0x69736f36
+        output[7] = 0x6d703431
+        output[8] = 108
+        output[9] = 0x6d766864
+        output[13] = 1000
+        output[15] = 65536
+        output[16] = 0x01000000
+        init_matrix(mut output, 19)
+        output[34] = input[1]
+    } else {
+        output[1] = 92
+        output[2] = 0x746b6864
+        output[3] = 7
+        output[6] = input[1]
+        output[12] = if input[6] == 1 { 0 } else { 0x01000000 }
+        init_matrix(mut output, 13)
+        output[22] = input[2] << 16
+        output[23] = input[3] << 16
+        output[24] = 32
+        output[25] = 0x6d646864
+        output[29] = if input[4] == 0 { 1 } else { input[4] }
+        output[31] = 0x55c40000
+        output[32] = 32
+        output[33] = 0x74726578
+        output[35] = input[1]
+        output[36] = 1
+        output[37] = input[5]
+    }
+    if shell {
+        output[40] = trak.to_u32()
+        output[41] = 0x7472616b
+        output[42] = mdia.to_u32()
+        output[43] = 0x6d646961
+        output[44] = (32 + name).to_u32()
+        output[45] = 0x68646c72
+        output[48] = if media == 20 { 0x76696465 } else { 0x736f756e }
+        output[52] = minf.to_u32()
+        output[53] = 0x6d696e66
+        output[54] = media.to_u32()
+        output[55] = if media == 20 { 0x766d6864 } else { 0x736d6864 }
+        output[56] = if media == 20 { 1 } else { 0 }
+        output[59] = 36
+        output[60] = 0x64696e66
+        output[61] = 28
+        output[62] = 0x64726566
+        output[64] = 1
+        output[65] = 12
+        output[66] = 0x75726c20
+        output[67] = 1
+        output[68] = stbl.to_u32()
+        output[69] = 0x7374626c
+        output[70] = stsd.to_u32()
+        output[71] = 0x73747364
+        output[73] = 1
+        output[74] = 16
+        output[75] = 0x73747473
+        output[78] = 16
+        output[79] = 0x73747363
+        output[82] = 20
+        output[83] = 0x7374737a
+        output[87] = 16
+        output[88] = 0x7374636f
+    }
+    output[0] = input[0]
+    0
+}
+
+priv fn sample_stride(flags: u32) -> u64 {
+    let stride: u64 = 0
+    for i in 0..4u32 {
+        if (flags & (256u32 << i)) != 0 { stride = stride + 4 }
+    }
+    stride
+}
+
+// v27: flags, count, decode time, defaults, first-sample flags, then sample bytes.
+pub fn run_samples(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 10 || input[0] != 27 || input[2] == 0 || input[2] > 64 || input[8] > 1 { return 2 }
+    let count = input[2].to_u64()
+    let stride = sample_stride(input[1])
+    if input.len() != 10 + count * stride || output.len() != 3 + 6 * count { return 2 }
+    for i in 10..input.len() {
+        if input[i] > 255 { return 2 }
+    }
+    let time = input[3].to_u64() | (input[4].to_u64() << 32)
+    let max: u64 = 18446744073709551615
+    let cursor: u64 = 10
+    for i in 0..count {
+        let at = 3 + 6 * i
+        output[at] = time.to_u32()
+        output[at + 1] = (time >> 32).to_u32()
+        for field in 0..4u64 {
+            let value: u32 = if field == 3 { 0 }
+                else if field == 2 && i == 0 && input[8] == 1 { input[9] }
+                else { input[5 + field] }
+            if (input[1] & (256u32 << field.to_u32())) != 0 {
+                value = read_be(input, cursor, 4).to_u32()
+                cursor = cursor + 4
+            }
+            output[at + 2 + field] = value
+        }
+        let duration = output[at + 2].to_u64()
+        time = if duration > max - time { max } else { time + duration }
+    }
+    output[0] = 27
+    output[1] = time.to_u32()
+    output[2] = (time >> 32).to_u32()
+    0
+}
+
+// Engine v26: fragment metadata kind, payload length (low/high), bounded prefix.
+pub fn fragment_fields(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 4 || input.len() > 36 || input[0] != 26 || input[1] > 3 || output.len() != 8 { return 2 }
+    let size = input[2].to_u64() | (input[3].to_u64() << 32)
+    if input.len() - 4 != (if size < 32 { size } else { 32 }) { return 2 }
+    for i in 4..input.len() {
+        if input[i] > 255 { return 2 }
+    }
+    if size < 8 { return 30 }
+    let mode = input[1]
+    let flags = read_be(input, 5, 3).to_u32()
+    let word = read_be(input, 8, 4).to_u32()
+    if mode == 0 {
+        output[2] = word
+    } else if mode == 1 {
+        let offset: u64 = 8 + (if (flags & 1) != 0 { 8 } else { 0 }) + (if (flags & 2) != 0 { 4 } else { 0 })
+        let cursor = offset
+        for i in 0..3u64 {
+            if (flags & (8u32 << i.to_u32())) != 0 {
+                if size < cursor + 4 { return 30 }
+                output[4 + i] = read_be(input, 4 + cursor, 4).to_u32()
+                cursor = cursor + 4
+            }
+        }
+        if size < cursor { return 30 }
+        output[2] = word
+        output[3] = flags
+    } else if mode == 2 {
+        let wide = input[4] == 1
+        if wide && size < 12 { return 30 }
+        output[2] = if wide { read_be(input, 12, 4).to_u32() } else { word }
+        output[3] = if wide { word } else { 0 }
+    } else {
+        let offset: u64 = if (flags & 1) != 0 { 12 } else { 8 }
+        let first = (flags & 4) != 0
+        let header = offset + (if first { 4 } else { 0 })
+        if size < header { return 30 }
+        let stride = sample_stride(flags)
+        if stride == 0 {
+            if word > 16384 { return 32 }
+        } else if word.to_u64() > (size - header) / stride { return 31 }
+        output[2] = word
+        output[3] = flags
+        output[4] = header.to_u32()
+        output[5] = if first { read_be(input, 4 + offset, 4).to_u32() } else { 0 }
+    }
+    output[0] = 26
+    output[1] = mode
+    0
+}
+
+priv fn read_be(input: [u32], offset: u64, width: u64) -> u64 {
+    let number: u64 = 0
+    for index in offset..offset + width {
+        number = (number << 8) | input[index].to_u64()
+    }
+    number
+}
+
+// Engine v25: mode, parent bytes remaining (low/high), up to 16 header bytes.
+pub fn box_header(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 4 || input.len() > 20 || input[0] != 25 || input[1] > 1 || output.len() != 5 { return 2 }
+    let remain = input[2].to_u64() | (input[3].to_u64() << 32)
+    if input.len() - 4 != (if remain < 16 { remain } else { 16 }) { return 2 }
+    for i in 4..input.len() {
+        if input[i] > 255 { return 2 }
+    }
+    if remain < 8 { return 28 }
+    let outer = input[1] == 0
+    let short_size = read_be(input, 4, 4)
+    let width: u64 = if outer && short_size == 1 { 16 } else { 8 }
+    if remain < width { return 28 }
+    let size = if width == 16 { read_be(input, 12, 8) }
+        else if outer && short_size == 0 { remain }
+        else { short_size }
+    if size < width { return 29 }
+    if size > remain { return 30 }
+    output[0] = 25
+    output[1] = width.to_u32()
+    output[2] = read_be(input, 8, 4).to_u32()
+    output[3] = size.to_u32()
+    output[4] = (size >> 32).to_u32()
+    0
+}

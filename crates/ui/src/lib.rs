@@ -5,11 +5,11 @@
 //! tests. [`NativeBackend`] provides minimal X11/Win32 windows with an explicit
 //! headless fallback and never links GTK or another UI toolkit.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use liucast_core::{Rect, Scene, SceneId, SourceId};
-use liucast_graph::{Graph, NodeKind, NodeThumbnail};
+use liucast_graph::{Graph, NodeAvailability, NodeKind, NodeThumbnail};
 pub use liucast_ui_core::ViewMode;
 use liucast_ui_core::{
     AudioChannel, ChromeState, ConfigAction, ConfigState, InspectorControl, LeftTab, NodeInspector,
@@ -22,6 +22,7 @@ mod native;
 pub use native::design::{
     initial_state as blood_design_initial_state, transition as blood_design_transition,
 };
+pub use native::raster_widget_panel;
 pub use native::{NativeBackend, NativeBackendKind};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -52,6 +53,7 @@ pub enum UiEvent {
         size: [u32; 2],
     },
     StudioCut,
+    StudioControl(liucast_ui_core::StudioControl),
     StudioFade,
     UndoGraph,
     RedoGraph,
@@ -140,6 +142,7 @@ pub enum UiEvent {
         y: i32,
     },
     ToggleSubgraph(u32),
+    GroupSelectedNodes,
     BeginLink {
         node: u64,
         port: u8,
@@ -167,6 +170,14 @@ pub enum UiEvent {
     },
     EndMarquee,
     MoveNodes(Vec<(u64, i32, i32)>),
+    BeginNodeDrag(u64),
+    UpdateNodeDrag {
+        dx: i32,
+        dy: i32,
+    },
+    EndNodeDrag {
+        commit: bool,
+    },
     DeleteSelectedNodes,
     DisconnectNode(u64),
     DisconnectPort {
@@ -345,6 +356,7 @@ pub struct UiSnapshot {
     pub encoder_backend: Option<String>,
     pub view_mode: ViewMode,
     pub graph: Graph,
+    pub graph_availability: BTreeMap<u64, NodeAvailability>,
     pub selected_node: Option<u64>,
     pub graph_valid: bool,
     pub graph_status: String,
@@ -464,6 +476,12 @@ impl UiSnapshot {
             vram_total_bytes: snapshot.vram_total_bytes,
             encoder_backend,
             view_mode: snapshot.view_mode,
+            graph_availability: snapshot
+                .graph
+                .nodes
+                .iter()
+                .map(|node| (node.id, core.controller().node_availability(node.kind)))
+                .collect(),
             graph: snapshot.graph,
             selected_node: snapshot.selected_node,
             graph_valid: snapshot.graph_valid,
@@ -586,6 +604,7 @@ impl UiModel {
             // Editing events belong to the `UiCore` studio state, not to this
             // lightweight scene model.
             UiEvent::StudioCut
+            | UiEvent::StudioControl(_)
             | UiEvent::StudioFade
             | UiEvent::UndoGraph
             | UiEvent::RedoGraph
@@ -625,6 +644,7 @@ impl UiModel {
             | UiEvent::SelectNode(_)
             | UiEvent::MoveNode { .. }
             | UiEvent::ToggleSubgraph(_)
+            | UiEvent::GroupSelectedNodes
             | UiEvent::BeginLink { .. }
             | UiEvent::CompleteLink { .. }
             | UiEvent::CancelLink
@@ -637,6 +657,9 @@ impl UiModel {
             | UiEvent::UpdateMarquee { .. }
             | UiEvent::EndMarquee
             | UiEvent::MoveNodes(_)
+            | UiEvent::BeginNodeDrag(_)
+            | UiEvent::UpdateNodeDrag { .. }
+            | UiEvent::EndNodeDrag { .. }
             | UiEvent::DeleteSelectedNodes
             | UiEvent::DisconnectNode(_)
             | UiEvent::DisconnectPort { .. }
@@ -742,6 +765,7 @@ impl UiModel {
             encoder_backend: None,
             view_mode: ViewMode::Rapido,
             graph: Graph::default(),
+            graph_availability: BTreeMap::new(),
             selected_node: None,
             graph_valid: true,
             graph_status: String::new(),

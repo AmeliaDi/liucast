@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 
 use liucast_core::Point;
-use liucast_ui_core::{AudioChannel, ConfigAction, InspectorControl, ViewMode};
+use liucast_ui_core::{AudioChannel, ConfigAction, ViewMode};
 
 use super::{HitMap, InspectorRowAction, UiHit};
 use crate::UiEvent;
@@ -85,33 +85,24 @@ pub(crate) struct Modifiers {
 }
 
 enum PointerAction {
+    NodalDrag {
+        x: i32,
+        y: i32,
+        zoom: u16,
+    },
+    Pan {
+        x: i32,
+        y: i32,
+        pan_x: i32,
+        pan_y: i32,
+        zoom: u16,
+    },
     DesignResize(u32),
     Panels {
         left: u16,
         right: u16,
         monitors: u16,
         axis: u8,
-    },
-    Drag,
-    Resize {
-        widget: u64,
-        origin_x: f64,
-        origin_y: f64,
-    },
-    /// Moves a graph node; the offset is the pointer position inside the node
-    /// box in graph-local pixels, so the node never jumps to the cursor.
-    DragNode {
-        node: u64,
-        off_x: i32,
-        off_y: i32,
-    },
-    /// Moves every node of a multi-selection by the same delta, keeping the
-    /// relative layout; `origins` holds graph-local positions at press time.
-    DragNodes {
-        anchor: u64,
-        off_x: i32,
-        off_y: i32,
-        origins: Vec<(u64, i32, i32)>,
     },
     /// Marquee box selection over empty graph canvas.
     Marquee,
@@ -249,16 +240,21 @@ impl Interaction {
         mods: Modifiers,
         out: &mut VecDeque<UiEvent>,
     ) {
+        self.cancel_node_drag(out);
+        let (x, y) = hitmap.logical_point(x, y);
         let (x, y) = clamp_window(hitmap, x, y);
         let Some(hit) = hitmap.hit(x, y) else {
             // Clicking empty graph canvas cancels a pending link and starts a
             // marquee box that selects intersecting nodes on release.
-            if hitmap.graph_panel.width > 0.0
+            if !self.config_open
+                && hitmap.graph_panel.width > 0.0
                 && hitmap
                     .graph_panel
                     .contains(Point::new(f64::from(x), f64::from(y)))
             {
-                let (gx, gy) = hitmap.to_graph(x, y);
+                let Some([gx, gy]) = hitmap.to_graph(x, y) else {
+                    return;
+                };
                 let (gx, gy) = (gx.max(0), gy.max(0));
                 out.push_back(UiEvent::CancelLink);
                 out.push_back(UiEvent::BeginMarquee { x: gx, y: gy });
@@ -289,11 +285,7 @@ impl Interaction {
                 }
             }
             UiHit::StudioCut => out.push_back(UiEvent::StudioCut),
-            UiHit::SourceNode(id) => out.push_back(UiEvent::SelectNode(id)),
-            UiHit::Setup(open) => out.push_back(UiEvent::ShowStudioSetup(open)),
-            UiHit::SidebarPage { scenes, sources } => {
-                out.push_back(UiEvent::SetStudioSidebar { scenes, sources })
-            }
+            UiHit::StudioControl(control) => out.push_back(UiEvent::StudioControl(control)),
             UiHit::UndoGraph => out.push_back(UiEvent::UndoGraph),
             UiHit::RedoGraph => out.push_back(UiEvent::RedoGraph),
             UiHit::Viewport { zoom, x, y } => out.push_back(UiEvent::SetGraphViewport {
@@ -325,19 +317,10 @@ impl Interaction {
                 UiEvent::Emit
             }),
             UiHit::Canvas(id) => out.push_back(UiEvent::SelectCanvas(id)),
-            UiHit::ToggleDither => out.push_back(UiEvent::ToggleDither),
-            UiHit::ToggleNoise => out.push_back(UiEvent::ToggleNoise),
-            UiHit::ToggleMock => out.push_back(UiEvent::ToggleMock),
             UiHit::SaveLayout => out.push_back(UiEvent::SaveLayout),
-            UiHit::AddWidget(kind) => out.push_back(UiEvent::AddWidget(kind)),
-            UiHit::SelectModule(kind) => out.push_back(UiEvent::SelectModule(kind)),
             UiHit::ModuleConfig(kind) => out.push_back(UiEvent::OpenConfigModule(kind)),
             UiHit::ModuleToggle(kind) => out.push_back(UiEvent::ToggleModule(kind)),
             UiHit::Scene(id) => out.push_back(UiEvent::SelectScene(id)),
-            UiHit::LayerUp(id) => out.push_back(UiEvent::LayerUp(id)),
-            UiHit::LayerDown(id) => out.push_back(UiEvent::LayerDown(id)),
-            UiHit::LayerVisible(id) => out.push_back(UiEvent::LayerToggleVisible(id)),
-            UiHit::LayerLock(id) => out.push_back(UiEvent::LayerToggleLock(id)),
             UiHit::MuteMic => out.push_back(UiEvent::ToggleMute(AudioChannel::Mic)),
             UiHit::MuteSystem => out.push_back(UiEvent::ToggleMute(AudioChannel::System)),
             UiHit::MuteMaster => out.push_back(UiEvent::ToggleMute(AudioChannel::Master)),
@@ -349,54 +332,12 @@ impl Interaction {
                 out.push_back(UiEvent::ChannelGainDelta { channel, delta: 1 })
             }
             UiHit::ConfigClose => out.push_back(UiEvent::CloseConfig),
-            UiHit::ConfigFocusText => out.push_back(UiEvent::Config(ConfigAction::FocusText)),
-            UiHit::ConfigWidgetSize(delta) => {
-                out.push_back(UiEvent::Config(ConfigAction::WidgetSizeDelta(delta)));
-            }
-            UiHit::ConfigWidgetOpacity(delta) => {
-                out.push_back(UiEvent::Config(ConfigAction::WidgetOpacityDelta(delta)));
-            }
-            UiHit::ConfigSafeSnap => {
-                out.push_back(UiEvent::Config(ConfigAction::WidgetSafeSnapToggle));
-            }
             UiHit::ConfigOutputFormat => {
                 out.push_back(UiEvent::Config(ConfigAction::OutputFormatToggle));
             }
             UiHit::ConfigOutputBitrate(delta) => {
                 out.push_back(UiEvent::Config(ConfigAction::OutputBitrateDelta(delta)));
             }
-            UiHit::Widget { id } => {
-                out.push_back(UiEvent::SelectWidget(id));
-                // Only canvas widgets start a drag; layer rows in the left
-                // panel merely select. `WidgetCanvas::begin_drag` stores the
-                // pointer offset itself and `drag_to` expects raw canvas
-                // pointer coordinates, so `DragTo` must not add it again.
-                if hitmap
-                    .canvas_screen
-                    .contains(Point::new(f64::from(x), f64::from(y)))
-                {
-                    if let Some((cx, cy)) = hitmap.to_canvas(x, y) {
-                        out.push_back(UiEvent::BeginDrag {
-                            widget: id,
-                            x: cx,
-                            y: cy,
-                        });
-                        self.pointer = Some(PointerAction::Drag);
-                    }
-                }
-            }
-            UiHit::Grip { id } => {
-                out.push_back(UiEvent::SelectWidget(id));
-                if let Some((rx, ry)) = widget_canvas_origin(hitmap, id) {
-                    self.pointer = Some(PointerAction::Resize {
-                        widget: id,
-                        origin_x: rx,
-                        origin_y: ry,
-                    });
-                }
-            }
-            UiHit::ViewMode(mode) => out.push_back(UiEvent::SetViewMode(mode)),
-            UiHit::GraphPreset => out.push_back(UiEvent::ApplyGraphPreset),
             UiHit::GraphNode(id) => {
                 if mods.alt {
                     // Alt+click: quick disconnect of every cable on the node.
@@ -404,46 +345,16 @@ impl Interaction {
                 } else if mods.shift || mods.ctrl {
                     // Ctrl/Shift+click: add or remove from the selection set.
                     out.push_back(UiEvent::ToggleNodeSelection(id));
-                } else if hitmap.selected_nodes.len() > 1 && hitmap.selected_nodes.contains(&id) {
-                    // Drag the whole selection as one rigid group.
-                    if let Some((nx, ny, nw, nh)) = graph_node_rect(hitmap, id) {
-                        let (gx, gy) = hitmap.to_graph(x, y);
-                        let off_x = gx - nx;
-                        let off_y = gy - ny;
-                        if off_x >= 0 && off_y >= 0 && off_x < nw && off_y < nh {
-                            let origins: Vec<(u64, i32, i32)> = hitmap
-                                .selected_nodes
-                                .iter()
-                                .filter_map(|selected| {
-                                    hitmap
-                                        .graph_nodes
-                                        .iter()
-                                        .find(|(node, _, _)| node == selected)
-                                        .map(|(node, gx, gy)| (*node, *gx, *gy))
-                                })
-                                .collect();
-                            self.pointer = Some(PointerAction::DragNodes {
-                                anchor: id,
-                                off_x,
-                                off_y,
-                                origins,
-                            });
-                        }
-                    }
                 } else {
-                    out.push_back(UiEvent::SelectNode(id));
-                    if let Some((nx, ny, nw, nh)) = graph_node_rect(hitmap, id) {
-                        let (gx, gy) = hitmap.to_graph(x, y);
-                        let off_x = gx - nx;
-                        let off_y = gy - ny;
-                        if off_x >= 0 && off_y >= 0 && off_x < nw && off_y < nh {
-                            self.pointer = Some(PointerAction::DragNode {
-                                node: id,
-                                off_x,
-                                off_y,
-                            });
-                        }
+                    if !hitmap.selected_nodes.contains(&id) {
+                        out.push_back(UiEvent::SelectNode(id));
                     }
+                    out.push_back(UiEvent::BeginNodeDrag(id));
+                    self.pointer = Some(PointerAction::NodalDrag {
+                        x,
+                        y,
+                        zoom: hitmap.graph_zoom_percent,
+                    });
                 }
             }
             UiHit::GraphPortOut { node, port } => {
@@ -468,6 +379,10 @@ impl Interaction {
                         port,
                         out: false,
                     });
+                } else if mods.ctrl {
+                    out.push_back(UiEvent::StudioControl(
+                        liucast_ui_core::StudioControl::PinInput { node, port },
+                    ));
                 } else {
                     out.push_back(UiEvent::CompleteLink {
                         node,
@@ -477,23 +392,16 @@ impl Interaction {
                 }
             }
             UiHit::GraphSubgraph(id) => out.push_back(UiEvent::ToggleSubgraph(id)),
-            UiHit::NodeBypass(node) => out.push_back(UiEvent::ToggleNodeBypass(node)),
-            UiHit::NodeMute(node) => out.push_back(UiEvent::ToggleNodeMute(node)),
-            UiHit::NodeSolo(node) => out.push_back(UiEvent::ToggleNodeSolo(node)),
             UiHit::GraphSnap => out.push_back(UiEvent::ToggleSnapGrid),
             UiHit::GraphSearch => out.push_back(UiEvent::TogglePalette),
             UiHit::GraphPaletteCategory(category) => {
                 out.push_back(UiEvent::SetPaletteCategory(category));
             }
             UiHit::GraphPaletteAdd(kind) => out.push_back(UiEvent::PaletteAdd(kind)),
-            UiHit::AddNode(kind) => out.push_back(UiEvent::PaletteAdd(kind)),
+            UiHit::GraphGroup => out.push_back(UiEvent::GroupSelectedNodes),
             UiHit::SceneAdd => out.push_back(UiEvent::CreateScene),
             UiHit::SceneDup(id) => out.push_back(UiEvent::DuplicateScene(id)),
             UiHit::SceneRename(id) => out.push_back(UiEvent::BeginRenameScene(id)),
-            UiHit::LayerLink(id) => match hitmap.selected_node {
-                Some(node) => out.push_back(UiEvent::LinkLayerNode { widget: id, node }),
-                None => out.push_back(UiEvent::UnlinkLayerNode(id)),
-            },
             UiHit::InspectorRow(control, action) => {
                 if let Some(node) = hitmap.inspector_node {
                     match action {
@@ -526,62 +434,6 @@ impl Interaction {
                     }
                 }
             }
-            UiHit::InspectorDec(control) => {
-                if let Some(node) = hitmap.inspector_node {
-                    match control {
-                        InspectorControl::Crop => {
-                            out.push_back(UiEvent::NodeCropDelta { node, delta: -5 });
-                        }
-                        InspectorControl::Scale => {
-                            out.push_back(UiEvent::NodeScaleDelta { node, delta: -1 });
-                        }
-                        InspectorControl::Gain => {
-                            out.push_back(UiEvent::NodeGainDelta { node, delta: -1 });
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            UiHit::InspectorInc(control) => {
-                if let Some(node) = hitmap.inspector_node {
-                    match control {
-                        InspectorControl::Crop => {
-                            out.push_back(UiEvent::NodeCropDelta { node, delta: 5 });
-                        }
-                        InspectorControl::Scale => {
-                            out.push_back(UiEvent::NodeScaleDelta { node, delta: 1 });
-                        }
-                        InspectorControl::Gain => {
-                            out.push_back(UiEvent::NodeGainDelta { node, delta: 1 });
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            UiHit::InspectorToggle(control) => {
-                if let Some(node) = hitmap.inspector_node {
-                    match control {
-                        InspectorControl::Mute => {
-                            out.push_back(UiEvent::ToggleNodeParamMute(node));
-                        }
-                        InspectorControl::Mock => out.push_back(UiEvent::ToggleNodeMock(node)),
-                        _ => {}
-                    }
-                }
-            }
-            UiHit::InspectorFocus(control) => {
-                if let Some(node) = hitmap.inspector_node {
-                    match control {
-                        InspectorControl::Text => {
-                            out.push_back(UiEvent::ToggleNodeTextFocus(node));
-                        }
-                        InspectorControl::Ingest => {
-                            out.push_back(UiEvent::ToggleNodeIngestFocus(node));
-                        }
-                        _ => {}
-                    }
-                }
-            }
         }
         self.redraw = true;
     }
@@ -593,10 +445,57 @@ impl Interaction {
         y: i32,
         out: &mut VecDeque<UiEvent>,
     ) {
+        let (x, y) = hitmap.logical_point(x, y);
         let Some(action) = &self.pointer else {
             return;
         };
+        if let PointerAction::NodalDrag {
+            x: start_x,
+            y: start_y,
+            zoom,
+        } = *action
+        {
+            let Some([dx, dy]) = super::graph_pointer(
+                liucast_blood::GraphPointerTransform::Delta,
+                zoom,
+                [x, y],
+                [start_x, start_y],
+            ) else {
+                self.cancel_node_drag(out);
+                return;
+            };
+            if matches!(out.back(), Some(UiEvent::UpdateNodeDrag { .. })) {
+                out.pop_back();
+            }
+            out.push_back(UiEvent::UpdateNodeDrag { dx, dy });
+            self.redraw = true;
+            return;
+        }
         let (x, y) = clamp_window(hitmap, x, y);
+        if let PointerAction::Pan {
+            x: start_x,
+            y: start_y,
+            pan_x,
+            pan_y,
+            zoom,
+        } = *action
+        {
+            let Some([pan_x, pan_y]) = super::graph_pointer(
+                liucast_blood::GraphPointerTransform::Pan([pan_x, pan_y]),
+                zoom,
+                [x, y],
+                [start_x, start_y],
+            ) else {
+                return;
+            };
+            out.push_back(UiEvent::SetGraphViewport {
+                zoom_percent: zoom,
+                pan_x,
+                pan_y,
+            });
+            self.redraw = true;
+            return;
+        }
         if let PointerAction::DesignResize(action) = action {
             out.push_back(UiEvent::DesignAction {
                 action: *action,
@@ -614,103 +513,150 @@ impl Interaction {
             axis,
         } = action
         {
-            out.push_back(UiEvent::SetStudioPanels {
-                left: if *axis == 0 {
-                    (x - 17).clamp(148, hitmap.window.0 / 4) as u16
-                } else {
-                    *left
-                },
-                right: if *axis == 1 {
-                    (hitmap.window.0 - x - 23).clamp(180, hitmap.window.0 / 4) as u16
-                } else {
-                    *right
-                },
-                monitors: if *axis == 2 {
-                    (y - 50).clamp(130, hitmap.window.1 / 3) as u16
-                } else {
-                    *monitors
-                },
-            });
-            self.redraw = true;
-            return;
-        }
-        if let PointerAction::DragNode { node, off_x, off_y } = action {
-            let (gx, gy) = hitmap.to_graph(x, y);
-            let (gx, gy) = (gx - off_x, gy - off_y);
-            out.push_back(UiEvent::MoveNode {
-                node: *node,
-                x: gx.max(0),
-                y: gy.max(0),
-            });
-            self.redraw = true;
-            return;
-        }
-        if let PointerAction::DragNodes {
-            anchor,
-            off_x,
-            off_y,
-            origins,
-        } = action
-        {
-            let (gx, gy) = hitmap.to_graph(x, y);
-            let (gx, gy) = (gx - off_x, gy - off_y);
-            let Some((_, anchor_x, anchor_y)) =
-                origins.iter().find(|(node, _, _)| node == anchor).copied()
-            else {
-                return;
+            let (extent, cursor) = if *axis == 2 {
+                (hitmap.window.1, y)
+            } else {
+                (hitmap.window.0, x)
             };
-            let dx = gx - anchor_x;
-            let dy = gy - anchor_y;
-            let positions: Vec<(u64, i32, i32)> = origins
-                .iter()
-                .map(|(node, ox, oy)| (*node, (ox + dx).max(0), (oy + dy).max(0)))
-                .collect();
-            out.push_back(UiEvent::MoveNodes(positions));
+            match liucast_blood::studio_panel_resize(*axis, extent as u32, cursor as u32) {
+                Ok(size) => {
+                    let mut sizes = [*left, *right, *monitors];
+                    sizes[usize::from(*axis)] = size;
+                    let [left, right, monitors] = sizes;
+                    out.push_back(UiEvent::SetStudioPanels {
+                        left,
+                        right,
+                        monitors,
+                    });
+                }
+                Err(error) => {
+                    liucast_log::warn!("ui", "ajuste del panel no disponible: {error}");
+                    return;
+                }
+            }
             self.redraw = true;
             return;
         }
         if let PointerAction::Marquee = action {
-            let (gx, gy) = hitmap.to_graph(x, y);
+            let Some([gx, gy]) = hitmap.to_graph(x, y) else {
+                return;
+            };
             out.push_back(UiEvent::UpdateMarquee { x: gx, y: gy });
             self.redraw = true;
-            return;
         }
-        let Some((cx, cy)) = hitmap.to_canvas(x, y) else {
-            return;
-        };
-        match action {
-            PointerAction::Drag => out.push_back(UiEvent::DragTo { x: cx, y: cy }),
-            PointerAction::Resize {
-                widget,
-                origin_x,
-                origin_y,
-            } => out.push_back(UiEvent::ResizeWidget {
-                widget: *widget,
-                width: (cx - origin_x).max(16.0),
-                height: (cy - origin_y).max(16.0),
-            }),
-            PointerAction::DragNode { .. }
-            | PointerAction::DragNodes { .. }
-            | PointerAction::Marquee
-            | PointerAction::Panels { .. }
-            | PointerAction::DesignResize(_) => {}
-        }
-        self.redraw = true;
     }
 
     pub(crate) fn pointer_up(&mut self, out: &mut VecDeque<UiEvent>) {
         if let Some(action) = self.pointer.take() {
             match action {
-                PointerAction::Drag => out.push_back(UiEvent::EndDrag),
                 PointerAction::Marquee => out.push_back(UiEvent::EndMarquee),
-                PointerAction::DragNode { .. }
-                | PointerAction::DragNodes { .. }
-                | PointerAction::Resize { .. }
+                PointerAction::NodalDrag { .. } => {
+                    out.push_back(UiEvent::EndNodeDrag { commit: true })
+                }
+                PointerAction::Pan { .. }
                 | PointerAction::Panels { .. }
                 | PointerAction::DesignResize(_) => {}
             }
+
             self.redraw = true;
         }
+    }
+
+    pub(crate) fn pointer_release(
+        &mut self,
+        map: &HitMap,
+        x: i32,
+        y: i32,
+        out: &mut VecDeque<UiEvent>,
+    ) {
+        if matches!(self.pointer, Some(PointerAction::NodalDrag { .. })) {
+            self.pointer_move(map, x, y, out);
+        }
+        self.pointer_up(out);
+    }
+
+    pub(crate) fn cancel_node_drag(&mut self, out: &mut VecDeque<UiEvent>) -> bool {
+        if !matches!(self.pointer, Some(PointerAction::NodalDrag { .. })) {
+            return false;
+        }
+        self.pointer = None;
+        out.push_back(UiEvent::EndNodeDrag { commit: false });
+        self.redraw = true;
+        true
+    }
+
+    pub(crate) fn pan_start(&mut self, map: &HitMap, x: i32, y: i32) {
+        let (x, y) = map.logical_point(x, y);
+        if self.pointer.is_none() && Self::in_nodal_canvas(map, x, y) {
+            self.pointer = Some(PointerAction::Pan {
+                x,
+                y,
+                pan_x: map.graph_pan_x,
+                pan_y: map.graph_pan_y,
+                zoom: map.graph_zoom_percent,
+            });
+        }
+    }
+
+    pub(crate) fn pan_end(&mut self) {
+        if matches!(self.pointer, Some(PointerAction::Pan { .. })) {
+            self.pointer = None;
+        }
+    }
+
+    pub(crate) fn wheel(
+        &mut self,
+        map: &HitMap,
+        x: i32,
+        y: i32,
+        steps: i32,
+        out: &mut VecDeque<UiEvent>,
+    ) {
+        let (x, y) = map.logical_point(x, y);
+        if steps == 0 || self.pointer.is_some() || !Self::in_nodal_canvas(map, x, y) {
+            return;
+        }
+        let pending = match out.back() {
+            Some(UiEvent::SetGraphViewport {
+                zoom_percent,
+                pan_x,
+                pan_y,
+            }) => Some((*zoom_percent, *pan_x, *pan_y)),
+            _ => None,
+        };
+        let (previous, pan_x, pan_y) =
+            pending.unwrap_or((map.graph_zoom_percent, map.graph_pan_x, map.graph_pan_y));
+        let (zoom, [pan_x, pan_y]) = match liucast_blood::studio_graph_zoom(
+            previous,
+            steps,
+            [
+                x.saturating_sub(map.graph_panel.x as i32),
+                y.saturating_sub(map.graph_panel.y as i32),
+            ],
+            [pan_x, pan_y],
+        ) {
+            Ok(viewport) => viewport,
+            Err(error) => {
+                liucast_log::warn!("ui", "zoom del grafo no disponible: {error}");
+                return;
+            }
+        };
+        if zoom == previous {
+            return;
+        }
+        if pending.is_some() {
+            out.pop_back();
+        }
+        out.push_back(UiEvent::SetGraphViewport {
+            zoom_percent: zoom,
+            pan_x,
+            pan_y,
+        });
+        self.redraw = true;
+    }
+
+    fn in_nodal_canvas(map: &HitMap, x: i32, y: i32) -> bool {
+        map.nodal && map.graph_panel.contains(Point::new(x.into(), y.into()))
     }
 
     #[cfg(any(target_os = "windows", test))]
@@ -719,6 +665,9 @@ impl Interaction {
     }
 
     pub(crate) fn key_with(&mut self, key: Key, mods: Modifiers, out: &mut VecDeque<UiEvent>) {
+        if self.cancel_node_drag(out) && key == Key::Escape {
+            return;
+        }
         if self.design_mode {
             if self.design_lut_editing
                 || self.design_oauth_editing
@@ -827,6 +776,7 @@ impl Interaction {
                 Key::Char('y' | 'Y') => Some(UiEvent::RedoGraph),
                 Key::Char('s' | 'S') => Some(UiEvent::SaveLayout),
                 Key::Char('f' | 'F') => Some(UiEvent::TogglePalette),
+                Key::Char('g' | 'G') => Some(UiEvent::GroupSelectedNodes),
                 _ => None,
             };
             if let Some(event) = event {
@@ -883,8 +833,17 @@ impl Interaction {
                     self.redraw = true;
                     return;
                 }
-                Key::Escape => {
+                Key::Escape | Key::Tab => {
                     out.push_back(UiEvent::TogglePalette);
+                    self.redraw = true;
+                    return;
+                }
+                Key::Digit1 | Key::Digit2 => {
+                    out.push_back(UiEvent::PaletteChar(if key == Key::Digit1 {
+                        '1'
+                    } else {
+                        '2'
+                    }));
                     self.redraw = true;
                     return;
                 }
@@ -944,45 +903,6 @@ impl Interaction {
 }
 
 /// Graph-local rectangle of the node, including the unclipped drag origin.
-fn graph_node_rect(hitmap: &HitMap, id: u64) -> Option<(i32, i32, i32, i32)> {
-    if hitmap.graph_panel.width <= 0.0 {
-        return None;
-    }
-    hitmap.graph_nodes.iter().find_map(|(node, x, y)| {
-        (*node == id).then_some((*x, *y, super::NODE_WIDTH, super::NODE_HEIGHT))
-    })
-}
-
-/// Top-left corner of a canvas widget's on-screen rectangle, expressed in
-/// canvas pixels, derived from the rendered hit map. Layer rows in the left
-/// panel also expose `UiHit::Widget`; those live outside the canvas screen rect
-/// and are skipped.
-fn widget_canvas_origin(hitmap: &HitMap, id: u64) -> Option<(f64, f64)> {
-    let sx = hitmap.canvas_screen.width;
-    let sy = hitmap.canvas_screen.height;
-    if sx <= 0.0 || sy <= 0.0 {
-        return None;
-    }
-    hitmap.regions.iter().find_map(|region| match region.hit {
-        UiHit::Widget { id: found } if found == id => {
-            let inside_canvas = region.rect.x >= hitmap.canvas_screen.x - 0.5
-                && region.rect.y >= hitmap.canvas_screen.y - 0.5
-                && region.rect.x + region.rect.width
-                    <= hitmap.canvas_screen.x + hitmap.canvas_screen.width + 0.5
-                && region.rect.y + region.rect.height
-                    <= hitmap.canvas_screen.y + hitmap.canvas_screen.height + 0.5;
-            if !inside_canvas {
-                return None;
-            }
-            Some((
-                (region.rect.x - hitmap.canvas_screen.x) / sx * hitmap.canvas_width,
-                (region.rect.y - hitmap.canvas_screen.y) / sy * hitmap.canvas_height,
-            ))
-        }
-        _ => None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1114,8 +1034,7 @@ mod tests {
 
     use super::*;
     use liucast_graph::{NodeKind, WidgetNodeKind};
-    use liucast_ui_core::{LeftTab, PaletteCategory, UiCore, UiCoreEvent, UiModuleKind};
-    use liucast_widget::WidgetKind;
+    use liucast_ui_core::{InspectorControl, PaletteCategory, UiCore, UiCoreEvent, UiModuleKind};
 
     fn hitmap_for(core: &UiCore) -> HitMap {
         let snapshot = crate::UiSnapshot::from_core(core);
@@ -1211,131 +1130,9 @@ mod tests {
     }
 
     #[test]
-    fn dragging_a_widget_sends_raw_pointer_coordinates() {
-        let mut core = UiCore::default();
-        let id = core.add_widget(WidgetKind::Camera).unwrap();
-        let hitmap = hitmap_for(&core);
-        let widget_region = hitmap
-            .regions
-            .iter()
-            .find(|region| region.hit == UiHit::Widget { id } && region.rect.height > 13.0)
-            .unwrap();
-        let x = (widget_region.rect.x + widget_region.rect.width / 2.0) as i32;
-        let y = (widget_region.rect.y + widget_region.rect.height / 2.0) as i32;
-        let mut interaction = Interaction::new();
-        let mut events = VecDeque::new();
-        interaction.pointer_down(&hitmap, x, y, &mut events);
-        assert!(events.contains(&UiEvent::SelectWidget(id)));
-        let begin = events
-            .iter()
-            .find_map(|event| match event {
-                UiEvent::BeginDrag { widget, x, y } if *widget == id => Some((*x, *y)),
-                _ => None,
-            })
-            .expect("begin drag");
-        events.clear();
-        interaction.pointer_move(&hitmap, x + 20, y + 5, &mut events);
-        let dragged = events
-            .iter()
-            .find_map(|event| match event {
-                UiEvent::DragTo { x, y } => Some((*x, *y)),
-                _ => None,
-            })
-            .expect("drag move");
-        let (end_x, end_y) = hitmap.to_canvas(x + 20, y + 5).unwrap();
-        assert!((dragged.0 - end_x).abs() < 1e-6);
-        assert!((dragged.1 - end_y).abs() < 1e-6);
-        assert!(dragged.0 > begin.0, "pointer moved right in canvas coords");
-        events.clear();
-        interaction.pointer_up(&mut events);
-        assert_eq!(events.pop_front(), Some(UiEvent::EndDrag));
-    }
-
-    #[test]
-    fn layer_rows_select_without_starting_a_drag() {
-        let mut core = UiCore::default();
-        let id = core.add_widget(WidgetKind::Alert).unwrap();
-        core.apply(UiCoreEvent::SelectLeftTab(LeftTab::Layers))
-            .unwrap();
-        let hitmap = hitmap_for(&core);
-        let mut interaction = Interaction::new();
-        let mut events = VecDeque::new();
-        let (x, y) = center_of(&hitmap, UiHit::Widget { id });
-        interaction.pointer_down(&hitmap, x, y, &mut events);
-        assert_eq!(events.pop_front(), Some(UiEvent::SelectWidget(id)));
-        assert!(events.is_empty(), "panel rows must not begin a canvas drag");
-    }
-
-    #[test]
-    fn layer_buttons_and_simultaneous_scenes_map_to_core_events() {
-        let mut core = UiCore::default();
-        let id = core.add_widget(WidgetKind::Alert).unwrap();
-        core.apply(UiCoreEvent::SelectLeftTab(LeftTab::Layers))
-            .unwrap();
-        let hitmap = hitmap_for(&core);
-        let mut interaction = Interaction::new();
-        let mut events = VecDeque::new();
-        let (x, y) = center_of(&hitmap, UiHit::LayerUp(id));
-        interaction.pointer_down(&hitmap, x, y, &mut events);
-        assert_eq!(events.pop_front(), Some(UiEvent::LayerUp(id)));
-        let (x, y) = center_of(&hitmap, UiHit::LayerDown(id));
-        interaction.pointer_down(&hitmap, x, y, &mut events);
-        assert_eq!(events.pop_front(), Some(UiEvent::LayerDown(id)));
-        let (x, y) = center_of(&hitmap, UiHit::LayerVisible(id));
-        interaction.pointer_down(&hitmap, x, y, &mut events);
-        assert_eq!(events.pop_front(), Some(UiEvent::LayerToggleVisible(id)));
-        let (x, y) = center_of(&hitmap, UiHit::LayerLock(id));
-        interaction.pointer_down(&hitmap, x, y, &mut events);
-        assert_eq!(events.pop_front(), Some(UiEvent::LayerToggleLock(id)));
-        let (x, y) = center_of(&hitmap, UiHit::Scene(1));
-        interaction.pointer_down(&hitmap, x, y, &mut events);
-        assert_eq!(events.pop_front(), Some(UiEvent::SelectScene(1)));
-    }
-
-    #[test]
-    fn module_card_cfg_and_toggle_are_separate_targets() {
-        let core = UiCore::default();
-        let hitmap = hitmap_for(&core);
-        let mut interaction = Interaction::new();
-        let mut events = VecDeque::new();
-        let (x, y) = center_of(&hitmap, UiHit::ModuleConfig(UiModuleKind::Twitch));
-        interaction.pointer_down(&hitmap, x, y, &mut events);
-        assert_eq!(
-            events.pop_front(),
-            Some(UiEvent::OpenConfigModule(UiModuleKind::Twitch))
-        );
-        let (x, y) = center_of(&hitmap, UiHit::ModuleToggle(UiModuleKind::Twitch));
-        interaction.pointer_down(&hitmap, x, y, &mut events);
-        assert_eq!(
-            events.pop_front(),
-            Some(UiEvent::ToggleModule(UiModuleKind::Twitch))
-        );
-        let (x, y) = center_of(&hitmap, UiHit::SelectModule(UiModuleKind::Twitch));
-        interaction.pointer_down(&hitmap, x, y, &mut events);
-        assert_eq!(
-            events.pop_front(),
-            Some(UiEvent::SelectModule(UiModuleKind::Twitch))
-        );
-    }
-
-    #[test]
     fn mixer_mute_buttons_map_to_audio_channels() {
         let core = UiCore::default();
-        let mut hitmap = hitmap_for(&core);
-        assert!(!hitmap
-            .regions
-            .iter()
-            .any(|region| region.hit == UiHit::MuteSystem));
-        // Preserve future loopback handler coverage without exposing inactive UI controls.
-        for (x, hit) in [
-            (0.0, UiHit::MuteSystem),
-            (24.0, UiHit::GainUp(AudioChannel::System)),
-        ] {
-            hitmap.regions.push(super::super::HotRegion {
-                rect: liucast_core::Rect::new(x, 0.0, 20.0, 20.0),
-                hit,
-            });
-        }
+        let hitmap = hitmap_for(&core);
         let mut interaction = Interaction::new();
         let mut events = VecDeque::new();
         let center = |hit: UiHit| -> (i32, i32) {
@@ -1391,42 +1188,6 @@ mod tests {
                 delta: 1,
             })
         );
-    }
-
-    #[test]
-    fn open_config_modal_blocks_base_clicks_and_accepts_typing() {
-        let mut core = UiCore::default();
-        let id = core.add_widget(WidgetKind::Text).unwrap();
-        core.apply(UiCoreEvent::OpenConfigWidget(id)).unwrap();
-        let hitmap = hitmap_for(&core);
-        let mut interaction = Interaction::new();
-        interaction.sync(false, false, true, false, ViewMode::Rapido);
-        let mut events = VecDeque::new();
-        // EMITIR / GRABAR under the modal must not fire while it is open.
-        interaction.pointer_down(&hitmap, 640, 64, &mut events);
-        interaction.pointer_down(&hitmap, 60, 64, &mut events);
-        assert!(events.is_empty(), "modal must block base clicks");
-        // Typing only reaches the title field after [EDITAR] is clicked.
-        interaction.key(Key::Char('a'), &mut events);
-        assert!(events.is_empty(), "chars ignored until text focus");
-        interaction.pointer_down(&hitmap, 240 + 12 + 268 + 38, 100 + 30 + 10 + 7, &mut events);
-        assert_eq!(
-            events.pop_front(),
-            Some(UiEvent::Config(ConfigAction::FocusText))
-        );
-        interaction.sync(false, false, true, true, ViewMode::Rapido);
-        interaction.key(Key::Char('H'), &mut events);
-        assert_eq!(
-            events.pop_front(),
-            Some(UiEvent::Config(ConfigAction::Char('H')))
-        );
-        interaction.key(Key::Backspace, &mut events);
-        assert_eq!(
-            events.pop_front(),
-            Some(UiEvent::Config(ConfigAction::Backspace))
-        );
-        interaction.key(Key::Escape, &mut events);
-        assert_eq!(events.pop_front(), Some(UiEvent::CloseConfig));
     }
 
     #[test]
@@ -1542,6 +1303,39 @@ mod tests {
                 out: false
             })
         );
+        interaction.pointer_down_with(&hitmap, ix, iy, ctrl, &mut events);
+        assert_eq!(
+            events.pop_front(),
+            Some(UiEvent::StudioControl(
+                liucast_ui_core::StudioControl::PinInput { node: 4, port: 0 }
+            ))
+        );
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn splitter_drag_changes_only_the_active_panel() {
+        let hitmap = hitmap_for(&graph_core());
+        let hit = hitmap
+            .regions
+            .iter()
+            .find_map(|region| match region.hit {
+                hit @ UiHit::PanelResize { axis: 1, .. } => Some(hit),
+                _ => None,
+            })
+            .unwrap();
+        let UiHit::PanelResize { left, monitors, .. } = hit else {
+            unreachable!()
+        };
+        let (x, y) = center_of(&hitmap, hit);
+        let mut interaction = Interaction::new();
+        let mut events = VecDeque::new();
+        interaction.pointer_down(&hitmap, x, y, &mut events);
+        interaction.pointer_move(&hitmap, hitmap.window.0 - 151, y, &mut events);
+        assert!(matches!(events.pop_front(), Some(UiEvent::SetStudioPanels {
+            left: actual_left, right: 151, monitors: actual_monitors,
+        }) if actual_left == left && actual_monitors == monitors));
+        assert!(events.is_empty());
     }
 
     #[test]
@@ -1576,45 +1370,6 @@ mod tests {
         );
         interaction.pointer_up(&mut events);
         assert_eq!(events.pop_front(), Some(UiEvent::EndMarquee));
-    }
-
-    #[test]
-    fn multi_selection_drag_moves_every_selected_node_by_the_same_delta() {
-        let mut core = graph_core();
-        core.apply(UiCoreEvent::ToggleNodeSelection(1)).unwrap();
-        core.apply(UiCoreEvent::ToggleNodeSelection(3)).unwrap();
-        let hitmap = hitmap_for(&core);
-        let (x, y) = center_of(&hitmap, UiHit::GraphNode(1));
-        let mut interaction = Interaction::new();
-        interaction.sync(false, false, false, false, ViewMode::Nodos);
-        let mut events = VecDeque::new();
-        interaction.pointer_down(&hitmap, x, y, &mut events);
-        assert!(
-            events.is_empty(),
-            "clicking inside a multi-selection must not reselect: {events:?}"
-        );
-        interaction.pointer_move(&hitmap, x + 24, y + 12, &mut events);
-        let moved = events
-            .iter()
-            .find_map(|event| match event {
-                UiEvent::MoveNodes(positions) => Some(positions.clone()),
-                _ => None,
-            })
-            .expect("group move event");
-        let orig = |id: u64| {
-            hitmap
-                .graph_nodes
-                .iter()
-                .find(|(node, _, _)| *node == id)
-                .map(|(_, gx, gy)| (*gx, *gy))
-                .unwrap()
-        };
-        assert_eq!(moved.len(), 2);
-        let (ox1, oy1) = orig(1);
-        let (ox3, oy3) = orig(3);
-        assert!(moved.contains(&(1, (ox1 + 24).max(0), (oy1 + 12).max(0))));
-        assert!(moved.contains(&(3, (ox3 + 24).max(0), (oy3 + 12).max(0))));
-        interaction.pointer_up(&mut events);
     }
 
     #[test]
@@ -1674,29 +1429,60 @@ mod tests {
         let mut interaction = Interaction::new();
         interaction.sync(false, false, false, false, ViewMode::Nodos);
         let mut events = VecDeque::new();
-        let (inc_x, inc_y) = center_of(&hitmap, UiHit::InspectorInc(InspectorControl::Gain));
+        let (inc_x, inc_y) = center_of(
+            &hitmap,
+            UiHit::InspectorRow(InspectorControl::Gain, InspectorRowAction::Inc),
+        );
         interaction.pointer_down(&hitmap, inc_x, inc_y, &mut events);
         assert_eq!(
             events.pop_front(),
-            Some(UiEvent::NodeGainDelta { node: 2, delta: 1 })
+            Some(UiEvent::NodeParamStep {
+                node: 2,
+                control: InspectorControl::Gain,
+                delta: 1
+            })
         );
-        let (dec_x, dec_y) = center_of(&hitmap, UiHit::InspectorDec(InspectorControl::Gain));
+        let (dec_x, dec_y) = center_of(
+            &hitmap,
+            UiHit::InspectorRow(InspectorControl::Gain, InspectorRowAction::Dec),
+        );
         interaction.pointer_down(&hitmap, dec_x, dec_y, &mut events);
         assert_eq!(
             events.pop_front(),
-            Some(UiEvent::NodeGainDelta { node: 2, delta: -1 })
+            Some(UiEvent::NodeParamStep {
+                node: 2,
+                control: InspectorControl::Gain,
+                delta: -1
+            })
         );
-        let (mute_x, mute_y) = center_of(&hitmap, UiHit::InspectorToggle(InspectorControl::Mute));
+        let (mute_x, mute_y) = center_of(
+            &hitmap,
+            UiHit::InspectorRow(InspectorControl::Mute, InspectorRowAction::Toggle),
+        );
         interaction.pointer_down(&hitmap, mute_x, mute_y, &mut events);
-        assert_eq!(events.pop_front(), Some(UiEvent::ToggleNodeParamMute(2)));
+        assert_eq!(
+            events.pop_front(),
+            Some(UiEvent::NodeParamToggle {
+                node: 2,
+                control: InspectorControl::Mute
+            })
+        );
 
         // Output node: the ingest field focuses and owns typed characters.
         core.apply(UiCoreEvent::SelectNode(4)).unwrap();
         let hitmap = hitmap_for(&core);
-        let (field_x, field_y) =
-            center_of(&hitmap, UiHit::InspectorFocus(InspectorControl::Ingest));
+        let (field_x, field_y) = center_of(
+            &hitmap,
+            UiHit::InspectorRow(InspectorControl::Ingest, InspectorRowAction::Focus),
+        );
         interaction.pointer_down(&hitmap, field_x, field_y, &mut events);
-        assert_eq!(events.pop_front(), Some(UiEvent::ToggleNodeIngestFocus(4)));
+        assert_eq!(
+            events.pop_front(),
+            Some(UiEvent::NodeParamTextFocus {
+                node: 4,
+                control: InspectorControl::Ingest
+            })
+        );
         interaction.sync_flags(false, true, false);
         interaction.key(Key::Char('z'), &mut events);
         assert_eq!(events.pop_front(), Some(UiEvent::InspectorChar('z')));

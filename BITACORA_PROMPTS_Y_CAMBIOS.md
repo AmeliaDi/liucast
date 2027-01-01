@@ -1,5 +1,11 @@
 # LiuCast — Bitácora completa de prompts y cambios
 
+**Corte 2027-01-01:** se consolida el motor DAG en Blood, Studio Lite, la
+maqueta funcional separada, widgets reactivos y validación de RTMPS local.
+El [estado vigente](PROGRESO.md#estado-actual-y-siguientes-pasos) deja
+pendiente el rediseño desde cero, sin pixel art ni estética retro. Las
+instrucciones visuales anteriores son históricas.
+
 > Documento de consolidación de **solo lectura** sobre el workspace
 > `/home/marcy/Desktop/streamlabs linux blood`. Generado el 2026-12-28.
 > Consolidado en `main` (fase 40): este archivo, `HANDOFF_OPT.md`,

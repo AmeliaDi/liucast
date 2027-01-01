@@ -1,3 +1,5 @@
+mod recording_file;
+
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -242,6 +244,15 @@ enum PacketMuxer {
 }
 
 impl PacketMuxer {
+    fn checkpoint(&mut self) -> Result<(), MediaError> {
+        match self {
+            Self::Mkv(muxer) => muxer.flush().map_err(MediaError::from),
+            Self::Fmp4(_) | Self::Flv(_) => Err(MediaError::Unsupported(
+                "checkpoint requires the streaming MKV container",
+            )),
+        }
+    }
+
     fn write_packet(&mut self, packet: &EncodedPacket) -> Result<(), MediaError> {
         match self {
             Self::Mkv(muxer) => muxer.write_packet(packet).map_err(MediaError::from),
@@ -282,7 +293,7 @@ impl PacketRecordingSession {
         }
         let file = std::fs::File::create(&config.output_path)
             .map_err(|error| MediaError::Io(error.to_string()))?;
-        let writer: Box<dyn std::io::Write + Send> = Box::new(file);
+        let writer: Box<dyn std::io::Write + Send> = Box::new(recording_file::RecordingFile(file));
         let muxer: PacketMuxer = match config.container {
             RecordingContainer::Mkv => {
                 let tracks = liucast_container::mkv_tracks(&config.tracks)?;
@@ -328,6 +339,14 @@ impl PacketRecordingSession {
             .as_ref()
             .map(|muxer| muxer.bytes_written())
             .unwrap_or(0)
+    }
+
+    /// Flushes complete MKV blocks and syncs file data without finalizing the session.
+    pub fn checkpoint(&mut self) -> Result<(), MediaError> {
+        self.muxer
+            .as_mut()
+            .ok_or(MediaError::NotRecording)?
+            .checkpoint()
     }
 
     pub fn finish(mut self) -> Result<RecordingSummary, MediaError> {
@@ -376,6 +395,13 @@ impl PacketRecorder {
         self.session.is_some()
     }
 
+    pub fn checkpoint(&mut self) -> Result<(), MediaError> {
+        self.session
+            .as_mut()
+            .ok_or(MediaError::NotRecording)?
+            .checkpoint()
+    }
+
     pub fn bytes_written(&self) -> Option<u64> {
         self.session
             .as_ref()
@@ -393,7 +419,9 @@ impl PacketRecorder {
 impl Drop for PacketRecorder {
     fn drop(&mut self) {
         if let Some(session) = self.session.take() {
-            let _ = session.finish();
+            if let Err(error) = session.finish() {
+                liucast_log::error!("media", "recording finalization failed: {error}");
+            }
         }
     }
 }
@@ -734,12 +762,15 @@ mod tests {
         assert!(!recorder.is_recording());
     }
 
-    #[test]
-    fn packet_recorder_writes_mkv_flv_and_fmp4() {
+    fn encoded_recording_fixture() -> (
+        Vec<liucast_container::TrackSpec>,
+        EncodedPacket,
+        EncodedPacket,
+    ) {
         use liucast_codec::{
             AudioCodec, AudioParameters, Codec, CodecConfig, FrameRate, VideoCodec, VideoParameters,
         };
-        use liucast_container::{top_level_boxes, TrackSpec};
+        use liucast_container::TrackSpec;
 
         let video = CodecConfig::video(VideoParameters::new(
             VideoCodec::H264,
@@ -773,6 +804,14 @@ mod tests {
             .with_timebase(1, 48_000)
             .with_duration(1_024);
 
+        (tracks, video_packet, audio_packet)
+    }
+
+    #[test]
+    fn packet_recorder_writes_mkv_flv_and_fmp4() {
+        use liucast_container::top_level_boxes;
+        let (tracks, video_packet, audio_packet) = encoded_recording_fixture();
+
         for container in [
             RecordingContainer::Mkv,
             RecordingContainer::Flv,
@@ -792,10 +831,26 @@ mod tests {
                 container,
                 tracks: tracks.clone(),
             });
+            assert!(matches!(
+                recorder.checkpoint(),
+                Err(MediaError::NotRecording)
+            ));
             recorder.start().unwrap();
             recorder.write_packet(&video_packet).unwrap();
             recorder.write_packet(&audio_packet).unwrap();
+            if container == RecordingContainer::Mkv {
+                recorder.checkpoint().unwrap();
+            } else {
+                assert!(matches!(
+                    recorder.checkpoint(),
+                    Err(MediaError::Unsupported(_))
+                ));
+            }
             assert!(recorder.finish().unwrap().bytes_written > 0);
+            assert!(matches!(
+                recorder.checkpoint(),
+                Err(MediaError::NotRecording)
+            ));
             let bytes = std::fs::read(&path).unwrap();
             match container {
                 RecordingContainer::Mkv => {
@@ -804,6 +859,7 @@ mod tests {
                     assert_eq!(parsed.tracks[1].codec_id, "A_AAC");
                     assert_eq!(parsed.blocks.len(), 2);
                 }
+
                 RecordingContainer::Flv => {
                     assert_eq!(&bytes[..3], b"FLV");
                     assert!(bytes.windows(2).any(|window| window == [0xaf, 1]));
@@ -818,6 +874,56 @@ mod tests {
             }
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn mkv_checkpoint_recovers_audio_and_video_after_exit_without_drop() {
+        const CHILD_PATH: &str = "LIUCAST_TEST_MKV_CHECKPOINT_CHILD_PATH";
+        let (tracks, video, audio) = encoded_recording_fixture();
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let mut recorder = PacketRecorder::new(EncodedRecordingConfig {
+                output_path: PathBuf::from(path),
+                container: RecordingContainer::Mkv,
+                tracks,
+            });
+            recorder.start().unwrap();
+            for timestamp in [0, 33, 66] {
+                for packet in [&video, &audio] {
+                    let mut packet = packet.clone().with_timebase(1, 1000);
+                    packet.pts = timestamp;
+                    packet.dts = timestamp;
+                    recorder.write_packet(&packet).unwrap();
+                }
+            }
+            recorder.checkpoint().unwrap();
+            std::process::exit(86);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "liucast-checkpoint-{}-{}.mkv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::mkv_checkpoint_recovers_audio_and_video_after_exit_without_drop",
+                "--nocapture",
+            ])
+            .env(CHILD_PATH, &path)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(86));
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let complete = liucast_mkv::parse_mkv(&bytes).unwrap();
+        assert_eq!(complete.tracks.len(), 2);
+        assert_eq!(complete.blocks.len(), 6);
+        let interrupted_tail = liucast_mkv::parse_mkv(&bytes[..bytes.len() - 2]).unwrap();
+        assert_eq!(interrupted_tail.tracks, complete.tracks);
+        assert_eq!(interrupted_tail.blocks, complete.blocks[..5]);
     }
 
     #[test]

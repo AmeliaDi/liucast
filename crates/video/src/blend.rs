@@ -67,9 +67,9 @@ fn ensure_match(source: &RawVideoFrame, destination: &RawVideoFrame) -> Result<(
     if !destination.format.is_4byte() {
         return Err(VideoError::UnsupportedFormat(destination.format));
     }
-    if source.format != destination.format {
+    if source.format.is_blue_first() != destination.format.is_blue_first() {
         return Err(VideoError::InvalidConfig(
-            "source and destination must share the same 4-byte layout".into(),
+            "source and destination must share the same channel order".into(),
         ));
     }
     validate_frame(source)?;
@@ -144,7 +144,7 @@ pub fn premultiply_into(
 /// Blends a straight-alpha `source` frame over `destination` at `(x, y)`,
 /// clipping to the destination bounds.
 ///
-/// Both frames must use the same RGBA8 or BGRA8 layout. Negative offsets are
+/// Both frames must use the same packed RGB channel order. Negative offsets are
 /// allowed; pixels outside the destination are ignored. The destination's
 /// alpha is composed as `sa + round(dst.a * inv / 255)`.
 pub fn blend_layer_into(
@@ -177,18 +177,38 @@ pub fn blend_layer_into(
         let src_y = (dst_y as i64 - i64::from(y)) as usize;
         let src_start = src_y * source.stride + src_x0 * 4;
         let dst_start = dst_y * destination.stride + dst_x0 * 4;
-        if opaque {
+        if opaque && destination.format.has_padding_byte() {
             blend_row_opaque_portable(
                 &source.data[src_start..src_start + span * 4],
                 &mut destination.data[dst_start..dst_start + span * 4],
                 opacity,
             );
-        } else {
+        } else if !opaque && !destination.format.has_padding_byte() {
             blend_row_portable(
                 &source.data[src_start..src_start + span * 4],
                 &mut destination.data[dst_start..dst_start + span * 4],
                 opacity,
             );
+        } else {
+            for (src, dst) in source.data[src_start..src_start + span * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(
+                    destination.data[dst_start..dst_start + span * 4]
+                        .as_chunks_mut::<4>()
+                        .0,
+                )
+            {
+                let mut src = *src;
+                if opaque {
+                    src[3] = 255;
+                }
+                if destination.format.has_padding_byte() {
+                    dst[3] = 255;
+                }
+                *dst = blend_pixel(src, *dst, opacity);
+            }
         }
     }
     Ok(())

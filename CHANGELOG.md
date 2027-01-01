@@ -7,6 +7,29 @@ Todos los cambios relevantes de LiuCast. El workspace sigue una sola versión
 
 ## [Unreleased]
 
+### Motor, estudio y transporte
+
+- DAG tipado con planificación en Blood, macros jerárquicas serializables y
+  validación de ramas y puertos. OBS se usa solo como referencia de comportamiento.
+- Studio Lite sustituye el prototipo anterior como shell nodal por defecto:
+  perfiles, historial, PREVIEW/PROGRAM, inspección de cables y CUT limitado a
+  cambios compatibles. La maqueta `--blood-design` se mantiene aparte.
+- Widgets reactivos con perfiles, máscaras y efectos acotados; políticas de
+  pacing, replay y construcción de contenedores compartidas con Blood. Simulcast
+  RTMPS con recuperación por destino y prueba de failover GPU por inyección.
+- OAuth local con restauración, renovación y borrado explícitos, y entrada
+  manual de claves enmascarada. Ingesta H.264/AAC por RTMP/RTMPS verificada en
+  loopback y ACK durante lecturas fragmentadas; sin emisión real a proveedores.
+- Workflow manual de runtime Linux/Windows x64 y ARM64. El enlace cruzado no
+  acredita ejecución nativa en Windows ARM64 ni pérdida física de GPU.
+
+### Pendiente
+
+- Rediseño visual completo desde cero, sin estética pixel art ni retro. Ni
+  Studio Lite ni la maqueta Blood constituyen el diseño final.
+- Autoría de macros tipadas desde Studio, reconexión incremental del DAG durante
+  grabación real y objetivo del 50 % de código de producción en Blood.
+
 ### Añadido
 
 - **LUT 1D/3D `.cube`, chroma key / luma key y cadena de filtros en `record-live`:**

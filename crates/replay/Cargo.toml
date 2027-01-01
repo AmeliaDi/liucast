@@ -6,6 +6,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+liucast-blood = { path = "../blood" }
 liucast-codec = { path = "../codec" }
 liucast-container = { path = "../container" }
 liucast-media = { path = "../media" }

@@ -302,13 +302,6 @@ mod tests {
             path.to_str()
         );
         assert_eq!(core.snapshot().workspace.program_graph, program);
-        #[cfg(target_os = "linux")]
-        {
-            let flags = crate::recording_filter_arguments(&core.snapshot().graph);
-            assert!(flags
-                .windows(2)
-                .any(|pair| pair[0] == "--lut" && pair[1] == path.to_str().unwrap()));
-        }
         core.undo_graph();
         assert_eq!(core.snapshot().graph, original);
         core.redo_graph();

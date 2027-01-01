@@ -141,7 +141,8 @@ fn luma_value(red: u8, green: u8, blue: u8) -> i32 {
     (value >> 16).clamp(0, 255)
 }
 
-/// Applies the chroma key in place, writing straight-alpha RGBA/BGRA/BGRX/RGBX.
+/// Applies the chroma key in place. RGBX/BGRX become RGBA/BGRA once the
+/// padding bytes have been replaced with straight alpha.
 ///
 /// The colour channels are decontaminated even where alpha is 0 so later
 /// scaling/blending does not bleed key colour into the edge.
@@ -278,8 +279,8 @@ pub fn apply_chroma_key(
             if let Some(matte) = config.garbage_matte {
                 let inside = x >= matte.x as usize
                     && y >= matte.y as usize
-                    && x < (matte.x + matte.width) as usize
-                    && y < (matte.y + matte.height) as usize;
+                    && x - (matte.x as usize) < matte.width as usize
+                    && y - (matte.y as usize) < matte.height as usize;
                 if !inside {
                     alpha = 0;
                 }
@@ -307,6 +308,11 @@ pub fn apply_chroma_key(
             frame.data[offset + 3] = final_alpha;
         }
     }
+    frame.format = match frame.format {
+        PixelFormat::Bgrx8 => PixelFormat::Bgra8,
+        PixelFormat::Rgbx8 => PixelFormat::Rgba8,
+        format => format,
+    };
     Ok(())
 }
 
@@ -315,6 +321,15 @@ pub fn apply_chroma_key(
 /// halos. The padding byte of `BGRX8`/`RGBX8` is left untouched (those formats
 /// are opaque and should not be keyed).
 pub fn premultiply_keyed_frame(frame: &mut RawVideoFrame) -> Result<(), VideoError> {
+    apply_keyed_alpha(frame, false)
+}
+
+/// Composites straight alpha over opaque black without allocating another frame.
+pub fn flatten_keyed_frame(frame: &mut RawVideoFrame) -> Result<(), VideoError> {
+    apply_keyed_alpha(frame, true)
+}
+
+fn apply_keyed_alpha(frame: &mut RawVideoFrame, opaque: bool) -> Result<(), VideoError> {
     ensure_rgba(frame)?;
     validate_frame(frame)?;
     if frame.format.has_padding_byte() {
@@ -330,6 +345,9 @@ pub fn premultiply_keyed_frame(frame: &mut RawVideoFrame) -> Result<(), VideoErr
             chunk[0] = crate::blend::mul255(chunk[0], alpha);
             chunk[1] = crate::blend::mul255(chunk[1], alpha);
             chunk[2] = crate::blend::mul255(chunk[2], alpha);
+            if opaque {
+                chunk[3] = 255;
+            }
         }
     }
     Ok(())
@@ -596,4 +614,19 @@ mod tests {
         assert_eq!(subject[3], 255);
         assert!(subject[0] > 150 && subject[1] > 120, "{subject:?}");
     }
+}
+#[test]
+fn flatten_preserves_buffer_stride_and_matches_black_composition() {
+    let mut frame = solid_frame(1, 2, PixelFormat::Bgra8, [0; 4]);
+    frame.stride = 8;
+    frame.data = vec![201, 101, 51, 128, 1, 2, 3, 4, 255, 19, 5, 0];
+    let mut reference = solid_frame(1, 2, PixelFormat::Bgra8, [0, 0, 0, 255]);
+    crate::blend_layer_into(&frame, 255, 0, 0, &mut reference).unwrap();
+    let buffer = frame.data.as_ptr();
+    flatten_keyed_frame(&mut frame).unwrap();
+    assert_eq!(frame.data.as_ptr(), buffer);
+    assert_eq!(frame.stride, 8);
+    assert_eq!(&frame.data[..4], &reference.data[..4]);
+    assert_eq!(&frame.data[4..8], &[1, 2, 3, 4]);
+    assert_eq!(&frame.data[8..], &reference.data[4..]);
 }

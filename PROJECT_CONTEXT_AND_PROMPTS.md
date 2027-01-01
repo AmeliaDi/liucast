@@ -1,5 +1,10 @@
 # LiuCast — contexto real, verificación y prompts de continuidad
 
+**Estado vigente (2027-01-01):** consultar [avance y pendientes](PROGRESO.md#estado-actual-y-siguientes-pasos).
+Para continuar el diseño, partir de cero: la UI definitiva no debe heredar
+pixel art, tipografía pixelada ni estética retro. Los prompts antiguos que
+piden ese estilo se conservan solo como historial.
+
 > Auditoría de solo lectura del workspace `liucast/`, realizada el 2026-12-26.
 > Este documento no sustituye a `HANDOFF_OPT.md`: consolida su contenido, lo
 > contrasta con los manifiestos, el código fuente y las salidas de verificación,

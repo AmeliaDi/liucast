@@ -26,7 +26,10 @@ fn main() -> ExitCode {
             Ok(())
         }
         [command] if command == "verify" => verify(),
-        [command] if command == "loc" => loc::command(&workspace_root()),
+        [command] if command == "loc" => loc::command(&workspace_root(), false),
+        [command, option] if command == "loc" && option == "--require-half" => {
+            loc::command(&workspace_root(), true)
+        }
         [command] if command == "matrix" => matrix(false),
         [command, option] if command == "matrix" && option == "--allow-missing" => matrix(true),
         [command, rest @ ..] if command == "package" => package::command(rest),
@@ -51,6 +54,7 @@ fn print_help() {
 Usage:\n\
   cargo run -p xtask -- verify               Run all host checks\n\
   cargo run -p xtask -- loc                  Measure production Rust/Blood/Assembly\n\
+  cargo run -p xtask -- loc --require-half   Fail if production Blood is below 50%\n\
   cargo run -p xtask -- matrix               Check all four Rust targets\n\
   cargo run -p xtask -- matrix --allow-missing\n\
                                              Skip targets whose Rust std is absent\n\
@@ -91,7 +95,12 @@ fn verify() -> Result<(), String> {
     )?;
 
     let blood = blood_binary()?;
-    for package in ["blood/probe", "blood/probe-win", "blood/core"] {
+    for package in [
+        "blood/probe",
+        "blood/probe-win",
+        "blood/core",
+        "blood/engine",
+    ] {
         let directory = root.join(package);
         for command in ["check", "test", "lint"] {
             run_path(&blood, [OsString::from(command)], &directory, &[])?;

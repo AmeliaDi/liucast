@@ -17,7 +17,7 @@ pub(super) fn initial_state(core: &UiCore) -> [u32; 8] {
 pub(super) fn apply(
     core: &mut UiCore,
     recording: &mut UiRecording,
-    layout: &PathBuf,
+    layout: &Path,
     state: &mut [u32; 8],
     action: u32,
     pointer: [u32; 2],

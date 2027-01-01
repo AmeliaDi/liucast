@@ -12,6 +12,7 @@ pub enum ContainerError {
     Invalid(&'static str),
     Codec(liucast_codec::CodecError),
     Mkv(String),
+    Blood(liucast_blood::BloodError),
     Unsupported(&'static str),
 }
 
@@ -22,6 +23,7 @@ impl std::fmt::Display for ContainerError {
             Self::Invalid(message) => write!(f, "invalid container input: {message}"),
             Self::Codec(error) => write!(f, "codec error: {error}"),
             Self::Mkv(message) => write!(f, "MKV error: {message}"),
+            Self::Blood(error) => write!(f, "container Blood error: {error}"),
             Self::Unsupported(feature) => write!(f, "unsupported container feature: {feature}"),
         }
     }
