@@ -627,20 +627,6 @@ fn inspector_row_value(params: &NodeParams, control: InspectorControl) -> String
     }
 }
 
-/// Bilinear blend of four packed `0x00RRGGBB` samples along `wx`/`wy` in `0..=1`.
-fn blend_bilinear(p00: u32, p10: u32, p01: u32, p11: u32, wx: f64, wy: f64) -> u32 {
-    let mix = |shift: u32| -> u32 {
-        let a = f64::from((p00 >> shift) & 0xff);
-        let b = f64::from((p10 >> shift) & 0xff);
-        let c = f64::from((p01 >> shift) & 0xff);
-        let d = f64::from((p11 >> shift) & 0xff);
-        let top = a + (b - a) * wx;
-        let bot = c + (d - c) * wx;
-        (top + (bot - top) * wy).round().clamp(0.0, 255.0) as u32
-    };
-    (mix(16) << 16) | (mix(8) << 8) | mix(0)
-}
-
 /// Live preview monitor fed by the last frame published by the pipeline (or a
 /// clearly labelled mock pattern / "SIN SENAL" placeholder).
 fn draw_preview_monitor(
@@ -662,32 +648,23 @@ fn draw_preview_monitor(
     // monitor, dirty-rect uploads and SIMD nearest/bilinear downscale instead
     // of a scalar per-pixel blit.
     if slot.is_real() && slot.width > 0 && slot.height > 0 {
-        let src_w = f64::from(slot.width);
-        let src_h = f64::from(slot.height);
-        // Bilinear resample: an upscaled monitor shows smooth video instead of
-        // nearest-neighbour blocks. The retro 1-bit aesthetic is chrome-only;
-        // the preview is explicitly exempt. At exact 1:1 the weights collapse
-        // to the source texel, so nothing is blurred when sizes already match.
+        // Nearest-neighbour, integer aligned: 1:1 when sizes match, otherwise
+        // each destination pixel copies one source texel with no filtering.
         for row in 0..rh {
-            let fy = ((f64::from(row) + 0.5) * src_h / f64::from(rh) - 0.5).clamp(0.0, src_h - 1.0);
-            let y0 = fy as u32;
-            let y1 = (y0 + 1).min(slot.height - 1);
-            let wy = fy - f64::from(y0);
+            let src_y = if rh == slot.height as i32 {
+                row as u32
+            } else {
+                (row as u32 * slot.height) / rh as u32
+            };
             for column in 0..rw {
-                let fx = ((f64::from(column) + 0.5) * src_w / f64::from(rw) - 0.5)
-                    .clamp(0.0, src_w - 1.0);
-                let x0 = fx as u32;
-                let x1 = (x0 + 1).min(slot.width - 1);
-                let wx = fx - f64::from(x0);
-                let (Some(p00), Some(p10), Some(p01), Some(p11)) = (
-                    slot.pixel_at(x0, y0),
-                    slot.pixel_at(x1, y0),
-                    slot.pixel_at(x0, y1),
-                    slot.pixel_at(x1, y1),
-                ) else {
+                let src_x = if rw == slot.width as i32 {
+                    column as u32
+                } else {
+                    (column as u32 * slot.width) / rw as u32
+                };
+                let Some(color) = slot.pixel_at(src_x, src_y) else {
                     continue;
                 };
-                let color = blend_bilinear(p00, p10, p01, p11, wx, wy);
                 rectangle(pixels, width, height, rx + column, ry + row, 1, 1, color);
             }
         }

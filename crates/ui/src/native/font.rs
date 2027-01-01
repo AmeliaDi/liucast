@@ -1,8 +1,10 @@
 //! Built-in 5x7 bitmap font for the software renderer.
 //!
 //! Each glyph has seven rows; the low five bits of every row are pixels and
-//! bit 4 is the leftmost column. The table lives in this crate so the native
-//! UI has no dependency on system fonts or any external library.
+//! bit 4 is the leftmost column. Glyphs are stamped on integer pixel
+//! coordinates at an integer scale; there is no coverage filter or subpixel
+//! shift. The table lives in this crate so the native UI has no dependency on
+//! system fonts or any external library.
 
 pub(crate) const GLYPH_WIDTH: i32 = 5;
 pub(crate) const GLYPH_HEIGHT: i32 = 7;

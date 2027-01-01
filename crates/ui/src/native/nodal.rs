@@ -117,11 +117,20 @@ impl Paint {
             return;
         }
         for row in y..y + h {
-            let src = (row - area.1) as usize * height as usize / area.3 as usize * width as usize;
+            let src_y = if area.3 == height as i32 {
+                (row - area.1) as usize
+            } else {
+                (row - area.1) as usize * height as usize / area.3 as usize
+            };
+            let src = src_y * width as usize;
             let dst = row as usize * self.size.0;
             for col in x..x + w {
-                self.out.pixels[dst + col as usize] =
-                    pixels[src + (col - area.0) as usize * width as usize / area.2 as usize];
+                let src_x = if area.2 == width as i32 {
+                    (col - area.0) as usize
+                } else {
+                    (col - area.0) as usize * width as usize / area.2 as usize
+                };
+                self.out.pixels[dst + col as usize] = pixels[src + src_x];
             }
         }
     }
@@ -144,19 +153,13 @@ pub(super) fn render(
         ],
     )
     .map_err(|error| UiError::Native(format!("geometria Studio Lite: {error}")))?;
-    let [width, height] = geometry.physical;
-    let logical_w = geometry.logical[0];
-    let scale = geometry.scale;
-    let mut rendered = render_logical(snapshot, geometry)?;
-    if scale != 100 {
-        let mut pixels = Vec::with_capacity(width * height);
-        for y in 0..height {
-            let row = y * 100 / scale * logical_w;
-            pixels.extend((0..width).map(|x| rendered.pixels[row + x * 100 / scale]));
-        }
-        rendered.pixels = pixels;
-        rendered.hitmap.presentation_percent = scale as u16;
-    }
+    // Present 1:1 at the physical window. Blood still owns the geometry
+    // contract; the workstation never upscales or filters the framebuffer.
+    let mut physical = geometry;
+    physical.logical = physical.physical;
+    physical.scale = 100;
+    let mut rendered = render_logical(snapshot, physical)?;
+    rendered.hitmap.presentation_percent = 100;
     Ok(rendered)
 }
 
@@ -1182,7 +1185,7 @@ mod tests {
         let rendered = render(&UiSnapshot::from_core(&core), 1440, 900).unwrap();
         assert_eq!(rendered.pixels.len(), 1440 * 900);
         let map = rendered.hitmap;
-        assert_eq!(map.presentation_percent, 125);
+        assert_eq!(map.presentation_percent, 100);
         let control = StudioControl::Monitor(StudioMonitor::Widget);
         let center = map
             .regions
@@ -1192,12 +1195,7 @@ mod tests {
             .rect
             .center();
         let mut events = VecDeque::new();
-        Interaction::new().pointer_down(
-            &map,
-            (center.x * 1.25).ceil() as i32,
-            (center.y * 1.25).ceil() as i32,
-            &mut events,
-        );
+        Interaction::new().pointer_down(&map, center.x as i32, center.y as i32, &mut events);
         assert_eq!(events.pop_front(), Some(UiEvent::StudioControl(control)));
     }
 
