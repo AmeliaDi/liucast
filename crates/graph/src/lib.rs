@@ -3918,6 +3918,16 @@ fn json_coord(value: Option<&JsonValue>, max: i32) -> Result<i32, GraphError> {
     }
 }
 
+/// Shared with Blood once the coordinator wires the planning ABI: empty or
+/// over-long keys/values are rejected without touching the graph.
+fn param_key_value_ok(key: &str, value: &str) -> bool {
+    !key.is_empty() && key.len() <= MAX_PARAM_KEY_LEN && value.len() <= MAX_PARAM_VALUE_LEN
+}
+
+fn preset_id(name: &str) -> Option<usize> {
+    PRESETS.iter().position(|preset| *preset == name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5853,14 +5863,4 @@ mod tests {
             elapsed.as_nanos() as f64 / 200_000.0
         );
     }
-}
-
-/// Shared with Blood once the coordinator wires the planning ABI: empty or
-/// over-long keys/values are rejected without touching the graph.
-fn param_key_value_ok(key: &str, value: &str) -> bool {
-    !key.is_empty() && key.len() <= MAX_PARAM_KEY_LEN && value.len() <= MAX_PARAM_VALUE_LEN
-}
-
-fn preset_id(name: &str) -> Option<usize> {
-    PRESETS.iter().position(|preset| *preset == name)
 }
