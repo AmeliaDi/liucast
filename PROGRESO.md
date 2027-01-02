@@ -1,6 +1,6 @@
 # LiuCast: diagnóstico y avance del estudio
 
-Fecha de corte: 2027-01-01. Estado: **migración Blood integrada en `integracion-blood`; UI nueva sigue en `ui-nueva-casual` pendiente de aprobación visual**.
+Fecha de corte: 2027-01-01. Estado: **Blood 0.0.30 y lote ABI v56–v59 en `integracion-blood`; UI nueva sigue en `ui-nueva-casual` pendiente de aprobación visual**.
 
 ## Estado actual y siguientes pasos
 
@@ -8,24 +8,63 @@ Fecha de corte: 2027-01-01. Estado: **migración Blood integrada en `integracion
   `/home/marcy/Desktop/liucast test/wt-integracion-blood`. El checkout
   del usuario en `ui-nueva-casual` no se tocó. `liucast ui` abre la UI
   nueva; Studio Lite queda en `--studio-lite`. No se analizaron capturas.
-- [Motor DAG](docs/phase1-dag-obs.md): planificación hasta ABI v43, más
-  kernels v44–v55 cableados. Los llamadores de producción de esas reglas
-  siguen en Rust: una llamada FFI por operación pierde rendimiento frente
-  al cálculo local. Falta un lote ABI y retirar Rust solo si Blood iguala
-  tiempo y resultado.
+- [Motor DAG](docs/phase1-dag-obs.md): planificación hasta ABI v43, kernels
+  v44–v55 y lote v56–v59. Los llamadores de producción de conversión, FLV,
+  reconexión y plan de escala siguen en Rust: el FFI por operación y el
+  lote de 32 conversiones siguen más lentos que el cálculo local. Blood
+  queda como oráculo verificado.
 - [Widgets y salida](docs/phase3-native-widgets.md): perfiles reactivos,
   simulcast RTMPS probado en loopback autenticado y recuperación de GPU por
   fallo inyectado. Pendientes: emitir a proveedores reales, comprobar pérdida
   física de GPU y ejecutar en Windows ARM64.
-- **50 % en Blood: pendiente.** Antes: Rust 76.251, Blood 2.460,
-  **3,125357 %**. Después: Rust 76.513, Blood 3.122, Assembly 0,
-  Blood **3,920387 %**. Hacen falta 36.696 líneas no-Blood más. No se
+- **50 % en Blood: pendiente.** Antes de este corte: Rust 76.513, Blood
+  3.122, **3,920387 %**. Después: Rust 76.624, Blood 3.198, Assembly 0,
+  Blood **4,006414 %**. Hacen falta 36.713 líneas no-Blood más. No se
   infló código para la cuota ni se retiró Rust de producción.
-- En este corte: `xtask verify` PASS; `xtask matrix` 4/4 PASS; pruebas QA
-  de handoff PASS. Runtime Windows/ARM64 sigue sin probar. EMITIR sigue
-  deshabilitado.
+- En este corte: pin Blood **0.0.30**; `xtask verify` PASS; `xtask matrix`
+  4/4 PASS; pruebas QA de handoff PASS. Runtime Windows/ARM64 sigue sin
+  probar. EMITIR sigue deshabilitado. Sin dependencias C nuevas.
 
 Las secciones numeradas conservan el historial, no el estado vigente.
+
+## 28. Pin Blood 0.0.30 y lote ABI sin perder rendimiento
+
+2027-01-01. Rama **integracion-blood**. Sin push, sin `.ok`, sin secretos,
+sin emisión real y sin tocar el diseño de UI ni el checkout sucio del
+usuario. Toolchain del host: `blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`.
+
+No quedaban commits de migración fuera de `integracion-blood`: A, B, QA,
+`blood-migracion` y `qa-pruebas` ya eran ancestros. El trabajo sucio de
+Studio Lite / UI no se fusionó.
+
+| Paso | verify | matrix |
+|---|---|---|
+| Pin 0.0.30 + lote v56–v59 | PASS | 4/4 |
+
+Blood 0.0.30 acepta las fuentes existentes; `blood rewrite --to 0.0.30`
+solo cambió `toolchain:` en `blood/workspace.blood`. CI, frontera y QA
+quedaron alineados al pin. `crates/blood/build.rs` pasa `--release` a
+`blood build` cuando Cargo compila release.
+
+Microbench release, Linux x64, 20 000 llamadas por operación (lote: 4 096,
+tope ABI):
+
+| Kernel | Rust | Blood por llamada | Blood lote 4096 |
+|---|---:|---:|---:|
+| conversión | 127 µs | 759 µs | 128 µs vs Rust 25 µs |
+| FLV tag | 9,6 µs | 786 µs | 132 µs vs Rust 2,0 µs |
+| reconexión | 117 µs | 624 µs | 24 µs vs Rust 25 µs (empate de lote; producción llama de a una) |
+| plan de escala | 198 µs | 774 µs | 150 µs vs Rust 47 µs |
+
+32 conversiones (tamaño de grafo): Rust 301 ns, lote Blood 912 ns.
+
+Llamadores de producción **sin conmutar**: `resolve_conversion`,
+`FlvMuxer::write_tag`, `ReconnectPolicy::delay_for`, `plan_scale`. Coinciden
+en resultado con Blood. No se añadió dependencia C: no cerraba el hueco
+de FFI.
+
+Sigue: 50 % Blood; runtime Windows/ARM64; aprobación visual de la UI;
+conmutar un llamador solo si Blood iguala tiempo y resultado.
 
 ## 27. Migración Blood A/B, QA e integración
 
