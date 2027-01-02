@@ -1,15 +1,39 @@
-//! Integer-grid outline UI type for Studio Lite.
+//! Vector UI type for the studio.
 //!
-//! Glyphs are stroke outlines in a 100-unit em square, rasterized onto the
-//! physical pixel grid with a hard threshold. Advances come from the ink box
-//! plus a one-pixel gap so letters keep even spacing. The 5x7 `glyph` shim
-//! remains only for the existing Blood widget raster ABI, which still consumes
-//! bit rows.
+//! FreeType rasterizes grayscale coverage at the physical pixel size when
+//! `libfreetype` is present. The integer-grid outline remains as a fallback
+//! and now writes antialiased coverage instead of a hard threshold. Spanish
+//! accents stay intact on the FreeType path. The 5x7 `glyph` shim remains
+//! only for the existing Blood widget raster ABI, which still consumes bit
+//! rows.
+//!
+//! Temporary module wiring: coordinator-owned `native/mod.rs` does not yet
+//! declare the new render modules, so they are included here until that
+//! split lands.
 
-pub(crate) const PX_META: i32 = 11;
-pub(crate) const PX_LABEL: i32 = 12;
-pub(crate) const PX_CTRL: i32 = 13;
-pub(crate) const PX_HEAD: i32 = 15;
+#[path = "scale.rs"]
+pub(crate) mod scale;
+#[path = "freetype.rs"]
+mod freetype;
+#[path = "icons.rs"]
+pub(crate) mod icons;
+#[path = "preview.rs"]
+pub(crate) mod preview;
+#[cfg(target_os = "linux")]
+#[path = "wayland.rs"]
+pub(crate) mod wayland;
+
+/// Spec type sizes, in logical pixels.
+pub(crate) const PX_META: i32 = 12;
+pub(crate) const PX_LABEL: i32 = 13;
+pub(crate) const PX_CTRL: i32 = 14;
+pub(crate) const PX_HEAD: i32 = 16;
+#[allow(dead_code)]
+pub(crate) const PX_DISPLAY: i32 = 22;
+#[allow(dead_code)]
+pub(crate) const PX_BODY: i32 = 14;
+#[allow(dead_code)]
+pub(crate) const PX_MONO: i32 = 12;
 
 /// Maps common Latin-1 characters onto ASCII glyphs present in the outline set
 /// so Spanish labels can be written naturally in UI strings.
@@ -39,6 +63,7 @@ pub(crate) fn normalize(ch: char) -> char {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct GlyphBitmap {
     pub width: i32,
     pub height: i32,
@@ -48,7 +73,7 @@ pub(crate) struct GlyphBitmap {
 
 /// Compact 5x7 rows used only by the existing Blood widget raster ABI.
 pub(crate) fn glyph(ch: char) -> [u8; 7] {
-    let bitmap = raster(ch, 7, true);
+    let bitmap = raster_raw(ch, 7, true);
     let mut rows = [0_u8; 7];
     for (index, row) in rows.iter_mut().enumerate() {
         let mut bits = 0_u8;
@@ -70,14 +95,99 @@ pub(crate) fn glyph(ch: char) -> [u8; 7] {
 }
 
 pub(crate) fn line_height(px: i32) -> i32 {
-    px + 3
+    scale::to_physical(px) + scale::to_physical(3).max(1)
 }
 
 pub(crate) fn text_width(text: &str, px: i32, mono: bool) -> i32 {
     text.chars().map(|ch| raster(ch, px, mono).advance).sum()
 }
 
+/// Rasterize `ch` at a logical pixel size, scaled to the active physical grid.
 pub(crate) fn raster(ch: char, px: i32, mono: bool) -> GlyphBitmap {
+    raster_raw(ch, scale::to_physical(px.max(8)).max(8), mono)
+}
+
+fn raster_raw(ch: char, px: i32, mono: bool) -> GlyphBitmap {
+    if let Some(bitmap) = freetype::raster(ch, px, mono) {
+        return bitmap;
+    }
+    raster_outline(ch, px, mono)
+}
+
+/// Draw coverage text in physical pixels. `px` is a logical size.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_text(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    x: i32,
+    y: i32,
+    px: i32,
+    mono: bool,
+    color: u32,
+    text: &str,
+    max_x: i32,
+    max_y: i32,
+) -> i32 {
+    let mut cursor = x;
+    for ch in text.chars() {
+        let glyph = raster(ch, px, mono);
+        if cursor + glyph.advance > max_x {
+            break;
+        }
+        for row in 0..glyph.height {
+            let py = y + row;
+            if py >= max_y {
+                break;
+            }
+            for column in 0..glyph.width {
+                let coverage = glyph.coverage[(row * glyph.width + column) as usize];
+                if coverage == 0 {
+                    continue;
+                }
+                put_coverage(pixels, width, height, cursor + column, py, color, coverage);
+            }
+        }
+        cursor += glyph.advance;
+    }
+    cursor
+}
+
+fn put_coverage(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    x: i32,
+    y: i32,
+    color: u32,
+    coverage: u8,
+) {
+    if coverage == 0 || x < 0 || y < 0 {
+        return;
+    }
+    let (x, y) = (x as usize, y as usize);
+    if x >= width || y >= height {
+        return;
+    }
+    let index = y * width + x;
+    pixels[index] = blend_coverage(pixels[index], color, coverage);
+}
+
+fn blend_coverage(dst: u32, src: u32, coverage: u8) -> u32 {
+    if coverage == 255 {
+        return src;
+    }
+    let alpha = u32::from(coverage);
+    let inverse = 255 - alpha;
+    let mix = |shift: u32| {
+        let dest = (dst >> shift) & 0xff;
+        let source = (src >> shift) & 0xff;
+        ((source * alpha + dest * inverse) / 255) & 0xff
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+fn raster_outline(ch: char, px: i32, mono: bool) -> GlyphBitmap {
     let px = px.max(8);
     let (strokes, unit_adv) = glyph_data(normalize(ch));
     let scale = px as f32 / 100.0;
@@ -123,8 +233,9 @@ pub(crate) fn raster(ch: char, px: i32, mono: bool) -> GlyphBitmap {
                     best = best.min((dx * dx + dy * dy).sqrt());
                 }
             }
-            if best <= radius {
-                canvas[(y * canvas_w + x) as usize] = 255;
+            let coverage = ((radius + 0.5 - best) * 255.0).clamp(0.0, 255.0) as u8;
+            if coverage > 0 {
+                canvas[(y * canvas_w + x) as usize] = coverage;
             }
         }
     }
@@ -132,7 +243,7 @@ pub(crate) fn raster(ch: char, px: i32, mono: bool) -> GlyphBitmap {
     let mut max_x = -1;
     for y in 0..height {
         for x in 0..canvas_w {
-            if canvas[(y * canvas_w + x) as usize] != 0 {
+            if canvas[(y * canvas_w + x) as usize] >= 16 {
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
             }
@@ -843,8 +954,11 @@ mod tests {
         assert_eq!(normalize('á'), 'a');
         assert_eq!(normalize('Ñ'), 'N');
         let a = raster('A', 15, false);
-        assert!(a.coverage.contains(&255));
-        assert!(a.coverage.iter().all(|v| *v == 0 || *v == 255));
+        assert!(a.coverage.iter().any(|v| *v > 0));
+        if freetype::available() {
+            let accent = raster('á', 16, false);
+            assert!(accent.coverage.iter().any(|v| *v > 0));
+        }
         let biblioteca = "Biblioteca";
         let audio = "Audio";
         assert!(text_width(biblioteca, 15, false) > text_width(audio, 15, false));

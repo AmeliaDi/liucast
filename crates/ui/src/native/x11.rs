@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 
+use super::font::scale;
 use super::interaction::{Interaction, Key, Modifiers};
 use super::{
     try_render_ui_sized, HitMap, MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH, WIDE_HEIGHT,
@@ -147,6 +148,7 @@ struct Api {
     destroy_image: unsafe extern "C" fn(*mut c_void) -> c_int,
     destroy_window: unsafe extern "C" fn(*mut Display, Window) -> c_int,
     close_display: unsafe extern "C" fn(*mut Display) -> c_int,
+    resource_manager_string: unsafe extern "C" fn(*mut Display) -> *mut c_char,
 }
 
 impl Api {
@@ -175,6 +177,7 @@ impl Api {
             destroy_image: library.symbol(c"XDestroyImage")?,
             destroy_window: library.symbol(c"XDestroyWindow")?,
             close_display: library.symbol(c"XCloseDisplay")?,
+            resource_manager_string: library.symbol(c"XResourceManagerString")?,
             library,
         })
     }
@@ -299,6 +302,17 @@ impl X11Backend {
             return Err(UiError::Unsupported("no X11 DISPLAY is available"));
         }
         liucast_log::debug!("ui::x11", "XOpenDisplay ok");
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            liucast_log::warn!(
+                "ui::x11",
+                "Wayland session detected; XWayland can blur scaled buffers. Native Wayland is preferred once the coordinator wires it."
+            );
+        }
+        let scale_percent = query_scale(&api, display);
+        scale::set_percent(scale_percent);
+        let (phys_w, phys_h) = scale::physical_size(WIDE_WIDTH, WIDE_HEIGHT);
+        let phys_w = phys_w.clamp(MIN_WIDTH, MAX_WIDTH);
+        let phys_h = phys_h.clamp(MIN_HEIGHT, MAX_HEIGHT);
         let mut backend = Self {
             api,
             display,
@@ -311,8 +325,8 @@ impl X11Backend {
             interaction: Interaction::new(),
             events: VecDeque::new(),
             last_title: String::new(),
-            width: WIDE_WIDTH,
-            height: WIDE_HEIGHT,
+            width: phys_w,
+            height: phys_h,
         };
         // SAFETY: all calls use the opened display and valid dimensions.
         unsafe {
@@ -323,8 +337,8 @@ impl X11Backend {
                 root,
                 0,
                 0,
-                WIDE_WIDTH as c_uint,
-                WIDE_HEIGHT as c_uint,
+                phys_w as c_uint,
+                phys_h as c_uint,
                 0,
                 0,
                 0x0000_8080,
@@ -349,8 +363,8 @@ impl X11Backend {
                 "window created: display={:p} screen={screen} root=0x{root:x} window=0x{:x} {}x{}",
                 display,
                 backend.window,
-                WIDE_WIDTH,
-                WIDE_HEIGHT
+                phys_w,
+                phys_h
             );
             // The adaptive layout accepts any size between MIN and MAX; the
             // software framebuffer is reallocated on ConfigureNotify.
@@ -360,8 +374,8 @@ impl X11Backend {
                 y: 0,
                 width: 0,
                 height: 0,
-                min_width: MIN_WIDTH as c_int,
-                min_height: MIN_HEIGHT as c_int,
+                min_width: scale::to_physical(MIN_WIDTH as i32),
+                min_height: scale::to_physical(MIN_HEIGHT as i32),
                 max_width: 0,
                 max_height: 0,
                 width_inc: 0,
@@ -388,7 +402,7 @@ impl X11Backend {
                 liucast_log::error!("ui::x11", "XCreateGC returned null");
                 return Err(UiError::Unsupported("X11 graphics context creation failed"));
             }
-            let bytes = WIDE_WIDTH * WIDE_HEIGHT * std::mem::size_of::<u32>();
+            let bytes = phys_w * phys_h * std::mem::size_of::<u32>();
             let data = malloc(bytes).cast::<u32>();
             if data.is_null() {
                 liucast_log::error!("ui::x11", "framebuffer malloc({bytes}) failed");
@@ -401,8 +415,8 @@ impl X11Backend {
                 2,
                 0,
                 data.cast(),
-                WIDE_WIDTH as c_uint,
-                WIDE_HEIGHT as c_uint,
+                phys_w as c_uint,
+                phys_h as c_uint,
                 32,
                 0,
             );
@@ -576,8 +590,10 @@ impl X11Backend {
         if requested_width <= 0 || requested_height <= 0 {
             return;
         }
-        let new_width = (requested_width as usize).clamp(MIN_WIDTH, MAX_WIDTH);
-        let new_height = (requested_height as usize).clamp(MIN_HEIGHT, MAX_HEIGHT);
+        let min_w = scale::to_physical_usize(MIN_WIDTH).max(MIN_WIDTH);
+        let min_h = scale::to_physical_usize(MIN_HEIGHT).max(MIN_HEIGHT);
+        let new_width = (requested_width as usize).clamp(min_w, MAX_WIDTH);
+        let new_height = (requested_height as usize).clamp(min_h, MAX_HEIGHT);
         if new_width == self.width && new_height == self.height {
             return;
         }
@@ -752,4 +768,19 @@ impl Drop for X11Backend {
         }
         liucast_log::debug!("ui::x11", "X11 backend closed");
     }
+}
+
+fn query_scale(api: &Api, display: *mut Display) -> u16 {
+    if let Some(explicit) = scale::from_environment() {
+        return explicit;
+    }
+    // SAFETY: display is open; a null resource string means no Xrm database.
+    let raw = unsafe { (api.resource_manager_string)(display) };
+    if !raw.is_null() {
+        let text = unsafe { std::ffi::CStr::from_ptr(raw) }.to_string_lossy();
+        if let Some(dpi) = scale::dpi_from_xrm(&text) {
+            return scale::from_dpi(dpi);
+        }
+    }
+    100
 }
