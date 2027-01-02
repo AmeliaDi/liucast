@@ -80,6 +80,7 @@ const WM_CHAR: Uint = 0x0102;
 const WM_LBUTTONDOWN: Uint = 0x0201;
 const WM_LBUTTONUP: Uint = 0x0202;
 const WM_MOUSEMOVE: Uint = 0x0200;
+const WM_RBUTTONDOWN: Uint = 0x0204;
 const WM_MBUTTONDOWN: Uint = 0x0207;
 const WM_MBUTTONUP: Uint = 0x0208;
 const WM_MOUSEWHEEL: Uint = 0x020a;
@@ -166,6 +167,7 @@ enum RawInput {
     Key(usize, Modifiers),
     Char(u32),
     PointerDown(i32, i32, Modifiers),
+    ContextClick(i32, i32),
     PointerMove(i32, i32),
     PointerUp(i32, i32),
     CancelNodeDrag,
@@ -265,6 +267,13 @@ unsafe extern "system" fn window_proc(
             }
             WM_KILLFOCUS | WM_CAPTURECHANGED => {
                 push_input(RawInput::CancelNodeDrag);
+                0
+            }
+            WM_RBUTTONDOWN => {
+                push_input(RawInput::ContextClick(
+                    (l_param & 0xffff) as i16 as i32,
+                    ((l_param >> 16) & 0xffff) as i16 as i32,
+                ));
                 0
             }
             WM_MBUTTONDOWN => {
@@ -428,6 +437,10 @@ impl Win32Backend {
                     liucast_log::debug!("ui::win32", "event ButtonDown x={x} y={y}");
                     self.interaction
                         .pointer_down_with(&self.hitmap, x, y, mods, &mut self.events)
+                }
+                RawInput::ContextClick(x, y) => {
+                    self.interaction
+                        .context_click(&self.hitmap, x, y, &mut self.events);
                 }
                 RawInput::PointerMove(x, y) => {
                     liucast_log::trace!("ui::win32", "event Motion x={x} y={y}");

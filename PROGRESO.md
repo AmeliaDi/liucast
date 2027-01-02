@@ -1,30 +1,70 @@
 # LiuCast: diagnóstico y avance del estudio
 
-Fecha de corte: 2027-01-01. Estado: **Fase 0 terminada; Fases 1–3 parcialmente implementadas**.
+Fecha de corte: 2027-01-01. Estado: **UI nueva navegable en rama `ui-nueva-casual`; pendiente de aprobación visual**.
 
 ## Estado actual y siguientes pasos
 
+- **UI nueva desde cero, pendiente de aprobación.** `liucast ui` abre el
+  estudio casual en Blood: fondo crema, tema oscuro carbón, PREVIEW y
+  PROGRAMA siempre visibles, CORTAR/FUNDIDO, nodos al centro, escenas y
+  fuentes a la izquierda, inspector a la derecha, mezclador, GRABAR y
+  EMITIR abajo. Studio Lite queda en `--studio-lite`. No se analizaron
+  las capturas de `docs/capturas/nueva-*.bmp`.
 - [Motor DAG](docs/phase1-dag-obs.md): planificación, dependencias, rutas y
   expansión acotada de macros en Blood (hasta ABI v43). Falta edición de macros
   tipadas en Studio y reconexión incremental del DAG durante grabación real;
   el CUT compatible de la subcadena RGB no equivale a esa reconexión general.
-- [Studio Lite](docs/phase2-nodal-editor.md): shell nodal por defecto, con
-  perfiles, PREVIEW/PROGRAM e inspección de nodos y cables. `--blood-design`
-  conserva la maqueta funcional, incluidos el inspector LUT y OAuth local.
 - [Widgets y salida](docs/phase3-native-widgets.md): perfiles reactivos,
   simulcast RTMPS probado en loopback autenticado y recuperación de GPU por
   fallo inyectado. Pendientes: emitir a proveedores reales, comprobar pérdida
   física de GPU y ejecutar en Windows ARM64.
-- **Rediseño visual definitivo: pendiente.** Comenzar desde cero, sin
-  reutilizar la estética de las interfaces actuales: nada de pixel art,
-  tipografía pixelada, scanlines ni retro. No cambia los filtros de vídeo.
-- **50 % en Blood: pendiente.** `xtask loc --require-half` no cumple:
-  2.241 de 75.640 líneas léxicas de producción (2,963 %).
-- En este corte: `xtask verify` y `xtask matrix` pasaron en los cuatro targets
-  de compilación (`check` y Clippy; no runtime cruzado). `runtime-test` y ambas
-  rutas headless pasaron en Linux x64.
+- **50 % en Blood: pendiente.** `cargo run -p xtask -- loc` midió Rust
+  76.251, Blood 2.460, Assembly 0: Blood **3,125 %**. Hacen falta
+  36.896 líneas no-Blood más. No se infló código para la cuota.
+- En este corte de UI: Blood check/test/lint PASS; `liucast-ui --lib`
+  45 pasan, 0 fallan, 3 ignoradas; headless de la UI nueva PASS; ventana
+  X11 abrió con backend nativo. `verify`/`matrix` completos no se
+  reejecutaron en esta entrega. EMITIR sigue deshabilitado.
 
 Las secciones numeradas conservan el historial, no el estado vigente.
+
+## 26. UI nueva casual desde cero; pausa para aprobación
+
+2027-01-01. Rama **ui-nueva-casual**. Se restauró `CLAUDE.md`. No hubo push,
+no se abrió `.ok`, no se analizaron imágenes, no se emitió a plataformas
+reales y no se usaron secretos.
+
+- Layout, paleta, textos y navegación viven en `blood/core/design.blood`.
+  Rust rasteriza comandos, abre X11/Win32 y conserva el motor.
+- Tema claro crema por defecto; **Tema oscuro** cambia a carbón. Coral
+  para Grabar/Emitir, cobalto para selección, amarillo y menta para
+  categorías. Bordes de 2 px, esquinas poco redondeadas, botones grandes,
+  textos en español.
+- Primer uso guiado al abrir. Login, claves, LUT y alta de nodos/widgets
+  siguen conectados al motor. FUNDIDO y EMITIR explican cómo resolver
+  su indisponibilidad. EN VIVO / EN ESPERA usan color y texto.
+- Arranque: `cargo run -p liucast-app -- ui`. Esc cierra el asistente.
+  F1 ayuda, F2 entrar, F3 claves, F4 LUT.
+
+Capturas BMP del framebuffer, guardadas sin abrir:
+
+| Archivo | Bytes |
+|---|---:|
+| docs/capturas/nueva-inicio-1280x720.bmp | 2.764.854 |
+| docs/capturas/nueva-estudio-1280x720.bmp | 2.764.854 |
+| docs/capturas/nueva-estudio-1600x900.bmp | 4.320.054 |
+| docs/capturas/nueva-login-1280x720.bmp | 2.764.854 |
+| docs/capturas/nueva-claves-1280x720.bmp | 2.764.854 |
+| docs/capturas/nueva-lut-1280x720.bmp | 2.764.854 |
+| docs/capturas/nueva-oscuro-1280x720.bmp | 2.764.854 |
+| docs/capturas/nueva-anadir-1280x720.bmp | 2.764.854 |
+
+| Estado | Evidencia |
+|---|---|
+| Hecho y probado | Blood 0.0.23 check/test/lint; 45 pruebas UI; headless `ui`; acciones de motor CUT/paneles/mezcla |
+| Hecho y probado | Ventana X11 real abierta con la UI nueva |
+| Hecho sin probar | Revisión visual humana, Windows/ARM64 runtime, captura física |
+| Pendiente | Aprobación del usuario; FUNDIDO real; EMITIR local; 50 % Blood |
 
 ## Alcance y documentos
 

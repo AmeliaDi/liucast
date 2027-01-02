@@ -5,10 +5,10 @@ use liucast_ui_core::AudioChannel;
 pub(super) fn initial_state(core: &UiCore) -> [u32; 8] {
     let snapshot = core.snapshot();
     let mut state = liucast_ui::blood_design_initial_state();
-    state[0] = u32::from(snapshot.workspace.left_panel_width);
-    state[1] = u32::from(snapshot.workspace.right_panel_width);
-    state[2] = u32::from(snapshot.workspace.monitor_height);
-    state[4] = if snapshot.workspace.setup_open { 4 } else { 0 };
+    state[0] = u32::from(snapshot.workspace.left_panel_width).max(220);
+    state[1] = u32::from(snapshot.workspace.right_panel_width).max(240);
+    state[2] = u32::from(snapshot.workspace.monitor_height).max(200);
+    state[4] = 4;
     state[5] = u32::from(snapshot.workspace.graph_zoom_percent);
     state[6] = snapshot.workspace.graph_pan_x.clamp(0, 400) as u32;
     state

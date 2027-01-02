@@ -58,6 +58,11 @@ pub fn studio_layout(input: [u32], mut output: [u32]) -> i32 {
     if input.len() > 0 && input[0] == 8 { return liucast_studio.graph_zoom(input, mut output) }
     if input.len() > 0 && input[0] == 9 { return liucast_studio.graph_pointer(input, mut output) }
     if input.len() > 0 && input[0] == 10 { return liucast_studio.panel_resize(input, mut output) }
+    if input.len() > 0 && input[0] == 11 { return liucast_theme.palette(input, mut output) }
+    if input.len() > 0 && input[0] == 12 { return liucast_catalog.describe(input, mut output) }
+    if input.len() > 0 && input[0] == 13 { return liucast_catalog.counts(input, mut output) }
+    if input.len() > 0 && input[0] == 14 { return liucast_tools.encode_plan(input, mut output) }
+    if input.len() > 0 && input[0] == 15 { return liucast_tools.mixer_plan(input, mut output) }
     liucast_studio.geometry(input, mut output)
 }
 

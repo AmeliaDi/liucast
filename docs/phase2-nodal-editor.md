@@ -1,8 +1,10 @@
 # Fase 2: shell nodal nativo
 
-Studio Lite es el shell operativo, no el diseño final. Queda pendiente una
-interfaz completamente nueva, sin pixel art, tipografía pixelada, scanlines
-ni estética retro. La restricción es visual y no altera el motor de vídeo.
+Studio Lite es el shell operativo. El cromo usa tipografía de contorno,
+superficies mates orgánicas y temas por tokens. La estructura de módulos y
+el formato de temas propios están en `docs/studio-lite-ui.md`. El rediseño
+de paneles libres sigue pendiente. La restricción es visual y no altera
+el motor de vídeo.
 
 `liucast ui` abre el editor nodal. `liucast ui --workspace color` selecciona un perfil independiente; `Ctrl+S` guarda geometría y el borrador de PREVIEW en `liucast/workspaces/color.json` bajo el directorio de configuración. `liucast ui --headless --mock --workspace color --duration-ms 200` carga ese perfil, si existe, y prueba el render sin abrir una ventana, capturar ni transmitir. En hosts con ventana, `--mock` evita solicitar captura de PREVIEW.
 
@@ -37,4 +39,5 @@ ni estética retro. La restricción es visual y no altera el motor de vídeo.
 - Los hilos A/V de `record-live` envían paquetes mediante `try_send`; el despacho de paquetes y las colas por salida se ejecutan en otros hilos. Si se agota la cola para MKV, se registra un error explícito en lugar de ocultar una pérdida. El simulcast conserva `DropOldest` y resync IDR por destino. La telemetría de los productores usa accesos no bloqueantes cuando hay contención. Esto no es una garantía hard real-time: la captura/VA-API pueden esperar al dispositivo; quedan `try_lock` en preview y overlays, y las rutas de diagnóstico pueden usar I/O.
 - Higiene: se eliminó `native/studio.rs`, su selector CLI, su raster y hit testing exclusivos, y los historiales locales `studio-tests.log` y `studio-ui-tests.log`. Se conservaron el lector de layouts y `.lcg`, X11/Win32, el grafo, la UI separada `--blood-design` (OAuth, llaves, LUT) y `web/`. Los antiguos controles de arrastre y configuración de widgets de lienzo no se presentan como si editaran el DAG: el flujo nuevo usa el inspector y los perfiles declarativos. El inicio de simulcast real sigue siendo CLI.
 - PROGRAM muestra un histograma de luminancia aproximado de 16 niveles. Se calcula en la UI a partir de hasta 256 muestras del snapshot activo; no usa PREVIEW ni consulta a los workers. Sin imagen o si falla el cálculo, muestra el estado en lugar de barras.
+- El catálogo de filtros incluye luma key, transform, ganancia, puerta, limitador y nodos de encoder H.264/HEVC/AAC. Luma key y transform se aplican en `record-live` sobre frames 4-byte. HEVC permanece en CONTRATO: el mux de grabación sigue exigiendo avcC H.264. El nodo H.264 puede fijar `bitrate_kbps`.
 - Pendiente: acoplamiento libre de paneles, otros scopes de vídeo y taps para otros kernels, mediciones p95/p99 con captura y render reales, disponibilidad de captura en Windows y ejecución física en Windows/ARM64. La matriz no sustituye esas pruebas. El objetivo global de 50 % en Blood sigue pendiente.

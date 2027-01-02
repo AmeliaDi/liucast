@@ -1,0 +1,63 @@
+namespace liucast_theme
+
+// Studio theme and chrome metrics. Rust rasterizes; Blood owns the palette,
+// type scale and hit sizes so the presentation rules stay in the domain.
+
+pub fn background() -> u32 { 0x121418 }
+pub fn panel() -> u32 { 0x1b1e24 }
+pub fn card() -> u32 { 0x242830 }
+pub fn grid() -> u32 { 0x2e333c }
+pub fn text() -> u32 { 0xe8eaed }
+pub fn muted() -> u32 { 0x9aa3ad }
+pub fn accent() -> u32 { 0xe0a14a }
+pub fn preview() -> u32 { 0x3d8bfd }
+pub fn program() -> u32 { 0xe23d3d }
+pub fn video_port() -> u32 { 0x7cb5ff }
+pub fn audio_port() -> u32 { 0x75dbaf }
+pub fn widget_port() -> u32 { 0xc79fef }
+pub fn control_port() -> u32 { 0xe0a14a }
+
+pub fn title_px() -> u32 { 13 }
+pub fn body_px() -> u32 { 13 }
+pub fn toolbar_h() -> u32 { 38 }
+pub fn status_h() -> u32 { 24 }
+pub fn button_h() -> u32 { 24 }
+pub fn row_h(compact: u32) -> u32 { if compact != 0 { 19 } else { 24 } }
+pub fn node_w() -> u32 { 104 }
+pub fn node_h() -> u32 { 34 }
+pub fn port_hit() -> u32 { 7 }
+
+// v11: request [11], reply [11, bg, panel, card, grid, text, muted, accent,
+// preview, program, video, audio, widget, control, title, toolbar, status]
+pub fn palette(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 1 || output.len() != 17 || input[0] != 11 { return 2 }
+    output[0] = 11
+    output[1] = background()
+    output[2] = panel()
+    output[3] = card()
+    output[4] = grid()
+    output[5] = text()
+    output[6] = muted()
+    output[7] = accent()
+    output[8] = preview()
+    output[9] = program()
+    output[10] = video_port()
+    output[11] = audio_port()
+    output[12] = widget_port()
+    output[13] = control_port()
+    output[14] = title_px()
+    output[15] = toolbar_h()
+    output[16] = status_h()
+    0
+}
+
+test "studio palette keeps version and professional contrast" {
+    let output = Vec.filled<u32>(17, 0)
+    let input: [u32] = [11]
+    assert palette(input, mut output) == 0
+    assert output[0] == 11 && output[1] == 0x121418 && output[7] == 0xe0a14a
+    assert output[8] == 0x3d8bfd && output[9] == 0xe23d3d
+    assert output[14] == 13 && output[15] == 38 && output[16] == 24
+    let bad: [u32] = [10]
+    assert palette(bad, mut output) == 2
+}

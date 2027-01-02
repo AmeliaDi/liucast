@@ -8,8 +8,11 @@ use std::collections::VecDeque;
 use liucast_core::Point;
 use liucast_ui_core::{AudioChannel, ConfigAction, ViewMode};
 
+use super::chrome::{self, LibraryTab, Page};
+use super::theme;
 use super::{HitMap, InspectorRowAction, UiHit};
 use crate::UiEvent;
+use liucast_ui_core::InspectorControlKind;
 
 /// Physical key identifiers normalized across window servers. X11 loads real
 /// X keycodes through `XLookupKeysym`; Win32 maps virtual-key codes to the
@@ -243,7 +246,10 @@ impl Interaction {
         self.cancel_node_drag(out);
         let (x, y) = hitmap.logical_point(x, y);
         let (x, y) = clamp_window(hitmap, x, y);
+        chrome::set_cursor(x, y);
         let Some(hit) = hitmap.hit(x, y) else {
+            theme::close_menu();
+            chrome::close_codec_menu();
             // Clicking empty graph canvas cancels a pending link and starts a
             // marquee box that selects intersecting nodes on release.
             if !self.config_open
@@ -267,6 +273,19 @@ impl Interaction {
         // ignored so underlying buttons cannot fire while it is open.
         if self.config_open && !hit.is_config() {
             return;
+        }
+        if theme::menu_open()
+            && !matches!(
+                hit,
+                UiHit::ThemeMenu | UiHit::ThemeSelect(_) | UiHit::ThemeSave
+            )
+        {
+            theme::close_menu();
+        }
+        if chrome::snapshot().codec_menu_open
+            && !matches!(hit, UiHit::CodecMenu | UiHit::CodecSelect(_))
+        {
+            chrome::close_codec_menu();
         }
         match hit {
             UiHit::Design(action) => {
@@ -393,11 +412,63 @@ impl Interaction {
             }
             UiHit::GraphSubgraph(id) => out.push_back(UiEvent::ToggleSubgraph(id)),
             UiHit::GraphSnap => out.push_back(UiEvent::ToggleSnapGrid),
-            UiHit::GraphSearch => out.push_back(UiEvent::TogglePalette),
+            UiHit::GraphSearch => {
+                chrome::open_search(x, y);
+                out.push_back(UiEvent::TogglePalette);
+            }
             UiHit::GraphPaletteCategory(category) => {
                 out.push_back(UiEvent::SetPaletteCategory(category));
             }
-            UiHit::GraphPaletteAdd(kind) => out.push_back(UiEvent::PaletteAdd(kind)),
+            UiHit::GraphPaletteAdd(kind) => {
+                out.push_back(UiEvent::PaletteAdd(kind));
+                if chrome::snapshot().search_open {
+                    if let Some([gx, gy]) = hitmap.to_graph(hitmap.search_at.0, hitmap.search_at.1)
+                    {
+                        out.push_back(UiEvent::MoveNode {
+                            node: hitmap.next_node_id,
+                            x: gx.max(0),
+                            y: gy.max(0),
+                        });
+                    }
+                    chrome::close_search();
+                }
+            }
+            UiHit::LibraryTab(tab) => {
+                if let Some(tab) = LibraryTab::ALL.get(tab as usize).copied() {
+                    chrome::set_library_tab(tab);
+                    if let Some(category) = tab.category() {
+                        out.push_back(UiEvent::SetPaletteCategory(category));
+                    }
+                }
+            }
+            UiHit::StudioPage(page) => {
+                if let Some(page) = Page::ALL.get(page as usize).copied() {
+                    chrome::set_page(page);
+                }
+            }
+            UiHit::SingleViewer => chrome::toggle_single_viewer(),
+            UiHit::ExpandViewers => chrome::toggle_viewers_expanded(),
+            UiHit::ThemeMenu => theme::toggle_menu(),
+            UiHit::ThemeSelect(index) => theme::select_index(index as usize),
+            UiHit::ThemeSave => {
+                if let Err(error) = theme::save_active() {
+                    liucast_log::warn!("ui", "no se pudo guardar el tema: {error}");
+                }
+            }
+            UiHit::CodecMenu => chrome::toggle_codec_menu(),
+            UiHit::CodecSelect(target) => {
+                chrome::close_codec_menu();
+                if let Some(node) = hitmap.inspector_node {
+                    let current = hitmap.inspector_codec.unwrap_or(0);
+                    let steps = (i16::from(target) - i16::from(current)).rem_euclid(5);
+                    for _ in 0..steps {
+                        out.push_back(UiEvent::NodeParamCycle {
+                            node,
+                            control: liucast_ui_core::InspectorControl::Codec,
+                        });
+                    }
+                }
+            }
             UiHit::GraphGroup => out.push_back(UiEvent::GroupSelectedNodes),
             UiHit::SceneAdd => out.push_back(UiEvent::CreateScene),
             UiHit::SceneDup(id) => out.push_back(UiEvent::DuplicateScene(id)),
@@ -426,16 +497,66 @@ impl Interaction {
                             out.push_back(UiEvent::NodeParamCycle { node, control });
                         }
                         InspectorRowAction::Focus => {
-                            out.push_back(UiEvent::NodeParamTextFocus { node, control });
+                            if control.kind() == InspectorControlKind::Step {
+                                let current = hitmap
+                                    .inspector_steps
+                                    .iter()
+                                    .find(|(item, _)| *item == control)
+                                    .map(|(_, value)| *value)
+                                    .unwrap_or(0);
+                                chrome::begin_numeric(node, control, current);
+                            } else {
+                                out.push_back(UiEvent::NodeParamTextFocus { node, control });
+                            }
                         }
                         InspectorRowAction::Trigger => {
                             out.push_back(UiEvent::NodeParamTrigger { node, control });
+                        }
+                        InspectorRowAction::Reset => {
+                            let current = hitmap
+                                .inspector_steps
+                                .iter()
+                                .find(|(item, _)| *item == control)
+                                .map(|(_, value)| *value)
+                                .unwrap_or(0);
+                            if control.kind() == InspectorControlKind::Step {
+                                out.push_back(UiEvent::NodeParamStep {
+                                    node,
+                                    control,
+                                    delta: -current,
+                                });
+                            } else if control.kind() == InspectorControlKind::Toggle {
+                                out.push_back(UiEvent::NodeParamToggle { node, control });
+                            }
                         }
                     }
                 }
             }
         }
         self.redraw = true;
+    }
+
+    pub(crate) fn context_click(
+        &mut self,
+        hitmap: &HitMap,
+        x: i32,
+        y: i32,
+        out: &mut VecDeque<UiEvent>,
+    ) {
+        let (x, y) = hitmap.logical_point(x, y);
+        let (x, y) = clamp_window(hitmap, x, y);
+        chrome::set_cursor(x, y);
+        if hitmap
+            .graph_panel
+            .contains(Point::new(f64::from(x), f64::from(y)))
+            || chrome::snapshot().search_open
+        {
+            chrome::open_search(x, y);
+            if !self.palette_open {
+                out.push_back(UiEvent::TogglePalette);
+            }
+            self.redraw = true;
+        }
     }
 
     pub(crate) fn pointer_move(
@@ -446,6 +567,8 @@ impl Interaction {
         out: &mut VecDeque<UiEvent>,
     ) {
         let (x, y) = hitmap.logical_point(x, y);
+        chrome::set_cursor(x, y);
+        self.redraw = true;
         let Some(action) = &self.pointer else {
             return;
         };
@@ -518,20 +641,33 @@ impl Interaction {
             } else {
                 (hitmap.window.0, x)
             };
-            match liucast_blood::studio_panel_resize(*axis, extent as u32, cursor as u32) {
-                Ok(size) => {
-                    let mut sizes = [*left, *right, *monitors];
-                    sizes[usize::from(*axis)] = size;
-                    let [left, right, monitors] = sizes;
-                    out.push_back(UiEvent::SetStudioPanels {
-                        left,
-                        right,
-                        monitors,
-                    });
-                }
-                Err(error) => {
-                    liucast_log::warn!("ui", "ajuste del panel no disponible: {error}");
-                    return;
+            if *axis == 2 {
+                let useful = (hitmap.window.1 - 32 - 32).max(160);
+                let flow_min = (useful * 30 / 100).max(220).min((useful - 128).max(96));
+                let viewer_max = (useful - flow_min - 4).max(120);
+                let height = (y - 32).clamp(160.min(viewer_max), viewer_max);
+                chrome::set_viewer_height(height);
+                out.push_back(UiEvent::SetStudioPanels {
+                    left: *left,
+                    right: *right,
+                    monitors: height.clamp(100, 280) as u16,
+                });
+            } else {
+                match liucast_blood::studio_panel_resize(*axis, extent as u32, cursor as u32) {
+                    Ok(size) => {
+                        let mut sizes = [*left, *right, *monitors];
+                        sizes[usize::from(*axis)] = size;
+                        let [left, right, monitors] = sizes;
+                        out.push_back(UiEvent::SetStudioPanels {
+                            left,
+                            right,
+                            monitors,
+                        });
+                    }
+                    Err(error) => {
+                        liucast_log::warn!("ui", "ajuste del panel no disponible: {error}");
+                        return;
+                    }
                 }
             }
             self.redraw = true;
@@ -667,6 +803,47 @@ impl Interaction {
     pub(crate) fn key_with(&mut self, key: Key, mods: Modifiers, out: &mut VecDeque<UiEvent>) {
         if self.cancel_node_drag(out) && key == Key::Escape {
             return;
+        }
+        if chrome::numeric_focused() {
+            match key {
+                Key::Char(ch) => {
+                    chrome::numeric_char(ch);
+                    self.redraw = true;
+                    return;
+                }
+                Key::Digit1 => {
+                    chrome::numeric_char('1');
+                    self.redraw = true;
+                    return;
+                }
+                Key::Digit2 => {
+                    chrome::numeric_char('2');
+                    self.redraw = true;
+                    return;
+                }
+                Key::Backspace => {
+                    chrome::numeric_backspace();
+                    self.redraw = true;
+                    return;
+                }
+                Key::Enter => {
+                    if let Some((node, control, current, parsed)) = chrome::take_numeric_commit() {
+                        out.push_back(UiEvent::NodeParamStep {
+                            node,
+                            control,
+                            delta: parsed - current,
+                        });
+                    }
+                    self.redraw = true;
+                    return;
+                }
+                Key::Escape => {
+                    chrome::cancel_numeric();
+                    self.redraw = true;
+                    return;
+                }
+                _ => {}
+            }
         }
         if self.design_mode {
             if self.design_lut_editing
@@ -820,6 +997,15 @@ impl Interaction {
                 _ => {}
             }
         }
+        if mods.shift && matches!(key, Key::Char(' ')) {
+            let (cx, cy) = chrome::snapshot().cursor;
+            chrome::open_search(cx, cy);
+            if !self.palette_open {
+                out.push_back(UiEvent::TogglePalette);
+            }
+            self.redraw = true;
+            return;
+        }
         // The open palette owns typed characters for its search query.
         if self.palette_open {
             match key {
@@ -835,6 +1021,10 @@ impl Interaction {
                 }
                 Key::Escape | Key::Tab => {
                     out.push_back(UiEvent::TogglePalette);
+                    chrome::close_search();
+                    if key == Key::Tab {
+                        chrome::toggle_library();
+                    }
                     self.redraw = true;
                     return;
                 }
@@ -872,6 +1062,16 @@ impl Interaction {
             }
         }
         match key {
+            Key::Escape if theme::menu_open() => {
+                theme::close_menu();
+                self.redraw = true;
+                return;
+            }
+            Key::Escape if chrome::snapshot().codec_menu_open => {
+                chrome::close_codec_menu();
+                self.redraw = true;
+                return;
+            }
             Key::Escape => out.push_back(UiEvent::Quit),
             Key::F1 => out.push_back(UiEvent::SaveLayout),
             Key::F2 => out.push_back(UiEvent::ToggleDither),
@@ -885,7 +1085,13 @@ impl Interaction {
             Key::Digit1 => out.push_back(UiEvent::SelectCanvas(1)),
             Key::Digit2 => out.push_back(UiEvent::SelectCanvas(2)),
             Key::F6 => out.push_back(UiEvent::StudioCut),
-            Key::Tab => out.push_back(UiEvent::TogglePalette),
+            Key::Tab => {
+                chrome::toggle_library();
+                if self.palette_open {
+                    out.push_back(UiEvent::TogglePalette);
+                    chrome::close_search();
+                }
+            }
             Key::Char('z') => out.push_back(UiEvent::UndoGraph),
             Key::Char('y') => out.push_back(UiEvent::RedoGraph),
             Key::Delete => out.push_back(UiEvent::DeleteSelectedNodes),
@@ -1108,16 +1314,11 @@ mod tests {
         let mut core = UiCore::default();
         core.apply(UiCoreEvent::ToggleModule(UiModuleKind::Twitch))
             .unwrap();
-        let mut hitmap = hitmap_for(&core);
-        assert!(!hitmap
+        let hitmap = hitmap_for(&core);
+        assert!(hitmap
             .regions
             .iter()
             .any(|region| region.hit == UiHit::Emit));
-        // Keep the event contract covered without exposing an unfinished start control.
-        hitmap.regions.push(super::super::HotRegion {
-            rect: liucast_core::Rect::new(0.0, 0.0, 20.0, 20.0),
-            hit: UiHit::Emit,
-        });
         let mut interaction = Interaction::new();
         let mut events = VecDeque::new();
         let (x, y) = center_of(&hitmap, UiHit::Emit);
@@ -1199,7 +1400,8 @@ mod tests {
         let mut interaction = Interaction::new();
         let mut events = VecDeque::new();
         interaction.key(Key::Tab, &mut events);
-        assert_eq!(events.pop_front(), Some(UiEvent::TogglePalette));
+        assert!(chrome::snapshot().library_collapsed);
+        assert!(events.is_empty());
         interaction.sync(false, false, false, false, ViewMode::Nodos);
         interaction.key(Key::F6, &mut events);
         assert_eq!(events.pop_front(), Some(UiEvent::StudioCut));

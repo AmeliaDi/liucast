@@ -2,7 +2,7 @@
 use super::*;
 
 pub fn initial_state() -> [u32; 8] {
-    [220, 260, 210, 0, 4, 100, 0, 0]
+    [220, 250, 210, 0, 4, 100, 0, 0]
 }
 
 pub fn transition(
@@ -296,6 +296,102 @@ pub(super) fn render_live(
     render_commands(&reply, width, height, Some(snapshot))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn fill_round(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    color: u32,
+) {
+    let r = radius.clamp(0, w.min(h) / 2);
+    if r <= 1 {
+        rectangle(pixels, width, height, x, y, w, h, color);
+        return;
+    }
+    rectangle(pixels, width, height, x + r, y, w - 2 * r, h, color);
+    rectangle(pixels, width, height, x, y + r, r, h - 2 * r, color);
+    rectangle(pixels, width, height, x + w - r, y + r, r, h - 2 * r, color);
+    for dy in 0..r {
+        for dx in 0..r {
+            let cx = dx as f32 + 0.5 - r as f32;
+            let cy = dy as f32 + 0.5 - r as f32;
+            if (cx * cx + cy * cy).sqrt() > r as f32 {
+                continue;
+            }
+            rectangle(pixels, width, height, x + dx, y + dy, 1, 1, color);
+            rectangle(pixels, width, height, x + w - 1 - dx, y + dy, 1, 1, color);
+            rectangle(pixels, width, height, x + dx, y + h - 1 - dy, 1, 1, color);
+            rectangle(
+                pixels,
+                width,
+                height,
+                x + w - 1 - dx,
+                y + h - 1 - dy,
+                1,
+                1,
+                color,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_round(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    stroke: i32,
+    color: u32,
+) {
+    for inset in 0..stroke {
+        let r = (radius - inset).max(1);
+        let x = x + inset;
+        let y = y + inset;
+        let w = w - inset * 2;
+        let h = h - inset * 2;
+        if w < 4 || h < 4 {
+            break;
+        }
+        rectangle(pixels, width, height, x + r, y, w - 2 * r, 1, color);
+        rectangle(pixels, width, height, x + r, y + h - 1, w - 2 * r, 1, color);
+        rectangle(pixels, width, height, x, y + r, 1, h - 2 * r, color);
+        rectangle(pixels, width, height, x + w - 1, y + r, 1, h - 2 * r, color);
+        for dy in 0..r {
+            for dx in 0..r {
+                let cx = dx as f32 + 0.5 - r as f32;
+                let cy = dy as f32 + 0.5 - r as f32;
+                let d = (cx * cx + cy * cy).sqrt();
+                if d > r as f32 || d < (r - 1) as f32 {
+                    continue;
+                }
+                rectangle(pixels, width, height, x + dx, y + dy, 1, 1, color);
+                rectangle(pixels, width, height, x + w - 1 - dx, y + dy, 1, 1, color);
+                rectangle(pixels, width, height, x + dx, y + h - 1 - dy, 1, 1, color);
+                rectangle(
+                    pixels,
+                    width,
+                    height,
+                    x + w - 1 - dx,
+                    y + h - 1 - dy,
+                    1,
+                    1,
+                    color,
+                );
+            }
+        }
+    }
+}
+
 fn render_commands(
     reply: &[u32],
     width: usize,
@@ -308,6 +404,7 @@ fn render_commands(
         ..HitMap::default()
     };
     let mut cursor = 10;
+    let mut border = 0x002a_241c;
     while cursor < reply.len() {
         let command = reply
             .get(cursor..cursor + 8)
@@ -347,37 +444,48 @@ fn render_commands(
                 draw_preview_monitor(&mut pixels, width, height, video, slot, false);
             }
             1 | 3 if length == 0 => {
-                rectangle(
-                    &mut pixels,
-                    width,
-                    height,
-                    x as i32,
-                    y as i32,
-                    w as i32,
-                    h as i32,
-                    color,
-                );
-                if kind == 3 && w >= 8 && h >= 8 {
-                    for row in 0..4 {
-                        let span = 4 - row;
-                        for (cx, cy) in [
-                            (x, y + row),
-                            (x + w - span, y + row),
-                            (x, y + h - row - 1),
-                            (x + w - span, y + h - row - 1),
-                        ] {
-                            rectangle(
-                                &mut pixels,
-                                width,
-                                height,
-                                cx as i32,
-                                cy as i32,
-                                span as i32,
-                                1,
-                                0x050c18,
-                            );
-                        }
-                    }
+                if kind == 1 && x == 0 && y == 0 && w == width as u32 && h == height as u32 {
+                    border = if color == 0x002b_2b2b {
+                        0x00f3_ebdd
+                    } else {
+                        0x002a_241c
+                    };
+                }
+                if kind == 3 && w >= 12 && h >= 12 {
+                    fill_round(
+                        &mut pixels,
+                        width,
+                        height,
+                        x as i32,
+                        y as i32,
+                        w as i32,
+                        h as i32,
+                        4,
+                        color,
+                    );
+                    stroke_round(
+                        &mut pixels,
+                        width,
+                        height,
+                        x as i32,
+                        y as i32,
+                        w as i32,
+                        h as i32,
+                        4,
+                        2,
+                        border,
+                    );
+                } else {
+                    rectangle(
+                        &mut pixels,
+                        width,
+                        height,
+                        x as i32,
+                        y as i32,
+                        w as i32,
+                        h as i32,
+                        color,
+                    );
                 }
                 if hit > 0 {
                     hitmap.regions.push(HotRegion {
@@ -398,16 +506,19 @@ fn render_commands(
                             .ok_or_else(|| UiError::Native("non-ASCII design label".into()))
                     })
                     .collect::<Result<String, UiError>>()?;
-                draw_text(
+                let px = if (12..=20).contains(&h) { h as i32 } else { 14 };
+                draw_text_ex(
                     &mut pixels,
                     width,
                     height,
                     x as i32,
                     y as i32,
-                    1,
+                    px,
+                    false,
                     color,
                     &text,
                     (x + w) as i32,
+                    (y + h.max(px as u32) + 2) as i32,
                 );
                 cursor += length as usize;
             }
@@ -444,7 +555,7 @@ mod tests {
             }
             assert_eq!(ui.pixels.len(), w * h);
             assert_eq!(
-                ui.pixels[100 * w + 24],
+                ui.pixels[120 * w + 40],
                 0,
                 "preview must remain undecorated black"
             );
@@ -496,16 +607,17 @@ mod tests {
     fn design_panel_drag_keyboard_and_chrome_do_not_touch_monitors() {
         let state = transition(initial_state(), 24, 0, 0).unwrap();
         let plain = render(state, 1280, 720).unwrap();
-        let changed = transition(transition(state, 40, 0, 0).unwrap(), 41, 0, 0).unwrap();
+        let changed = transition(state, 40, 0, 0).unwrap();
         let decorated = render(changed, 1280, 720).unwrap();
         assert_ne!(plain.pixels, decorated.pixels);
-        for y in 42..state[2] as usize + 42 {
-            for x in 12..(1280 - 152) / 2 + 12 {
+        let mw = (1280 - 128 - 40) / 2;
+        for y in 86..86 + state[2] as usize - 46 {
+            for x in 20..20 + mw - 16 {
                 assert_eq!(plain.pixels[y * 1280 + x], decorated.pixels[y * 1280 + x]);
-                let right = 1280 - x - 1;
+                let right_x = 1280 - mw - 12 + 8 + (x - 20);
                 assert_eq!(
-                    plain.pixels[y * 1280 + right],
-                    decorated.pixels[y * 1280 + right]
+                    plain.pixels[y * 1280 + right_x],
+                    decorated.pixels[y * 1280 + right_x]
                 );
             }
         }
@@ -581,7 +693,10 @@ mod tests {
                 let UiHit::Design(id) = region.hit else {
                     return false;
                 };
-                matches!(id, 10..=15 | 24 | 60 | 61)
+                matches!(
+                    id,
+                    10..=15 | 24 | 60 | 61 | 62 | 221 | 222 | 230 | 231 | 240 | 241
+                )
             }));
             let close = rendered
                 .hitmap
@@ -635,13 +750,7 @@ mod tests {
                 }
                 cursor += length;
             }
-            for title in [
-                "ESCENAS",
-                "FUENTES",
-                "NODOS // PREVIEW",
-                "INSPECTOR",
-                "MEZCLADOR / SIN AUDIO",
-            ] {
+            for title in ["Escenas", "Fuentes", "Nodos", "Inspector", "Mezclador"] {
                 assert!(
                     labels.iter().any(|(text, _, _)| text == title),
                     "missing {title}"
@@ -649,14 +758,15 @@ mod tests {
             }
             let preview = labels
                 .iter()
-                .find(|(text, _, _)| text == "PREVIEW / PREPARACION")
+                .find(|(text, _, _)| text == "PREVIEW")
                 .unwrap();
             let program = labels
                 .iter()
-                .find(|(text, _, _)| text == "PROGRAMA / SALIDA")
+                .find(|(text, _, _)| text == "PROGRAMA")
                 .unwrap();
-            assert_eq!((preview.1, preview.2), (24, 52));
-            assert_eq!((program.1, program.2), (w - (w - 152) / 2, 52));
+            let mw = (w - 128 - 40) / 2;
+            assert_eq!((preview.1, preview.2), (24, 64));
+            assert_eq!((program.1, program.2), (w - mw, 64));
             let ui = render(state, w as usize, h as usize).unwrap();
             for id in 10..=15 {
                 let node = ui
@@ -668,9 +778,9 @@ mod tests {
                     })
                     .unwrap();
                 assert!(node.rect.x > f64::from(state[0]));
-                assert!(node.rect.y >= f64::from(48 + state[2] + 68));
+                assert!(node.rect.y >= f64::from(56 + state[2] + 84));
                 assert!(node.rect.x + node.rect.width < f64::from(w - state[1]));
-                assert!(node.rect.y + node.rect.height < f64::from(h - 112));
+                assert!(node.rect.y + node.rect.height < f64::from(h - 108));
             }
         }
     }
@@ -827,6 +937,82 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore]
+    fn export_nueva_ui_captures_without_opening() {
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/capturas");
+        std::fs::create_dir_all(&directory).unwrap();
+        let base = transition(initial_state(), 24, 0, 0).unwrap();
+        let live = UiSnapshot::from_core(&UiCore::default());
+        let shots: [(&str, usize, usize, [u32; 8], bool); 8] = [
+            ("nueva-inicio-1280x720", 1280, 720, initial_state(), true),
+            ("nueva-estudio-1280x720", 1280, 720, base, true),
+            ("nueva-estudio-1600x900", 1600, 900, base, true),
+            (
+                "nueva-login-1280x720",
+                1280,
+                720,
+                transition(base, 20, 0, 0).unwrap(),
+                true,
+            ),
+            (
+                "nueva-claves-1280x720",
+                1280,
+                720,
+                transition(base, 21, 0, 0).unwrap(),
+                true,
+            ),
+            (
+                "nueva-lut-1280x720",
+                1280,
+                720,
+                transition(base, 22, 0, 0).unwrap(),
+                true,
+            ),
+            (
+                "nueva-oscuro-1280x720",
+                1280,
+                720,
+                transition(base, 40, 0, 0).unwrap(),
+                true,
+            ),
+            (
+                "nueva-anadir-1280x720",
+                1280,
+                720,
+                transition(base, 31, 0, 0).unwrap(),
+                true,
+            ),
+        ];
+        for (name, w, h, state, engine) in shots {
+            let ui = if engine {
+                render_live(&live, state, w, h).unwrap()
+            } else {
+                render(state, w, h).unwrap()
+            };
+            let stride = (w * 3 + 3) & !3;
+            let mut bytes = vec![0; 54 + stride * h];
+            bytes[..2].copy_from_slice(b"BM");
+            let size = bytes.len() as u32;
+            bytes[2..6].copy_from_slice(&size.to_le_bytes());
+            bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+            bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+            bytes[18..22].copy_from_slice(&(w as u32).to_le_bytes());
+            bytes[22..26].copy_from_slice(&(h as u32).to_le_bytes());
+            bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+            bytes[28..30].copy_from_slice(&24u16.to_le_bytes());
+            for y in 0..h {
+                for x in 0..w {
+                    let p = ui.pixels[(h - y - 1) * w + x].to_le_bytes();
+                    let i = 54 + y * stride + x * 3;
+                    bytes[i..i + 3].copy_from_slice(&p[..3]);
+                }
+            }
+            std::fs::write(directory.join(format!("{name}.bmp")), bytes).unwrap();
+        }
+    }
+
     fn lut_editor_snapshot() -> UiSnapshot {
         let mut core = UiCore::default();
         core.apply(UiCoreEvent::PaletteAdd(NodeKind::Filter(FilterKind::Lut)))
@@ -939,8 +1125,8 @@ mod tests {
         for expected in [
             "public-client_",
             "public.apps.googleusercontent.com",
-            "NO PEGUES SECRETS, TOKENS NI STREAM KEYS.",
-            "APLICAR / ENTER",
+            "No pegues secretos, tokens ni claves.",
+            "Aplicar",
         ] {
             assert!(texts.iter().any(|text| text == expected));
         }
@@ -1016,13 +1202,13 @@ mod tests {
                 cursor += 8 + length;
             }
             for label in if fresh {
-                ["TWITCH / VALIDADA", "YOUTUBE / VALIDADA"]
+                ["Twitch listo", "YouTube listo"]
             } else {
-                ["TWITCH / OAUTH", "YOUTUBE / OAUTH"]
+                ["Entrar con Twitch", "Entrar con YouTube"]
             } {
                 assert!(texts.iter().any(|text| text == label));
             }
-            assert!(texts.iter().any(|text| text == "EMITIR [--]"));
+            assert!(texts.iter().any(|text| text == "Emitir"));
             assert!(!texts.iter().any(|text| text == "EN VIVO"));
         }
     }
@@ -1164,11 +1350,11 @@ mod tests {
             }
             assert_eq!(monitors, 2);
             for expected in [
-                "RESTAURAR TWITCH",
-                "RESTAURAR YOUTUBE",
-                "RENOVAR TWITCH",
-                "RENOVAR YOUTUBE",
-                "CLIENT ID; RENOVAR REQUIERE REFRESH TOKEN. NO EMITE.",
+                "Restaurar Twitch",
+                "Restaurar YouTube",
+                "Renovar Twitch",
+                "Renovar YouTube",
+                "Usa el ID publico. Nunca pegues el secreto.",
             ] {
                 assert!(texts.iter().any(|text| text == expected));
             }
@@ -1253,8 +1439,8 @@ mod tests {
             assert_eq!(monitors, 2);
             for expected in [
                 "*******_",
-                "GUARDAR REEMPLAZA CLAVE LOCAL; NO VALIDA NI EMITE.",
-                "SIN SCOPE/ENDPOINT OAUTH NI PUENTE DE PORTAPAPELES.",
+                "Guardar reemplaza la clave local. No emite.",
+                "Pega la clave. Nunca se muestra completa.",
             ] {
                 assert!(texts.iter().any(|text| text == expected));
             }
@@ -1332,17 +1518,15 @@ mod tests {
                     assert!(x + w <= mx || mx + mw <= x || y + h <= my || my + mh <= y);
                 }
                 assert!(texts.iter().any(|text| text.ends_with(if youtube {
-                    "// YOUTUBE"
+                    "YouTube"
                 } else {
-                    "// TWITCH"
+                    "Twitch"
                 })));
-                assert!(texts.iter().any(|text| text.contains("NO REVOCA")));
                 assert!(texts
                     .iter()
-                    .any(|text| text.contains("ESC CANCELA SOLO ANTES")));
-                assert!(texts
-                    .iter()
-                    .any(|text| text.contains("NO BORRA STREAM KEYS")));
+                    .any(|text| text.contains("No cierra tu cuenta")));
+                assert!(texts.iter().any(|text| text.contains("Esc cancela")));
+                assert!(texts.iter().any(|text| text.contains("No borra claves")));
                 for region in &ui.hitmap.regions {
                     assert!(matches!(region.hit, UiHit::Design(223 | 24)));
                     assert!(
@@ -1396,18 +1580,19 @@ mod tests {
         let rendered = render_live(&snapshot, state, 1280, 720).unwrap();
         assert_eq!(rendered.pixels[120 * 1280 + 300], 0x445566);
         assert_eq!(rendered.pixels[120 * 1280 + 980], 0x112233);
-        let mut effects = state;
-        effects[7] = 3;
-        let decorated = render_live(&snapshot, effects, 1280, 720).unwrap();
-        for y in 72..state[2] as usize + 26 {
-            for x in 20..560 {
+        let decorated =
+            render_live(&snapshot, transition(state, 40, 0, 0).unwrap(), 1280, 720).unwrap();
+        let mw = (1280 - 128 - 40) / 2;
+        for y in 86..86 + state[2] as usize - 46 {
+            for x in 20..20 + mw - 16 {
                 assert_eq!(
                     rendered.pixels[y * 1280 + x],
                     decorated.pixels[y * 1280 + x]
                 );
+                let right_x = 1280 - mw - 12 + 8 + (x - 20);
                 assert_eq!(
-                    rendered.pixels[y * 1280 + 1279 - x],
-                    decorated.pixels[y * 1280 + 1279 - x]
+                    rendered.pixels[y * 1280 + right_x],
+                    decorated.pixels[y * 1280 + right_x]
                 );
             }
         }

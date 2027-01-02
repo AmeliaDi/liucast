@@ -285,12 +285,10 @@ impl PaletteCategory {
                 NodeKind::Capture(CaptureNodeKind::SyntheticVideo),
                 NodeKind::Capture(CaptureNodeKind::AlsaAudio),
             ],
-            Self::Filtro => vec![
-                NodeKind::Filter(FilterKind::ColorDitherNoise),
-                NodeKind::Filter(FilterKind::AudioMix),
-                NodeKind::Filter(FilterKind::Lut),
-                NodeKind::Filter(FilterKind::ChromaKey),
-            ],
+            Self::Filtro => FilterKind::ALL
+                .iter()
+                .map(|kind| NodeKind::Filter(*kind))
+                .collect(),
             Self::Widget => WidgetNodeKind::ALL
                 .iter()
                 .map(|kind| NodeKind::Widget(*kind))
@@ -1519,14 +1517,14 @@ pub fn inspector_controls(kind: NodeKind) -> Vec<InspectorControl> {
             vec![InspectorControl::Mock, InspectorControl::Text]
         }
         NodeKind::Widget(_) => vec![InspectorControl::Mock],
-        NodeKind::Filter(FilterKind::AudioMix) | NodeKind::Capture(CaptureNodeKind::AlsaAudio) => {
+        NodeKind::Filter(
+            FilterKind::AudioMix | FilterKind::Gain | FilterKind::NoiseGate | FilterKind::Limiter,
+        )
+        | NodeKind::Capture(CaptureNodeKind::AlsaAudio) => {
             vec![InspectorControl::Gain, InspectorControl::Mute]
         }
         NodeKind::Output(_) => vec![InspectorControl::Ingest],
-        NodeKind::Filter(FilterKind::ColorDitherNoise)
-        | NodeKind::Filter(FilterKind::Lut)
-        | NodeKind::Filter(FilterKind::ChromaKey)
-        | NodeKind::Capture(_) => Vec::new(),
+        NodeKind::Filter(_) | NodeKind::Capture(_) => Vec::new(),
     }
 }
 
@@ -1595,6 +1593,22 @@ pub fn inspector_rows(kind: NodeKind) -> Vec<InspectorControl> {
             C::LumaThreshold,
             C::Bypass,
         ],
+        NodeKind::Filter(FilterKind::LumaKey) => &[C::LumaKey, C::LumaThreshold, C::Bypass],
+        NodeKind::Filter(FilterKind::Transform) => &[
+            C::CropLeft,
+            C::CropRight,
+            C::CropTop,
+            C::CropBottom,
+            C::ScaleMode,
+            C::Bypass,
+        ],
+        NodeKind::Filter(FilterKind::Gain) => &[C::Gain, C::Mute, C::Bypass],
+        NodeKind::Filter(FilterKind::NoiseGate) => &[C::NoiseGate, C::GateThreshold, C::Bypass],
+        NodeKind::Filter(FilterKind::Limiter) => &[C::SoftLimiter, C::Bypass],
+        NodeKind::Filter(FilterKind::EncoderH264 | FilterKind::EncoderHevc) => {
+            &[C::Codec, C::Bitrate, C::OutputFps, C::Idr, C::Bypass]
+        }
+        NodeKind::Filter(FilterKind::EncoderAac) => &[C::Codec, C::Bitrate, C::Bypass],
         NodeKind::Widget(WidgetNodeKind::Camera) => &[
             C::PosX,
             C::PosY,
@@ -6884,6 +6898,9 @@ mod tests {
         let wired = [
             NodeKind::Filter(FilterKind::ColorDitherNoise),
             NodeKind::Filter(FilterKind::AudioMix),
+            NodeKind::Filter(FilterKind::LumaKey),
+            NodeKind::Filter(FilterKind::Transform),
+            NodeKind::Filter(FilterKind::Gain),
             NodeKind::Output(OutputNodeKind::Fmp4),
         ];
         for kind in wired {

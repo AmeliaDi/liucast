@@ -472,14 +472,14 @@ Usage:\n\
                                  workspaces save independent geometry and PREVIEW drafts.
                                  --headless --duration-ms runs a render and RSS
                                  stability loop without a window or capture
-  liucast ui --blood-design [--headless] [--duration-ms N]
+  liucast ui [--headless] [--duration-ms N]
                                  [--twitch-client-id PUBLIC_ID]
                                  [--youtube-client-id PUBLIC_ID]
-                                 Independent Blood design with engine-backed
-                                 PREVIEW/PROGRAM, CUT, nodes and local recording.
-                                 Headless does not open capture or network.
-                                 F1 setup, F2 OAuth (registered public client),
-                                 F3 key details, F4 LUT; emit stays disabled.
+                                 New casual studio: PREVIEW/PROGRAM, CUT, nodes
+                                 and local recording. Headless does not open
+                                 capture or network. F1 help, F2 login, F3 keys,
+                                 F4 LUT. Emit stays disabled until local RTMPS.
+  liucast ui --studio-lite       Previous workstation shell, kept for mock loops.
                                  Tab catalog, +/- zoom, h/l pan, b bypass,
                                  Ctrl+Z/Y history, Ctrl+S save, Esc close
   liucast --version             Print version\n\
@@ -2841,7 +2841,11 @@ fn preview_filter_edit(left: &Graph, right: &Graph) -> bool {
         matches!(
             kind,
             NodeKind::Filter(
-                FilterKind::Lut | FilterKind::ChromaKey | FilterKind::ColorDitherNoise
+                FilterKind::Lut
+                    | FilterKind::ChromaKey
+                    | FilterKind::ColorDitherNoise
+                    | FilterKind::LumaKey
+                    | FilterKind::Transform
             )
         )
     };
@@ -4064,7 +4068,9 @@ fn run_blood_design_headless(
 fn ui_command(arguments: &[String]) -> Result<(), String> {
     let mut twitch_client = None;
     let mut youtube_client = None;
-    let mut blood_design = false;
+    let mut blood_design = true;
+    let mut studio_lite = false;
+    let mut explicit_blood_design = false;
     let mut workspace = None;
     let mut headless = false;
     let mut mock = false;
@@ -4072,7 +4078,14 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
-            "--blood-design" => blood_design = true,
+            "--blood-design" => {
+                blood_design = true;
+                explicit_blood_design = true;
+            }
+            "--studio-lite" => {
+                studio_lite = true;
+                blood_design = false;
+            }
             "--workspace" => {
                 index += 1;
                 let name = arguments.get(index).ok_or("--workspace requires a name")?;
@@ -4120,11 +4133,15 @@ fn ui_command(arguments: &[String]) -> Result<(), String> {
     if duration_ms > 0 && !headless {
         return Err("--duration-ms requires --headless".into());
     }
-    if blood_design && mock {
+    if mock && explicit_blood_design {
         return Err("--mock cannot be used with the --blood-design UI".into());
     }
-    if !blood_design && (twitch_client.is_some() || youtube_client.is_some()) {
-        return Err("OAuth: Client IDs nativos requieren --blood-design".into());
+    if mock {
+        blood_design = false;
+        studio_lite = true;
+    }
+    if studio_lite && (twitch_client.is_some() || youtube_client.is_some()) {
+        return Err("OAuth: Client IDs nativos requieren la UI nueva".into());
     }
     let mut oauth = oauth_session::NativeOAuth::new(twitch_client, youtube_client)?;
     let mut backend = if headless {

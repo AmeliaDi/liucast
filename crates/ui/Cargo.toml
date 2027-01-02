@@ -10,6 +10,7 @@ liucast-blood = { path = "../blood" }
 liucast-log = { path = "../log" }
 liucast-control = { path = "../control" }
 liucast-core = { path = "../core" }
+liucast-encoding = { path = "../encoding" }
 liucast-graph = { path = "../graph" }
 liucast-sys = { path = "../sys" }
 liucast-ui-core = { path = "../ui-core" }

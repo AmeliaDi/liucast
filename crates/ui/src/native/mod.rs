@@ -1,8 +1,5 @@
 use liucast_core::{Point, Rect};
-use liucast_graph::{
-    CaptureNodeKind, FilterKind, GraphNode, NodeKind, OutputNodeKind, PortKind, NODE_HEIGHT,
-    NODE_WIDTH,
-};
+use liucast_graph::{FilterKind, GraphNode, NodeKind, PortKind, NODE_HEIGHT, NODE_WIDTH};
 #[cfg(test)]
 use liucast_ui_core::CANVAS_LANDSCAPE;
 use liucast_ui_core::{
@@ -19,10 +16,12 @@ mod win32;
 #[cfg(target_os = "linux")]
 mod x11;
 
+mod chrome;
 pub(crate) mod design;
 mod font;
 mod interaction;
 mod nodal;
+mod theme;
 
 pub const NATIVE_WIDTH: usize = 960;
 pub const NATIVE_HEIGHT: usize = 540;
@@ -213,6 +212,15 @@ pub(crate) enum UiHit {
     GraphSearch,
     GraphPaletteCategory(PaletteCategory),
     GraphPaletteAdd(NodeKind),
+    LibraryTab(u8),
+    StudioPage(u8),
+    SingleViewer,
+    ExpandViewers,
+    ThemeMenu,
+    ThemeSelect(u8),
+    ThemeSave,
+    CodecMenu,
+    CodecSelect(u8),
     /// Extended inspector row widget (`-`/`+`, toggle, cycle, focus, trigger).
     InspectorRow(InspectorControl, InspectorRowAction),
     /// Scenes tab CRUD controls.
@@ -230,6 +238,7 @@ pub(crate) enum InspectorRowAction {
     Cycle,
     Focus,
     Trigger,
+    Reset,
 }
 
 impl UiHit {
@@ -267,6 +276,10 @@ pub(crate) struct HitMap {
     /// coordinates against it so the drag/resize mapping matches the layout.
     pub window: (i32, i32),
     pub nodal: bool,
+    pub next_node_id: u64,
+    pub inspector_steps: Vec<(InspectorControl, i32)>,
+    pub inspector_codec: Option<u8>,
+    pub search_at: (i32, i32),
 }
 
 impl Default for HitMap {
@@ -282,6 +295,10 @@ impl Default for HitMap {
             inspector_node: None,
             window: (NATIVE_WIDTH as i32, NATIVE_HEIGHT as i32),
             nodal: false,
+            next_node_id: 1,
+            inspector_steps: Vec::new(),
+            inspector_codec: None,
+            search_at: (240, 280),
         }
     }
 }
@@ -355,24 +372,55 @@ fn rectangle(
     }
 }
 
-const SHADOW: u32 = 0x008b_a6bc;
-const MOCK_TEXT: u32 = 0x00e6_f0c8;
-
 #[cfg(test)]
 fn render_ui(snapshot: &UiSnapshot) -> RenderedUi {
+    chrome::reset();
     nodal::render(snapshot, NATIVE_WIDTH, NATIVE_HEIGHT).unwrap()
 }
 
 fn text_width(text: &str, scale: i32) -> i32 {
-    let chars = text.chars().count() as i32;
-    if chars == 0 {
-        0
-    } else {
-        chars * font::ADVANCE * scale - scale
-    }
+    font::text_width(text, font::PX_LABEL.saturating_mul(scale.max(1)), false)
 }
 
-/// Draws bitmap text clipped at `max_x`; returns the end column.
+fn blend_coverage(dst: u32, src: u32, coverage: u8) -> u32 {
+    if coverage == 0 {
+        return dst;
+    }
+    if coverage == 255 {
+        return src;
+    }
+    let alpha = u32::from(coverage);
+    let inverse = 255 - alpha;
+    let mix = |shift: u32| {
+        let dest = (dst >> shift) & 0xff;
+        let source = (src >> shift) & 0xff;
+        ((source * alpha + dest * inverse) / 255) & 0xff
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn put_coverage(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    x: i32,
+    y: i32,
+    color: u32,
+    coverage: u8,
+) {
+    if coverage == 0 || x < 0 || y < 0 {
+        return;
+    }
+    let (x, y) = (x as usize, y as usize);
+    if x >= width || y >= height {
+        return;
+    }
+    let index = y * width + x;
+    pixels[index] = blend_coverage(pixels[index], color, coverage);
+}
+
+/// Draws coverage text clipped at `max_x`; returns the end column.
 #[allow(clippy::too_many_arguments)]
 fn draw_text(
     pixels: &mut [u32],
@@ -385,29 +433,82 @@ fn draw_text(
     text: &str,
     max_x: i32,
 ) -> i32 {
+    draw_text_clipped(
+        pixels,
+        width,
+        height,
+        x,
+        y,
+        scale,
+        color,
+        text,
+        max_x,
+        height as i32,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_clipped(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    x: i32,
+    y: i32,
+    scale: i32,
+    color: u32,
+    text: &str,
+    max_x: i32,
+    max_y: i32,
+) -> i32 {
+    draw_text_ex(
+        pixels,
+        width,
+        height,
+        x,
+        y,
+        font::PX_LABEL.saturating_mul(scale.max(1)),
+        false,
+        color,
+        text,
+        max_x,
+        max_y,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_ex(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    x: i32,
+    y: i32,
+    px: i32,
+    mono: bool,
+    color: u32,
+    text: &str,
+    max_x: i32,
+    max_y: i32,
+) -> i32 {
     let mut cursor = x;
     for ch in text.chars() {
-        if cursor + font::GLYPH_WIDTH * scale > max_x {
+        let glyph = font::raster(ch, px, mono);
+        if cursor + glyph.advance > max_x {
             break;
         }
-        let rows = font::glyph(ch);
-        for (row_index, bits) in rows.iter().enumerate() {
-            for column in 0..font::GLYPH_WIDTH {
-                if bits & (1 << (4 - column)) != 0 {
-                    rectangle(
-                        pixels,
-                        width,
-                        height,
-                        cursor + column * scale,
-                        y + row_index as i32 * scale,
-                        scale,
-                        scale,
-                        color,
-                    );
+        for row in 0..glyph.height {
+            let py = y + row;
+            if py >= max_y {
+                break;
+            }
+            for column in 0..glyph.width {
+                let coverage = glyph.coverage[(row * glyph.width + column) as usize];
+                if coverage < 128 {
+                    continue;
                 }
+                put_coverage(pixels, width, height, cursor + column, py, color, 255);
             }
         }
-        cursor += font::ADVANCE * scale;
+        cursor += glyph.advance;
     }
     cursor
 }
@@ -447,7 +548,7 @@ fn centered_text(
 ) {
     let (x, y, w, h) = rect;
     let text_end = x + (w - text_width(text, scale)) / 2;
-    let text_y = y + (h - font::GLYPH_HEIGHT * scale) / 2;
+    let text_y = y + (h - font::line_height(font::PX_LABEL.saturating_mul(scale.max(1)))) / 2;
     draw_text(
         pixels,
         width,
@@ -557,7 +658,7 @@ fn gpu_label(snapshot: &UiSnapshot) -> String {
 }
 
 /// Value text shown by an extended inspector row: Spanish label, unit or
-/// enum name already formatted for the 1x bitmap font.
+/// enum name already formatted for the inspector value column.
 fn inspector_row_value(params: &NodeParams, control: InspectorControl) -> String {
     use InspectorControl as C;
     let onoff = |value: bool| -> String { if value { "SI" } else { "NO" }.into() };
@@ -627,20 +728,6 @@ fn inspector_row_value(params: &NodeParams, control: InspectorControl) -> String
     }
 }
 
-/// Bilinear blend of four packed `0x00RRGGBB` samples along `wx`/`wy` in `0..=1`.
-fn blend_bilinear(p00: u32, p10: u32, p01: u32, p11: u32, wx: f64, wy: f64) -> u32 {
-    let mix = |shift: u32| -> u32 {
-        let a = f64::from((p00 >> shift) & 0xff);
-        let b = f64::from((p10 >> shift) & 0xff);
-        let c = f64::from((p01 >> shift) & 0xff);
-        let d = f64::from((p11 >> shift) & 0xff);
-        let top = a + (b - a) * wx;
-        let bot = c + (d - c) * wx;
-        (top + (bot - top) * wy).round().clamp(0.0, 255.0) as u32
-    };
-    (mix(16) << 16) | (mix(8) << 8) | mix(0)
-}
-
 /// Live preview monitor fed by the last frame published by the pipeline (or a
 /// clearly labelled mock pattern / "SIN SENAL" placeholder).
 fn draw_preview_monitor(
@@ -662,32 +749,23 @@ fn draw_preview_monitor(
     // monitor, dirty-rect uploads and SIMD nearest/bilinear downscale instead
     // of a scalar per-pixel blit.
     if slot.is_real() && slot.width > 0 && slot.height > 0 {
-        let src_w = f64::from(slot.width);
-        let src_h = f64::from(slot.height);
-        // Bilinear resample: an upscaled monitor shows smooth video instead of
-        // nearest-neighbour blocks. The retro 1-bit aesthetic is chrome-only;
-        // the preview is explicitly exempt. At exact 1:1 the weights collapse
-        // to the source texel, so nothing is blurred when sizes already match.
+        // Nearest-neighbour, integer aligned: 1:1 when sizes match, otherwise
+        // each destination pixel copies one source texel with no filtering.
         for row in 0..rh {
-            let fy = ((f64::from(row) + 0.5) * src_h / f64::from(rh) - 0.5).clamp(0.0, src_h - 1.0);
-            let y0 = fy as u32;
-            let y1 = (y0 + 1).min(slot.height - 1);
-            let wy = fy - f64::from(y0);
+            let src_y = if rh == slot.height as i32 {
+                row as u32
+            } else {
+                (row as u32 * slot.height) / rh as u32
+            };
             for column in 0..rw {
-                let fx = ((f64::from(column) + 0.5) * src_w / f64::from(rw) - 0.5)
-                    .clamp(0.0, src_w - 1.0);
-                let x0 = fx as u32;
-                let x1 = (x0 + 1).min(slot.width - 1);
-                let wx = fx - f64::from(x0);
-                let (Some(p00), Some(p10), Some(p01), Some(p11)) = (
-                    slot.pixel_at(x0, y0),
-                    slot.pixel_at(x1, y0),
-                    slot.pixel_at(x0, y1),
-                    slot.pixel_at(x1, y1),
-                ) else {
+                let src_x = if rw == slot.width as i32 {
+                    column as u32
+                } else {
+                    (column as u32 * slot.width) / rw as u32
+                };
+                let Some(color) = slot.pixel_at(src_x, src_y) else {
                     continue;
                 };
-                let color = blend_bilinear(p00, p10, p01, p11, wx, wy);
                 rectangle(pixels, width, height, rx + column, ry + row, 1, 1, color);
             }
         }
@@ -706,7 +784,7 @@ fn draw_preview_monitor(
             let mut x = rx + 1;
             while x < rx + rw - 1 {
                 if chrome.dither_at(cell_x, cell_y) && ((x + y) / 4) % 2 == 0 {
-                    rectangle(pixels, width, height, x, y, 4, 4, 0x0024_2c34);
+                    rectangle(pixels, width, height, x, y, 4, 4, theme::active().panel);
                 }
                 x += 8;
                 cell_x += 1;
@@ -722,7 +800,7 @@ fn draw_preview_monitor(
         height,
         (rx, ry - 6, rw, rh),
         1,
-        MOCK_TEXT,
+        theme::active().text,
         "SIN SENAL",
     );
     centered_text(
@@ -731,7 +809,7 @@ fn draw_preview_monitor(
         height,
         (rx, ry + 6, rw, rh),
         1,
-        SHADOW,
+        theme::active().muted,
         "ESPERANDO CAPTURA",
     );
 }

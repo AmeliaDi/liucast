@@ -1,0 +1,108 @@
+namespace liucast_tools
+
+// Encoder, codec and mixer policy. No samples, keys or device handles.
+
+pub fn clamp_bitrate(kbps: u32) -> u32 {
+    if kbps < 500 { 500 } else if kbps > 50000 { 50000 } else { kbps }
+}
+
+pub fn clamp_fps(fps: u32) -> u32 {
+    if fps < 1 { 1 } else if fps > 120 { 120 } else { fps }
+}
+
+pub fn even_dim(value: u32) -> u32 {
+    if value < 2 { 2 } else { value - (value & 1) }
+}
+
+pub fn codec_family(code: u32) -> u32 {
+    if code <= 2 { 1 }
+    else if code <= 4 { 2 }
+    else { 0 }
+}
+
+pub fn live_video_codec(code: u32) -> u32 {
+    if code == 0 || code == 1 { 1 } else { 0 }
+}
+
+pub fn audio_codec_live(code: u32) -> u32 {
+    if code == 3 { 1 } else { 0 }
+}
+
+pub fn db_to_milli(db: i32) -> u32 {
+    // Integer approximation of 1000 * 10^(db/20) for mixer display.
+    // Domain stays in Blood; the DSP kernel still lives in Rust.
+    let clamped = if db < -60 { -60 } else if db > 12 { 12 } else { db }
+    if clamped <= -60 { 1 }
+    else if clamped <= -48 { 4 }
+    else if clamped <= -36 { 16 }
+    else if clamped <= -24 { 63 }
+    else if clamped <= -18 { 126 }
+    else if clamped <= -12 { 251 }
+    else if clamped <= -6 { 501 }
+    else if clamped <= 0 { 1000 }
+    else if clamped <= 6 { 1995 }
+    else { 3981 }
+}
+
+pub fn gate_threshold_milli(db: i32) -> u32 {
+    let clamped = if db < -60 { -60 } else if db > 0 { 0 } else { db }
+    db_to_milli(clamped)
+}
+
+pub fn luma_bounds(threshold_pct: u32) -> u32 {
+    let pct = if threshold_pct > 100 { 100 } else { threshold_pct }
+    let low = pct * 255 / 100
+    let high = if low + 40 > 255 { 255 } else { low + 40 }
+    (low << 8) | high
+}
+
+pub fn crop_span(extent: u32, left_pct: u32, right_pct: u32) -> u32 {
+    let left = if left_pct > 45 { 45 } else { left_pct }
+    let right = if right_pct > 45 { 45 } else { right_pct }
+    let used = extent * (left + right) / 100
+    let span = if extent > used { extent - used } else { 2 }
+    even_dim(span)
+}
+
+// v14: [14, bitrate, fps, width, height, codec]
+// reply [14, bitrate, fps, width, height, live]
+pub fn encode_plan(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 6 || output.len() != 6 || input[0] != 14 { return 1 }
+    if input[3] == 0 || input[4] == 0 { return 2 }
+    output[0] = 14
+    output[1] = clamp_bitrate(input[1])
+    output[2] = clamp_fps(input[2])
+    output[3] = even_dim(input[3])
+    output[4] = even_dim(input[4])
+    output[5] = live_video_codec(input[5])
+    0
+}
+
+// v15: [15, gain_db_plus_60, mute, gate, gate_db_plus_60, limiter]
+// reply [15, gain_milli, gate_milli, limiter]
+pub fn mixer_plan(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 6 || output.len() != 4 || input[0] != 15 { return 1 }
+    if input[1] > 72 || input[4] > 60 { return 2 }
+    output[0] = 15
+    output[1] = if input[2] != 0 { 0 } else { db_to_milli(input[1].to_i32() - 60) }
+    output[2] = if input[3] != 0 { gate_threshold_milli(input[4].to_i32() - 60) } else { 0 }
+    output[3] = if input[5] != 0 { 1 } else { 0 }
+    0
+}
+
+test "encode plan clamps and marks live codecs" {
+    let output = Vec.filled<u32>(6, 0)
+    assert encode_plan([14, 100, 0, 1921, 1081, 0], mut output) == 0
+    assert output[1] == 500 && output[2] == 1 && output[3] == 1920 && output[4] == 1080
+    assert output[5] == 1
+    assert encode_plan([14, 8000, 60, 1280, 720, 2], mut output) == 0 && output[5] == 0
+    assert encode_plan([14, 8000, 60, 0, 720, 0], mut output) == 2
+}
+
+test "mixer plan mutes and converts gate thresholds" {
+    let output = Vec.filled<u32>(4, 0)
+    assert mixer_plan([15, 60, 0, 1, 20, 1], mut output) == 0
+    assert output[1] == 1000 && output[2] > 0 && output[3] == 1
+    assert mixer_plan([15, 60, 1, 0, 20, 0], mut output) == 0
+    assert output[1] == 0 && output[2] == 0 && output[3] == 0
+}

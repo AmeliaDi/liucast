@@ -43,9 +43,10 @@ use liucast_stream::{
 };
 use liucast_ui_core::{RecordingMetrics, CANVAS_LANDSCAPE, CANVAS_PORTRAIT};
 use liucast_video::{
-    apply_chroma_key, apply_lut_frame, apply_lut_frame_with_effects, flatten_keyed_frame,
-    BayerSize, ChromaKeyConfig, ColorInfo, ColorSpace, CompositeConfig, Compositor, LumaKeyConfig,
-    Lut, LutSpace, NoiseConfig, PixelEffects, TransferFunction,
+    apply_chroma_key, apply_luma_key, apply_lut_frame, apply_lut_frame_with_effects,
+    flatten_keyed_frame, scale_frame, BayerSize, ChromaKeyConfig, ColorInfo, ColorSpace,
+    CompositeConfig, Compositor, FitMode, LumaKeyConfig, Lut, LutSpace, NoiseConfig, PixelEffects,
+    ScaleFilter, TransferFunction,
 };
 
 const TIMELINE_TIMEBASE_NUM: u32 = 1;
@@ -1457,6 +1458,15 @@ struct LutStage {
 /// full-frame pass is paid. `--lut-order despues` is honored literally: the
 /// effects plane runs on the RGB frame before the LUT and the encoder's fused
 /// effects are disabled for that session; `antes` keeps effects fused.
+#[derive(Clone, Copy, Debug)]
+struct TransformStage {
+    crop_left: u8,
+    crop_right: u8,
+    crop_top: u8,
+    crop_bottom: u8,
+    filter: ScaleFilter,
+}
+
 #[derive(Clone, Debug)]
 struct FilterChain {
     lut_rejected: bool,
@@ -1465,8 +1475,12 @@ struct FilterChain {
     plan: Option<Prepared<(), FilterFailure>>,
     lut: Option<LutStage>,
     key: Option<ChromaKeyConfig>,
+    luma: Option<LumaKeyConfig>,
+    transform: Option<TransformStage>,
     key_node: Option<u64>,
     lut_node: Option<u64>,
+    luma_node: Option<u64>,
+    transform_node: Option<u64>,
     effects: PixelEffects,
     lut_order_after: bool,
     color_info: ColorInfo,
@@ -1590,6 +1604,92 @@ fn compile_live_filters(
     };
     compile_live_chain(std::iter::once(Kernel::VideoSource).chain(stages.into_iter().flatten()))
         .map(Some)
+}
+
+fn dsp_from_graph(graph: Option<&Graph>) -> DspSettings {
+    let mut settings = DspSettings::default();
+    let Some(graph) = graph else {
+        return settings;
+    };
+    for node in &graph.nodes {
+        if node.bypass || node.muted {
+            continue;
+        }
+        match node.kind {
+            NodeKind::Filter(FilterKind::Gain | FilterKind::AudioMix) => {
+                if node_bool(node, "mute", false) {
+                    settings.gain = 0.0;
+                } else if let Some(db) = node
+                    .param("gain_db")
+                    .and_then(|value| value.parse::<i8>().ok())
+                {
+                    settings.gain = 10f32.powf(f32::from(db.clamp(-60, 12)) / 20.0);
+                }
+            }
+            NodeKind::Filter(FilterKind::NoiseGate) if node_bool(node, "noise_gate", true) => {
+                let db = node
+                    .param("gate_threshold_db")
+                    .and_then(|value| value.parse::<i8>().ok())
+                    .unwrap_or(-40)
+                    .clamp(-60, 0);
+                let threshold = 10f32.powf(f32::from(db) / 20.0);
+                settings.gate = Some(liucast_audio::NoiseGateConfig {
+                    threshold,
+                    hysteresis: (threshold * 0.5).max(0.001),
+                    ..liucast_audio::NoiseGateConfig::default()
+                });
+            }
+            NodeKind::Filter(FilterKind::Limiter) => {
+                settings.limiter_enabled = node_bool(node, "soft_limiter", true);
+            }
+            _ => {}
+        }
+    }
+    settings
+}
+
+fn apply_transform(frame: &mut RawVideoFrame, stage: TransformStage) -> Result<(), String> {
+    let width = frame.width;
+    let height = frame.height;
+    if width < 2 || height < 2 || !frame.format.is_4byte() {
+        return Err("transform requiere un frame 4-byte de al menos 2x2".into());
+    }
+    let left = width.saturating_mul(u32::from(stage.crop_left)) / 100;
+    let right = width.saturating_mul(u32::from(stage.crop_right)) / 100;
+    let top = height.saturating_mul(u32::from(stage.crop_top)) / 100;
+    let bottom = height.saturating_mul(u32::from(stage.crop_bottom)) / 100;
+    let crop_w = width.saturating_sub(left + right).max(2) & !1;
+    let crop_h = height.saturating_sub(top + bottom).max(2) & !1;
+    if crop_w == width && crop_h == height {
+        return Ok(());
+    }
+    let src_stride = frame.stride;
+    let dst_stride = crop_w as usize * 4;
+    let mut data = vec![0_u8; dst_stride * crop_h as usize];
+    for y in 0..crop_h as usize {
+        let src = (y + top as usize) * src_stride + left as usize * 4;
+        let dst = y * dst_stride;
+        data[dst..dst + dst_stride].copy_from_slice(&frame.data[src..src + dst_stride]);
+    }
+    let cropped = RawVideoFrame {
+        width: crop_w,
+        height: crop_h,
+        format: frame.format,
+        stride: dst_stride,
+        pts: frame.pts,
+        dts: frame.dts,
+        timebase_num: frame.timebase_num,
+        timebase_den: frame.timebase_den,
+        data,
+    };
+    let mut scaled = scale_frame(&cropped, width, height, FitMode::Stretch, stage.filter)
+        .map_err(|error| format!("transform: {error}"))?;
+    scaled.pts = frame.pts;
+    scaled.dts = frame.dts;
+    scaled.timebase_num = frame.timebase_num;
+    scaled.timebase_den = frame.timebase_den;
+    *frame = scaled;
+    Ok(())
 }
 
 fn node_bool(node: &GraphNode, key: &str, default: bool) -> bool {
@@ -1834,6 +1934,36 @@ impl FilterChain {
         } else {
             None
         };
+        let find_filter = |kind: FilterKind| {
+            active.iter().find_map(|id| {
+                graph.node(*id).filter(|node| {
+                    node.kind == NodeKind::Filter(kind) && !node.bypass && !node.muted
+                })
+            })
+        };
+        let luma_node = find_filter(FilterKind::LumaKey);
+        let transform_node = find_filter(FilterKind::Transform);
+        let luma = luma_node.map(|node| {
+            let threshold = node_u8(node, "luma_threshold", 30);
+            let low = (u16::from(threshold.min(100)) * 255 / 100) as u8;
+            let high = (u16::from(low) + 40).min(255) as u8;
+            LumaKeyConfig {
+                threshold_lo: low,
+                threshold_hi: high.max(low.saturating_add(1)),
+                invert: node_bool(node, "luma_invert", false),
+            }
+        });
+        let transform = transform_node.map(|node| TransformStage {
+            crop_left: node_u8(node, "crop_left", 0).min(45),
+            crop_right: node_u8(node, "crop_right", 0).min(45),
+            crop_top: node_u8(node, "crop_top", 0).min(45),
+            crop_bottom: node_u8(node, "crop_bottom", 0).min(45),
+            filter: match node_u8(node, "scale_mode", 1) {
+                0 => ScaleFilter::Nearest,
+                2 => ScaleFilter::Bicubic,
+                _ => ScaleFilter::Bilinear,
+            },
+        });
         let chain = Self {
             lut_rejected,
             runtime_lut_bypassed: false,
@@ -1841,8 +1971,12 @@ impl FilterChain {
             plan: plan.map(Prepared::new),
             lut,
             key,
+            luma,
+            transform,
             key_node: key_node.map(|node| node.id),
             lut_node: lut_node.map(|node| node.id),
+            luma_node: luma_node.map(|node| node.id),
+            transform_node: transform_node.map(|node| node.id),
             effects,
             lut_order_after,
             color_info,
@@ -1852,12 +1986,17 @@ impl FilterChain {
         if chain.is_active() {
             liucast_log::info!(
                 "app::record_live",
-                "filtros: color={:?}/{:?} lut={} key={} luma={} dither={:?} noise={} orden={} rgb_ok={}",
+                "filtros: color={:?}/{:?} lut={} key={} luma={} transform={} dither={:?} noise={} orden={} rgb_ok={}",
                 chain.color_info.space,
                 chain.color_info.transfer,
                 chain.lut.is_some(),
                 chain.key.is_some(),
-                chain.key.as_ref().is_some_and(|key| key.luma_key.is_some()),
+                chain.luma_node.is_some()
+                    || chain
+                        .key
+                        .as_ref()
+                        .is_some_and(|key| key.luma_key.is_some()),
+                chain.transform_node.is_some(),
                 chain.effects.dither,
                 chain.effects.noise.enabled,
                 if chain.lut_order_after { "DESPUES" } else { "ANTES" },
@@ -1868,14 +2007,18 @@ impl FilterChain {
     }
 
     fn is_active(&self) -> bool {
-        self.key.is_some() || self.lut.is_some() || self.effects != PixelEffects::NONE
+        self.key.is_some()
+            || self.lut.is_some()
+            || self.luma.is_some()
+            || self.transform.is_some()
+            || self.effects != PixelEffects::NONE
     }
 
     fn filter_tap<'a>(&self, sink: &'a PreviewSink) -> impl Fn(Kernel, &RawVideoFrame) + use<'a> {
-        let (key, lut) = (self.key_node, self.lut_node);
+        let (key, lut, luma) = (self.key_node, self.lut_node, self.luma_node);
         move |kernel, frame| {
             let node = match kernel {
-                Kernel::KeyAlpha => key,
+                Kernel::KeyAlpha => key.or(luma),
                 Kernel::Lut1d | Kernel::Lut3d => lut,
                 _ => None,
             };
@@ -1889,13 +2032,18 @@ impl FilterChain {
         self.lut_rejected
             || self.runtime_lut_bypassed
             || self.runtime_key_bypassed
-            || (!frame.format.is_4byte() && (self.lut.is_some() || self.key.is_some()))
+            || (!frame.format.is_4byte()
+                && (self.lut.is_some()
+                    || self.key.is_some()
+                    || self.luma.is_some()
+                    || self.transform.is_some()))
     }
 
     /// True when the key stage produced straight alpha that must be flattened
     /// onto an opaque background before NV12 conversion (not in mask view).
     fn key_active(&self) -> bool {
-        !self.runtime_key_bypassed && self.key.as_ref().is_some_and(|key| !key.mask_view)
+        (!self.runtime_key_bypassed && self.key.as_ref().is_some_and(|key| !key.mask_view))
+            || self.luma.is_some()
     }
 
     /// Effects handed to the encoder's RGB->NV12 conversion. Disabled when the
@@ -1932,39 +2080,47 @@ impl FilterChain {
             }
             return Ok(());
         }
-        let Some(plan) = &mut self.plan else {
-            return Ok(());
-        };
-        let pts = frame.pts.max(0) as u64;
-        let mut backend = LiveFilterBackend {
-            frame,
-            key: self.key.as_ref(),
-            lut: self.lut.as_ref(),
-            effects: self.effects,
-            lut_order_after: self.lut_order_after,
-            tap,
-        };
-        plan.tick(pts, &mut backend);
-        for (step, status) in plan.diagnostics() {
-            if let NodeStatus::Failed { error, dry } = status {
-                if !dry {
-                    return Err(format!("filtro DAG {:?}: {error:?}", step.kernel));
-                }
-                let was_bypassed = if step.kernel == Kernel::KeyAlpha {
-                    self.runtime_key_bypassed = true;
-                    key_was_bypassed
-                } else {
-                    self.runtime_lut_bypassed = true;
-                    lut_was_bypassed
-                };
-                if !was_bypassed {
-                    liucast_log::warn!(
-                        "app::record_live",
-                        "filtro DAG {:?} omitido: {error:?}",
-                        step.kernel
-                    );
+        if let Some(plan) = &mut self.plan {
+            let pts = frame.pts.max(0) as u64;
+            let mut backend = LiveFilterBackend {
+                frame,
+                key: self.key.as_ref(),
+                lut: self.lut.as_ref(),
+                effects: self.effects,
+                lut_order_after: self.lut_order_after,
+                tap,
+            };
+            plan.tick(pts, &mut backend);
+            for (step, status) in plan.diagnostics() {
+                if let NodeStatus::Failed { error, dry } = status {
+                    if !dry {
+                        return Err(format!("filtro DAG {:?}: {error:?}", step.kernel));
+                    }
+                    let was_bypassed = if step.kernel == Kernel::KeyAlpha {
+                        self.runtime_key_bypassed = true;
+                        key_was_bypassed
+                    } else {
+                        self.runtime_lut_bypassed = true;
+                        lut_was_bypassed
+                    };
+                    if !was_bypassed {
+                        liucast_log::warn!(
+                            "app::record_live",
+                            "filtro DAG {:?} omitido: {error:?}",
+                            step.kernel
+                        );
+                    }
                 }
             }
+        }
+        if let Some(luma) = self.luma {
+            apply_luma_key(frame, &luma).map_err(|error| format!("luma key: {error}"))?;
+            if let Some(tap) = tap {
+                tap(Kernel::KeyAlpha, frame);
+            }
+        }
+        if let Some(transform) = self.transform {
+            apply_transform(frame, transform)?;
         }
         Ok(())
     }
@@ -4259,13 +4415,29 @@ fn run_pipeline_with_preview(
         chain_plan.rgb_filters_supported = false;
     }
 
+    let selected_bitrate = pipeline_graph(options)
+        .ok()
+        .as_ref()
+        .and_then(|graph| {
+            graph.nodes.iter().find_map(|node| {
+                matches!(node.kind, NodeKind::Filter(FilterKind::EncoderH264))
+                    .then(|| node.param("bitrate_kbps"))
+                    .flatten()
+                    .and_then(|value| value.parse::<u32>().ok())
+            })
+        })
+        .unwrap_or(options.bitrate_kbps);
+    let selected_bitrate =
+        liucast_blood::studio_encode_plan(selected_bitrate, options.fps, width, height, 0)
+            .map(|plan| plan.bitrate_kbps)
+            .unwrap_or_else(|_| selected_bitrate.clamp(500, 50_000));
     let mut video_params =
         VideoParameters::new(VideoCodec::H264, width, height, FrameRate::fps(options.fps));
-    video_params.bitrate_kbps = options.bitrate_kbps;
+    video_params.bitrate_kbps = selected_bitrate;
     video_params.max_b_frames = 0;
     let mut video_encoder_settings = EncoderSettings::new(Some(video_params.clone()), None);
     video_encoder_settings.rate_control = RateControl::Cbr {
-        bitrate_kbps: options.bitrate_kbps,
+        bitrate_kbps: selected_bitrate,
     };
     video_encoder_settings.keyframe_interval = options.keyframe_interval;
     video_encoder_settings.max_b_frames = 0;
@@ -4687,7 +4859,7 @@ fn run_pipeline_with_preview(
         block_frames,
         ring_capacity_frames: block_frames.saturating_mul(8).max(4_800),
         max_drift_ppm: 1_500.0,
-        dsp: DspSettings::default(),
+        dsp: dsp_from_graph(pipeline_graph(options).ok().as_ref()),
         sidechain_source: None,
         clock_source: Some(1),
     })

@@ -141,6 +141,57 @@ fn luma_value(red: u8, green: u8, blue: u8) -> i32 {
     (value >> 16).clamp(0, 255)
 }
 
+/// Applies a luma key in place, writing straight alpha from BT.709 luma.
+pub fn apply_luma_key(frame: &mut RawVideoFrame, config: &LumaKeyConfig) -> Result<(), VideoError> {
+    ensure_rgba(frame)?;
+    validate_frame(frame)?;
+    let low = i32::from(config.threshold_lo);
+    let high = i32::from(config.threshold_hi).max(low + 1);
+    let blue_first = frame.format.is_blue_first();
+    for y in 0..frame.height as usize {
+        let row = y * frame.stride;
+        for x in 0..frame.width as usize {
+            let offset = row + x * 4;
+            let (red, green, blue) = if blue_first {
+                (
+                    frame.data[offset + 2],
+                    frame.data[offset + 1],
+                    frame.data[offset],
+                )
+            } else {
+                (
+                    frame.data[offset],
+                    frame.data[offset + 1],
+                    frame.data[offset + 2],
+                )
+            };
+            let luma = luma_value(red, green, blue);
+            let alpha = if config.invert {
+                if luma >= high {
+                    0
+                } else if luma <= low {
+                    255
+                } else {
+                    (high - luma) * 255 / (high - low)
+                }
+            } else if luma <= low {
+                0
+            } else if luma >= high {
+                255
+            } else {
+                (luma - low) * 255 / (high - low)
+            };
+            frame.data[offset + 3] = alpha.clamp(0, 255) as u8;
+        }
+    }
+    frame.format = match frame.format {
+        PixelFormat::Bgrx8 => PixelFormat::Bgra8,
+        PixelFormat::Rgbx8 => PixelFormat::Rgba8,
+        format => format,
+    };
+    Ok(())
+}
+
 /// Applies the chroma key in place. RGBX/BGRX become RGBA/BGRA once the
 /// padding bytes have been replaced with straight alpha.
 ///
@@ -486,6 +537,24 @@ mod tests {
             (luma_after - luma_before).abs() <= 2,
             "luma preserved: before={luma_before} after={luma_after} out={output:?}"
         );
+    }
+
+    #[test]
+    fn standalone_luma_key_writes_alpha_from_luma() {
+        let mut frame = solid_frame(2, 1, PixelFormat::Rgba8, [0, 0, 0, 255]);
+        set_pixel(&mut frame, 0, 0, [0, 0, 0, 255], false);
+        set_pixel(&mut frame, 1, 0, [255, 255, 255, 255], false);
+        apply_luma_key(
+            &mut frame,
+            &LumaKeyConfig {
+                threshold_lo: 32,
+                threshold_hi: 96,
+                invert: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(pixel(&frame, 0, 0)[3], 0);
+        assert_eq!(pixel(&frame, 1, 0)[3], 255);
     }
 
     #[test]

@@ -30,8 +30,8 @@ pub use composite::{
 };
 pub use dither::{apply_effects_plane, BayerSize, NoiseConfig, PixelEffects};
 pub use key::{
-    apply_chroma_key, flatten_keyed_frame, premultiply_keyed_frame, solid_frame, ChromaKeyConfig,
-    LumaKeyConfig,
+    apply_chroma_key, apply_luma_key, flatten_keyed_frame, premultiply_keyed_frame, solid_frame,
+    ChromaKeyConfig, LumaKeyConfig,
 };
 pub use lut::{
     apply_lut_frame, apply_lut_frame_with_effects, parse_cube, Lut, Lut1d, Lut3d, LutCache,

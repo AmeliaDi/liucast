@@ -757,14 +757,30 @@ pub enum FilterKind {
     AudioMix,
     Lut,
     ChromaKey,
+    LumaKey,
+    Transform,
+    Gain,
+    NoiseGate,
+    Limiter,
+    EncoderH264,
+    EncoderHevc,
+    EncoderAac,
 }
 
 impl FilterKind {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 12] = [
         Self::ColorDitherNoise,
         Self::AudioMix,
         Self::Lut,
         Self::ChromaKey,
+        Self::LumaKey,
+        Self::Transform,
+        Self::Gain,
+        Self::NoiseGate,
+        Self::Limiter,
+        Self::EncoderH264,
+        Self::EncoderHevc,
+        Self::EncoderAac,
     ];
 
     pub const fn label_es(self) -> &'static str {
@@ -773,6 +789,14 @@ impl FilterKind {
             Self::AudioMix => "MEZCLA AUDIO",
             Self::Lut => "LUT",
             Self::ChromaKey => "CHROMA KEY",
+            Self::LumaKey => "LUMA KEY",
+            Self::Transform => "TRANSFORMAR",
+            Self::Gain => "GANANCIA",
+            Self::NoiseGate => "PUERTA RUIDO",
+            Self::Limiter => "LIMITADOR",
+            Self::EncoderH264 => "ENC H.264",
+            Self::EncoderHevc => "ENC HEVC",
+            Self::EncoderAac => "ENC AAC",
         }
     }
 
@@ -782,7 +806,35 @@ impl FilterKind {
             Self::AudioMix => "audio-mix",
             Self::Lut => "lut",
             Self::ChromaKey => "chroma-key",
+            Self::LumaKey => "luma-key",
+            Self::Transform => "transform",
+            Self::Gain => "gain",
+            Self::NoiseGate => "noise-gate",
+            Self::Limiter => "limiter",
+            Self::EncoderH264 => "encoder-h264",
+            Self::EncoderHevc => "encoder-hevc",
+            Self::EncoderAac => "encoder-aac",
         }
+    }
+
+    pub const fn is_video(self) -> bool {
+        matches!(
+            self,
+            Self::ColorDitherNoise
+                | Self::Lut
+                | Self::ChromaKey
+                | Self::LumaKey
+                | Self::Transform
+                | Self::EncoderH264
+                | Self::EncoderHevc
+        )
+    }
+
+    pub const fn is_audio(self) -> bool {
+        matches!(
+            self,
+            Self::AudioMix | Self::Gain | Self::NoiseGate | Self::Limiter | Self::EncoderAac
+        )
     }
 }
 
@@ -938,10 +990,9 @@ impl NodeKind {
             Self::Capture(CaptureNodeKind::AlsaAudio) => (NO_PORTS, AUDIO_PCM_OUT),
             Self::Capture(CaptureNodeKind::SyntheticVideo) => (NO_PORTS, VIDEO_RGBA_OUT),
             Self::Capture(_) => (NO_PORTS, VIDEO_BGRA_OUT),
-            Self::Filter(FilterKind::ColorDitherNoise)
-            | Self::Filter(FilterKind::Lut)
-            | Self::Filter(FilterKind::ChromaKey) => (VIDEO_IN, VIDEO_BGRA_OUT),
-            Self::Filter(FilterKind::AudioMix) => (AUDIO_MIX_IN, AUDIO_MIX_OUT),
+            Self::Filter(kind) if kind.is_video() => (VIDEO_IN, VIDEO_BGRA_OUT),
+            Self::Filter(kind) if kind.is_audio() => (AUDIO_MIX_IN, AUDIO_MIX_OUT),
+            Self::Filter(_) => (NO_PORTS, NO_PORTS),
             Self::Widget(WidgetNodeKind::Stack) => (OVERLAY_STACK_IN, OVERLAY_OUT),
             Self::Widget(WidgetNodeKind::Effect) => (OVERLAY_EFFECT_IN, OVERLAY_OUT),
             Self::Widget(_) => (WIDGET_IN, WIDGET_OUT),
@@ -1076,6 +1127,7 @@ fn capture_availability(kind: CaptureNodeKind) -> NodeAvailability {
 pub fn node_availability(kind: NodeKind) -> NodeAvailability {
     match kind {
         NodeKind::Capture(kind) => capture_availability(kind),
+        NodeKind::Filter(FilterKind::EncoderHevc) => NodeAvailability::Contract,
         NodeKind::Filter(_) | NodeKind::Widget(_) => NodeAvailability::Live,
         NodeKind::Output(kind) => output_availability(kind),
     }
@@ -1092,6 +1144,7 @@ pub fn node_availability(kind: NodeKind) -> NodeAvailability {
 /// node. Production code must keep using [`node_availability`].
 pub fn nominal_availability(kind: NodeKind) -> NodeAvailability {
     match kind {
+        NodeKind::Filter(FilterKind::EncoderHevc) => NodeAvailability::Contract,
         NodeKind::Capture(_) | NodeKind::Filter(_) | NodeKind::Widget(_) => NodeAvailability::Live,
         NodeKind::Output(OutputNodeKind::Mkv | OutputNodeKind::Fmp4) => NodeAvailability::Live,
         NodeKind::Output(OutputNodeKind::Rtmp) => NodeAvailability::Live,
@@ -1122,6 +1175,14 @@ fn parse_node_kind(type_name: &str, kind: &str) -> Option<NodeKind> {
         ("filter", "audio-mix") => Some(NodeKind::Filter(FilterKind::AudioMix)),
         ("filter", "lut") => Some(NodeKind::Filter(FilterKind::Lut)),
         ("filter", "chroma-key") => Some(NodeKind::Filter(FilterKind::ChromaKey)),
+        ("filter", "luma-key") => Some(NodeKind::Filter(FilterKind::LumaKey)),
+        ("filter", "transform") => Some(NodeKind::Filter(FilterKind::Transform)),
+        ("filter", "gain") => Some(NodeKind::Filter(FilterKind::Gain)),
+        ("filter", "noise-gate") => Some(NodeKind::Filter(FilterKind::NoiseGate)),
+        ("filter", "limiter") => Some(NodeKind::Filter(FilterKind::Limiter)),
+        ("filter", "encoder-h264") => Some(NodeKind::Filter(FilterKind::EncoderH264)),
+        ("filter", "encoder-hevc") => Some(NodeKind::Filter(FilterKind::EncoderHevc)),
+        ("filter", "encoder-aac") => Some(NodeKind::Filter(FilterKind::EncoderAac)),
         ("widget", "camera") => Some(NodeKind::Widget(WidgetNodeKind::Camera)),
         ("widget", "text") => Some(NodeKind::Widget(WidgetNodeKind::Text)),
         ("widget", "image") => Some(NodeKind::Widget(WidgetNodeKind::Image)),
@@ -5422,7 +5483,20 @@ mod tests {
     #[test]
     fn lut_and_chroma_key_filters_round_trip_json_and_lcg() {
         // Filter kinds are exhaustive and stable in the wire format.
-        assert_eq!(FilterKind::ALL.len(), 4);
+        assert_eq!(FilterKind::ALL.len(), 12);
+        assert_eq!(FilterKind::LumaKey.name(), "luma-key");
+        assert_eq!(FilterKind::Transform.label_es(), "TRANSFORMAR");
+        assert_eq!(FilterKind::EncoderHevc.name(), "encoder-hevc");
+        assert!(FilterKind::LumaKey.is_video());
+        assert!(FilterKind::Gain.is_audio());
+        assert_eq!(
+            node_availability(NodeKind::Filter(FilterKind::EncoderHevc)),
+            NodeAvailability::Contract
+        );
+        assert_eq!(
+            nominal_availability(NodeKind::Filter(FilterKind::EncoderHevc)),
+            NodeAvailability::Contract
+        );
         assert_eq!(FilterKind::Lut.name(), "lut");
         assert_eq!(FilterKind::ChromaKey.name(), "chroma-key");
         assert_eq!(FilterKind::Lut.label_es(), "LUT");

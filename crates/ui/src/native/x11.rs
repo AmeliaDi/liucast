@@ -490,6 +490,12 @@ impl X11Backend {
                                 mods,
                                 &mut self.events,
                             ),
+                            3 => self.interaction.context_click(
+                                &self.hitmap,
+                                input.x,
+                                input.y,
+                                &mut self.events,
+                            ),
                             2 => self.interaction.pan_start(&self.hitmap, input.x, input.y),
                             4 | 5 => self.interaction.wheel(
                                 &self.hitmap,

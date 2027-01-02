@@ -12,16 +12,30 @@ priv fn bound(v: u32, low: u32, high: u32) -> u32 {
     liucast_core.clamp(v, low, high)
 }
 
+priv fn dark_on(flags: u32) -> u32 { flags & 1 }
+priv fn bg(dark: u32) -> u32 { if dark != 0 { 0x2b2b2b } else { 0xf3ebdd } }
+priv fn panel_fill(dark: u32) -> u32 { if dark != 0 { 0x363636 } else { 0xfff8ee } }
+priv fn card(dark: u32) -> u32 { if dark != 0 { 0x404040 } else { 0xffffff } }
+priv fn ink(dark: u32) -> u32 { if dark != 0 { 0xf3ebdd } else { 0x2a241c } }
+priv fn muted(dark: u32) -> u32 { if dark != 0 { 0xc8bfb2 } else { 0x6b6258 } }
+priv fn line(dark: u32) -> u32 { if dark != 0 { 0xf3ebdd } else { 0x2a241c } }
+priv fn shadow(dark: u32) -> u32 { if dark != 0 { 0x1a1a1a } else { 0xd9cdb8 } }
+priv fn coral() -> u32 { 0xff5a45 }
+priv fn cobalt() -> u32 { 0x1f4fd6 }
+priv fn yellow() -> u32 { 0xf0c400 }
+priv fn mint() -> u32 { 0x2fcb8f }
+priv fn video_black() -> u32 { 0x000000 }
+
 // Commands are eight words followed by ASCII text; kind 4 blocks background input.
-// No pixels or secrets cross
-// this boundary. Rust only rasterizes commands and forwards native input.
+// No pixels or secrets cross this boundary. Rust only rasterizes commands and
+// forwards native input.
 priv fn box(mut out: Vec<u32>, x: u32, y: u32, w: u32, h: u32, color: u32, hit: u32) {
     out.push(1); out.push(x); out.push(y); out.push(w); out.push(h)
     out.push(color); out.push(hit); out.push(0)
 }
 
 priv fn text(mut out: Vec<u32>, x: u32, y: u32, width: u32, color: u32, value: str) {
-    out.push(2); out.push(x); out.push(y); out.push(width); out.push(9)
+    out.push(2); out.push(x); out.push(y); out.push(width); out.push(14)
     out.push(color); out.push(0); out.push(value.len().to_u32())
     for i in 0..value.len() { out.push(value.byte(i).to_u32()) }
 }
@@ -31,106 +45,111 @@ priv fn panel(mut out: Vec<u32>, x: u32, y: u32, w: u32, h: u32, color: u32, hit
     out[out.len() - 8] = 3
 }
 
-priv fn control(mut out: Vec<u32>, x: u32, y: u32, w: u32, value: str, hit: u32, color: u32) {
-    box(mut out, x, y, w, 24, 0x163149, hit)
-    text(mut out, x + 8, y + 8, w - 16, color, value)
+priv fn control(mut out: Vec<u32>, x: u32, y: u32, w: u32, fill: u32, value: str, hit: u32, color: u32) {
+    panel(mut out, x, y, w, 36, fill, hit)
+    text(mut out, x + 10, y + 11, w - 20, color, value)
+}
+
+priv fn modal_control(mut out: Vec<u32>, x: u32, y: u32, w: u32, fill: u32, value: str, hit: u32, color: u32) {
+    panel(mut out, x, y, w, 28, fill, hit)
+    text(mut out, x + 10, y + 7, w - 20, color, value)
 }
 
 priv fn live_text(mut out: Vec<u32>, input: [u32], start: u32, x: u32, y: u32, w: u32, color: u32) {
-    out.push(2); out.push(x); out.push(y); out.push(w); out.push(9)
+    out.push(2); out.push(x); out.push(y); out.push(w); out.push(14)
     out.push(color); out.push(0); out.push(input[start])
     for i in 0..input[start] { out.push(glyph(input[start + 1 + i])) }
 }
 
-priv fn live_control(mut out: Vec<u32>, input: [u32], start: u32, x: u32, y: u32, w: u32, hit: u32, color: u32) {
-    box(mut out, x, y, w, 24, 0x163149, hit)
-    live_text(mut out, input, start, x + 8, y + 8, w - 16, color)
+priv fn live_control(mut out: Vec<u32>, input: [u32], start: u32, x: u32, y: u32, w: u32, fill: u32, hit: u32, color: u32) {
+    panel(mut out, x, y, w, 36, fill, hit)
+    live_text(mut out, input, start, x + 10, y + 11, w - 20, color)
 }
 
 priv fn node_x(gx: u32, gw: u32, index: u32, pan: u32) -> u32 { gx + 14 + (index % 3) * (gw - 28) / 3 + pan / 4 }
-priv fn node_y(gy: u32, index: u32) -> u32 { gy + 28 + (index / 3) * 106 }
-priv fn port_color(kind: u32) -> u32 { if kind == 1 { 0x63efff } else if kind == 2 { 0x78e2aa } else if kind == 3 { 0xff77be } else { 0xffc66a } }
+priv fn node_y(gy: u32, index: u32) -> u32 { gy + 20 + (index / 3) * 112 }
+priv fn port_color(kind: u32) -> u32 { if kind == 1 { mint() } else if kind == 2 { yellow() } else if kind == 3 { mint() } else { yellow() } }
+priv fn node_cat(index: u32) -> u32 { if index == 0 || index == 3 { yellow() } else { mint() } }
 priv fn horizontal(mut out: Vec<u32>, a: u32, b: u32, y: u32, color: u32) {
     box(mut out, if a < b { a } else { b }, y, if a < b { b - a + 1 } else { a - b + 1 }, 2, color, 0)
 }
 
-priv fn lut_popup(mut out: Vec<u32>, input: [u32], labels: [u32], width: u32, top: u32) {
+priv fn lut_popup(mut out: Vec<u32>, input: [u32], labels: [u32], width: u32, top: u32, dark: u32) {
     let x = width / 2 - 280
     let y = top + 4
     let busy = input[16] & 4096 != 0
-    panel(mut out, x, y, 560, 260, 0x20374e, 0)
-    text(mut out, x + 20, y + 14, 520, 0x63efff, "LUT // PREVIEW / EDICION TRANSACCIONAL")
-    box(mut out, x + 20, y + 36, 520, 28, 0x050c18, 0)
-    live_text(mut out, input, labels[10], x + 28, y + 46, 500, 0xe2edf5)
-    live_text(mut out, input, labels[12], x + 20, y + 80, 520, 0x63efff)
-    control(mut out, x + 20, y + 102, 40, "-", if busy { 0 } else { 98 }, 0xe2edf5)
-    control(mut out, x + 68, y + 102, 40, "+", if busy { 0 } else { 99 }, 0xe2edf5)
-    control(mut out, x + 116, y + 102, 188, "TETRA / SI-NO", if busy { 0 } else { 200 }, 0xe2edf5)
-    control(mut out, x + 312, y + 102, 228, "COMPARAR A/B [--]", 0, 0xe2edf5)
-    control(mut out, x + 20, y + 136, 168, "ORDEN >", if busy { 0 } else { 202 }, 0xe2edf5)
-    control(mut out, x + 196, y + 136, 168, "ESPACIO IN >", if busy { 0 } else { 203 }, 0xe2edf5)
-    control(mut out, x + 372, y + 136, 168, "ESPACIO OUT >", if busy { 0 } else { 204 }, 0xe2edf5)
-    live_text(mut out, input, labels[11], x + 20, y + 178, 520, 0xffc66a)
-    control(mut out, x + 20, y + 210, 168, if busy { "VALIDANDO..." } else { "APLICAR / ENTER" }, if busy { 0 } else { 96 }, 0x63efff)
-    control(mut out, x + 196, y + 210, 168, "QUITAR LUT", if busy { 0 } else { 97 }, 0xff77be)
-    control(mut out, x + 372, y + 210, 168, "CANCELAR / ESC", 24, 0xe2edf5)
-    text(mut out, x + 20, y + 244, 520, 0xe2edf5, "ESCRIBE RUTA .cube. PROGRAM NO CAMBIA HASTA CUT.")
+    panel(mut out, x, y, 560, 250, panel_fill(dark), 0)
+    text(mut out, x + 20, y + 12, 520, cobalt(), "LUT de PREVIEW")
+    panel(mut out, x + 20, y + 34, 520, 28, card(dark), 0)
+    live_text(mut out, input, labels[10], x + 28, y + 40, 500, ink(dark))
+    live_text(mut out, input, labels[12], x + 20, y + 68, 520, cobalt())
+    modal_control(mut out, x + 20, y + 90, 48, card(dark), "-", if busy { 0 } else { 98 }, ink(dark))
+    modal_control(mut out, x + 76, y + 90, 48, card(dark), "+", if busy { 0 } else { 99 }, ink(dark))
+    modal_control(mut out, x + 132, y + 90, 188, card(dark), "Calidad tetra", if busy { 0 } else { 200 }, ink(dark))
+    modal_control(mut out, x + 328, y + 90, 212, card(dark), "Comparar A/B", 0, muted(dark))
+    modal_control(mut out, x + 20, y + 124, 168, card(dark), "Orden", if busy { 0 } else { 202 }, ink(dark))
+    modal_control(mut out, x + 196, y + 124, 168, card(dark), "Espacio de entrada", if busy { 0 } else { 203 }, ink(dark))
+    modal_control(mut out, x + 372, y + 124, 168, card(dark), "Espacio de salida", if busy { 0 } else { 204 }, ink(dark))
+    live_text(mut out, input, labels[11], x + 20, y + 160, 520, coral())
+    modal_control(mut out, x + 20, y + 186, 168, cobalt(), if busy { "Revisando..." } else { "Aplicar" }, if busy { 0 } else { 96 }, 0xffffff)
+    modal_control(mut out, x + 196, y + 186, 168, card(dark), "Quitar LUT", if busy { 0 } else { 97 }, coral())
+    modal_control(mut out, x + 372, y + 186, 168, card(dark), "Cancelar", 24, ink(dark))
+    text(mut out, x + 20, y + 222, 520, muted(dark), "PROGRAMA no cambia hasta Cortar.")
 }
 
-priv fn oauth_popup(mut out: Vec<u32>, input: [u32], labels: [u32], width: u32, top: u32) {
+priv fn oauth_popup(mut out: Vec<u32>, input: [u32], labels: [u32], width: u32, top: u32, dark: u32) {
     let x = width / 2 - 280
     let y = top + 4
-    let cyan: u32 = 0x63efff
-    let ink: u32 = 0xe2edf5
     let youtube = input[16] & 65536 != 0
-    panel(mut out, x, y, 560, 260, 0x20374e, 0)
-    text(mut out, x + 20, y + 14, 520, cyan, "OAUTH // CLIENT IDS PUBLICOS / SOLO ESTA SESION")
-    text(mut out, x + 20, y + 34, 520, 0xffc66a, "NO PEGUES SECRETS, TOKENS NI STREAM KEYS.")
-    text(mut out, x + 20, y + 54, 520, if youtube { ink } else { cyan }, "TWITCH PUBLIC / RETORNO 127.0.0.1:53682/callback")
-    live_control(mut out, input, labels[10], x + 20, y + 68, 520, 206, if youtube { ink } else { cyan })
-    text(mut out, x + 20, y + 104, 520, if youtube { cyan } else { ink }, "GOOGLE DESKTOP / YOUTUBE.READONLY")
-    live_control(mut out, input, labels[11], x + 20, y + 118, 520, 207, if youtube { cyan } else { ink })
-    live_text(mut out, input, labels[8], x + 20, y + 158, 520, 0xffc66a)
-    live_text(mut out, input, labels[12], x + 20, y + 182, 520, ink)
-    control(mut out, x + 20, y + 210, 168, if input[16] & 32768 != 0 { "REVISION EN CURSO" } else { "APLICAR / ENTER" }, if input[16] & 32768 != 0 { 0 } else { 208 }, cyan)
-    control(mut out, x + 196, y + 210, 168, "VACIAR CAMPO", 209, 0xff77be)
-    control(mut out, x + 372, y + 210, 168, "CANCELAR / ESC", 24, ink)
+    panel(mut out, x, y, 560, 250, panel_fill(dark), 0)
+    text(mut out, x + 20, y + 12, 520, cobalt(), "IDs publicos de las apps")
+    text(mut out, x + 20, y + 32, 520, coral(), "No pegues secretos, tokens ni claves.")
+    text(mut out, x + 20, y + 52, 520, if youtube { ink(dark) } else { cobalt() }, "Twitch. Retorno local 127.0.0.1")
+    panel(mut out, x + 20, y + 72, 520, 28, card(dark), 206)
+    live_text(mut out, input, labels[10], x + 28, y + 78, 500, if youtube { ink(dark) } else { cobalt() })
+    text(mut out, x + 20, y + 106, 520, if youtube { cobalt() } else { ink(dark) }, "Google de escritorio para YouTube")
+    panel(mut out, x + 20, y + 126, 520, 28, card(dark), 207)
+    live_text(mut out, input, labels[11], x + 28, y + 132, 500, if youtube { cobalt() } else { ink(dark) })
+    live_text(mut out, input, labels[8], x + 20, y + 160, 520, coral())
+    live_text(mut out, input, labels[12], x + 20, y + 180, 520, ink(dark))
+    modal_control(mut out, x + 20, y + 206, 168, cobalt(), if input[16] & 32768 != 0 { "Revisando" } else { "Aplicar" }, if input[16] & 32768 != 0 { 0 } else { 208 }, 0xffffff)
+    modal_control(mut out, x + 196, y + 206, 168, card(dark), "Vaciar campo", 209, coral())
+    modal_control(mut out, x + 372, y + 206, 168, card(dark), "Cancelar", 24, ink(dark))
 }
 
-priv fn keys_popup(mut out: Vec<u32>, input: [u32], labels: [u32], width: u32, top: u32) {
+priv fn keys_popup(mut out: Vec<u32>, input: [u32], labels: [u32], width: u32, top: u32, dark: u32) {
     let x = width / 2 - 280
     let y = top + 4
     let busy = input[16] & 1048576 != 0
     let entered = input[16] & 2097152 != 0
-    panel(mut out, x, y, 560, 308, 0x20374e, 0)
-    text(mut out, x + 20, y + 14, 520, 0x63efff, "STREAM KEYS // ENTRADA MANUAL ENMASCARADA")
-    text(mut out, x + 20, y + 38, 520, 0xffc66a, "GUARDAR REEMPLAZA CLAVE LOCAL; NO VALIDA NI EMITE.")
-    control(mut out, x + 20, y + 62, 168, "TWITCH", if busy { 0 } else { 261 }, 0x63efff)
-    control(mut out, x + 196, y + 62, 168, "YOUTUBE", if busy { 0 } else { 262 }, 0x63efff)
-    control(mut out, x + 372, y + 62, 168, "RTMP PROPIO", if busy { 0 } else { 263 }, 0x63efff)
-    live_text(mut out, input, labels[10], x + 20, y + 96, 520, 0xffc66a)
-    live_control(mut out, input, labels[11], x + 20, y + 116, 520, if busy { 0 } else { 266 }, 0xe2edf5)
-    live_text(mut out, input, labels[12], x + 20, y + 150, 520, 0xe2edf5)
-    live_text(mut out, input, labels[8], x + 20, y + 174, 520, 0xffc66a)
-    control(mut out, x + 20, y + 210, 168, if busy { "GUARDANDO..." } else { "GUARDAR / ENTER" }, if !busy && entered { 260 } else { 0 }, 0x63efff)
-    control(mut out, x + 196, y + 210, 168, "VACIAR CAMPO", if !busy && entered { 264 } else { 0 }, 0xff77be)
-    control(mut out, x + 372, y + 210, 168, if busy { "ESPERA GUARDADO [--]" } else { "CANCELAR / ESC" }, if busy { 0 } else { 24 }, 0xe2edf5)
-    control(mut out, x + 20, y + 244, 252, "OBTENER OAUTH [--]", 0, 0xffc66a)
-    control(mut out, x + 288, y + 244, 252, "PEGAR [--]", 0, 0xffc66a)
-    text(mut out, x + 20, y + 278, 520, 0xe2edf5, "SIN SCOPE/ENDPOINT OAUTH NI PUENTE DE PORTAPAPELES.")
+    panel(mut out, x, y, 560, 250, panel_fill(dark), 0)
+    text(mut out, x + 20, y + 12, 520, cobalt(), "Claves de emision")
+    text(mut out, x + 20, y + 32, 520, coral(), "Guardar reemplaza la clave local. No emite.")
+    modal_control(mut out, x + 20, y + 54, 168, card(dark), "Twitch", if busy { 0 } else { 261 }, cobalt())
+    modal_control(mut out, x + 196, y + 54, 168, card(dark), "YouTube", if busy { 0 } else { 262 }, cobalt())
+    modal_control(mut out, x + 372, y + 54, 168, card(dark), "RTMP propio", if busy { 0 } else { 263 }, cobalt())
+    live_text(mut out, input, labels[10], x + 20, y + 90, 520, coral())
+    panel(mut out, x + 20, y + 110, 520, 28, card(dark), if busy { 0 } else { 266 })
+    live_text(mut out, input, labels[11], x + 28, y + 116, 500, ink(dark))
+    live_text(mut out, input, labels[12], x + 20, y + 144, 520, ink(dark))
+    live_text(mut out, input, labels[8], x + 20, y + 164, 520, coral())
+    modal_control(mut out, x + 20, y + 188, 168, cobalt(), if busy { "Guardando..." } else { "Guardar" }, if !busy && entered { 260 } else { 0 }, 0xffffff)
+    modal_control(mut out, x + 196, y + 188, 168, card(dark), "Vaciar campo", if !busy && entered { 264 } else { 0 }, coral())
+    modal_control(mut out, x + 372, y + 188, 168, card(dark), if busy { "Espera" } else { "Cancelar" }, if busy { 0 } else { 24 }, ink(dark))
+    text(mut out, x + 20, y + 224, 520, muted(dark), "Pega la clave. Nunca se muestra completa.")
 }
 
-priv fn forget_popup(mut out: Vec<u32>, input: [u32], width: u32, top: u32) {
+priv fn forget_popup(mut out: Vec<u32>, input: [u32], width: u32, top: u32, dark: u32) {
     let x = width / 2 - 280
     let y = top + 4
-    panel(mut out, x, y, 560, 230, 0x20374e, 0)
-    text(mut out, x + 20, y + 18, 520, 0xff77be, if input[16] & 524288 != 0 { "BORRAR SESION LOCAL // YOUTUBE" } else { "BORRAR SESION LOCAL // TWITCH" })
-    text(mut out, x + 20, y + 54, 520, 0xe2edf5, "SI HAY TOKENS OAUTH ACTUALES O LEGADOS, SE ELIMINARAN.")
-    text(mut out, x + 20, y + 78, 520, 0xe2edf5, "SOLO EN ESTE EQUIPO. NO BORRA STREAM KEYS NI ARCHIVOS.")
-    text(mut out, x + 20, y + 108, 520, 0xffc66a, "NO REVOCA TU CUENTA NI LOS PERMISOS EN EL PROVEEDOR.")
-    text(mut out, x + 20, y + 138, 520, 0xffc66a, "IRREVERSIBLE TRAS CONFIRMAR. ESC CANCELA SOLO ANTES.")
-    control(mut out, x + 20, y + 180, 252, if input[16] & 32768 != 0 { "ESPERA TRABAJO [--]" } else { "CONFIRMAR BORRADO LOCAL" }, if input[16] & 32768 == 0 { 223 } else { 0 }, 0xff77be)
-    control(mut out, x + 288, y + 180, 252, "CANCELAR / ESC", 24, 0x63efff)
+    panel(mut out, x, y, 560, 230, panel_fill(dark), 0)
+    text(mut out, x + 20, y + 14, 520, coral(), if input[16] & 524288 != 0 { "Borrar sesion local de YouTube" } else { "Borrar sesion local de Twitch" })
+    text(mut out, x + 20, y + 42, 520, ink(dark), "Si hay tokens en este equipo, se eliminaran.")
+    text(mut out, x + 20, y + 64, 520, ink(dark), "No borra claves de emision ni archivos.")
+    text(mut out, x + 20, y + 90, 520, coral(), "No cierra tu cuenta en el proveedor.")
+    text(mut out, x + 20, y + 114, 520, coral(), "Esto no se puede deshacer. Esc cancela.")
+    modal_control(mut out, x + 20, y + 150, 252, coral(), if input[16] & 32768 != 0 { "Espera" } else { "Confirmar borrado" }, if input[16] & 32768 == 0 { 223 } else { 0 }, 0xffffff)
+    modal_control(mut out, x + 288, y + 150, 252, card(dark), "Cancelar", 24, cobalt())
 }
 
 // v2, width, height, action, eight local UI state words, pointer x/y, reserved.
@@ -158,9 +177,6 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
             let e = cursor + 1 + i * 5
             if input[e] >= input[17] || input[e + 2] >= input[17] || input[e + 1] >= 8 || input[e + 3] >= 8 || input[e + 4] < 1 || input[e + 4] > 4 { return 1 }
         }
-        // Graph invariants enforced in Blood: no self loops, duplicate wires,
-        // doubly driven inputs or kind-mismatched edges. Cycles stay a Rust
-        // concern because the payload cannot separate feedback from forward.
         if liucast_graph.validate(input, 25, edge_start) != 0 { return 1 }
     }
     let width = input[1]
@@ -178,7 +194,6 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     if action == 27 { state[6] = if state[6] >= 40 { state[6] - 40 } else { 0 } }
     if action == 28 { state[6] = state[6] + 40 }
     if action == 40 { state[7] = state[7] ^ 1 }
-    if action == 41 { state[7] = state[7] ^ 2 }
     if action == 50 { state[0] = input[12] }
     if action == 51 { state[1] = if input[12] < width { width - input[12] } else { 180 } }
     if action == 52 { state[2] = input[13] }
@@ -195,82 +210,83 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     state[6] = bound(state[6], 0, 400)
     state[7] = state[7] & 0xffff07
     if live { state[3] = input[19]; state[7] = (state[7] & 0xffff03) | if input[20] == 2 { 4 } else { 0 } }
+    let dark = dark_on(state[7])
     let out = Vec.with_capacity<u32>(4096)
     out.push(2); out.push(0)
     for i in 0..8 { out.push(state[i]) }
-    let cyan: u32 = 0x63efff
-    let magenta: u32 = 0xff77be
-    let amber: u32 = 0xffc66a
-    let ink: u32 = 0xe2edf5
-    let top = 48 + state[2]
-    let bottom = height - 112
-    let gx = state[0] + 16
-    let gw = width - state[0] - state[1] - 32
+    let top = 56 + state[2]
+    let bottom = height - 108
+    let gx = state[0] + 12
+    let gw = width - state[0] - state[1] - 24
     let rx = width - state[1]
-    box(mut out, 0, 0, width, height, 0x050c18, 0)
-    text(mut out, 20, 16, 300, cyan, "LIUCAST // CONTROL ROOM")
-    text(mut out, 320, 16, 250, amber, if live { "BLOOD / MOTOR CONECTADO" } else { "MAQUETA BLOOD / SIN MEDIOS" })
-    control(mut out, width - 330, 7, 100, "LOGIN", 20, ink)
-    control(mut out, width - 220, 7, 100, "STREAM KEY", 21, ink)
-    control(mut out, width - 110, 7, 100, "ASISTENTE", 23, cyan)
-    let mw = (width - 152) / 2
+    box(mut out, 0, 0, width, height, bg(dark), 0)
+    text(mut out, 16, 18, 160, cobalt(), "LiuCast")
+    let live_now = live && input[16] & 1 != 0
+    panel(mut out, 180, 10, 148, 36, if live_now { coral() } else { card(dark) }, 0)
+    text(mut out, 196, 20, 124, if live_now { 0xffffff } else { ink(dark) }, if live_now { "EN VIVO" } else { "EN ESPERA" })
+    control(mut out, width - 456, 10, 108, card(dark), if dark != 0 { "Tema claro" } else { "Tema oscuro" }, 40, ink(dark))
+    control(mut out, width - 340, 10, 100, card(dark), "Entrar", 20, ink(dark))
+    control(mut out, width - 232, 10, 108, card(dark), "Claves", 21, ink(dark))
+    control(mut out, width - 116, 10, 100, cobalt(), "Ayuda", 23, 0xffffff)
+    let cut_w: u32 = 128
+    let mw = (width - cut_w - 40) / 2
     for i in 0..2 {
         let x = if i == 0 { 12 } else { width - mw - 12 }
-        box(mut out, x, 42, mw, state[2] - 6, 0x122336, 0)
-        text(mut out, x + 12, 52, mw - 24, if i == 0 { cyan } else { magenta }, if i == 0 { "PREVIEW / PREPARACION" } else { "PROGRAMA / SALIDA" })
-        box(mut out, x + 8, 72, mw - 16, state[2] - 46, 0x000000, 0)
+        box(mut out, x + 4, 60, mw, state[2] - 8, shadow(dark), 0)
+        panel(mut out, x, 56, mw, state[2] - 8, panel_fill(dark), 0)
+        text(mut out, x + 12, 64, mw - 24, if i == 0 { cobalt() } else { coral() }, if i == 0 { "PREVIEW" } else { "PROGRAMA" })
+        box(mut out, x + 8, 86, mw - 16, state[2] - 46, video_black(), 0)
         if live {
-            box(mut out, x + 8, 72, mw - 16, state[2] - 46, 0, i.to_u32())
+            box(mut out, x + 8, 86, mw - 16, state[2] - 46, 0, i.to_u32())
             out[out.len() - 8] = 5
-        } else { text(mut out, x + 24, 100, mw - 48, ink, "SIN SENAL / CONEXION EN PARTE 2") }
+        } else { text(mut out, x + 20, 110, mw - 40, 0xffffff, "Sin senal. Elige una fuente.") }
     }
-    control(mut out, mw + 24, 88, 104, if live && input[16] & 2 != 0 { "CORTAR" } else { "CORTAR [--]" }, if live && input[16] & 2 == 0 { 0 } else { 1 }, cyan)
-    control(mut out, mw + 24, 122, 104, "FUNDIDO [--]", 2, magenta)
-    panel(mut out, 8, top, state[0] - 12, bottom - top - 8, 0x101e30, 0)
-    text(mut out, 20, top + 12, state[0] - 32, cyan, "ESCENAS")
+    let cut_x = 12 + mw + 8
+    control(mut out, cut_x, 96, cut_w, cobalt(), if live && input[16] & 2 != 0 { "Cortar" } else { "Cortar" }, if live && input[16] & 2 == 0 { 0 } else { 1 }, 0xffffff)
+    control(mut out, cut_x, 140, cut_w, card(dark), "Fundido", 2, ink(dark))
+    box(mut out, 12, top + 4, state[0] - 16, bottom - top - 8, shadow(dark), 0)
+    panel(mut out, 8, top, state[0] - 16, bottom - top - 8, panel_fill(dark), 0)
+    text(mut out, 20, top + 12, state[0] - 36, cobalt(), "Escenas")
     if live {
-        control(mut out, state[0] - 84, top + 4, 32, "<", if input[16] & 1024 != 0 { 93 } else { 0 }, ink)
-        control(mut out, state[0] - 48, top + 4, 32, ">", if input[16] & 512 != 0 { 92 } else { 0 }, ink)
+        control(mut out, state[0] - 96, top + 6, 36, card(dark), "<", if input[16] & 1024 != 0 { 93 } else { 0 }, ink(dark))
+        control(mut out, state[0] - 56, top + 6, 36, card(dark), ">", if input[16] & 512 != 0 { 92 } else { 0 }, ink(dark))
     }
     if live {
-        for i in 0..input[18] { live_control(mut out, input, labels[i], 16, top + 32 + i * 28, state[0] - 28, 29 + i, if input[20] == i + 1 { cyan } else { ink }) }
+        for i in 0..input[18] { live_control(mut out, input, labels[i], 16, top + 40 + i * 42, state[0] - 32, if input[20] == i + 1 { cobalt() } else { card(dark) }, 29 + i, if input[20] == i + 1 { 0xffffff } else { ink(dark) }) }
     } else {
-        control(mut out, 16, top + 32, state[0] - 28, "01 / ESTUDIO", 29, if state[7] & 4 == 0 { cyan } else { ink })
-        control(mut out, 16, top + 60, state[0] - 28, "02 / ENTREVISTA", 30, if state[7] & 4 != 0 { cyan } else { ink })
+        control(mut out, 16, top + 40, state[0] - 32, if state[7] & 4 == 0 { cobalt() } else { card(dark) }, "Estudio", 29, if state[7] & 4 == 0 { 0xffffff } else { ink(dark) })
+        control(mut out, 16, top + 82, state[0] - 32, if state[7] & 4 != 0 { cobalt() } else { card(dark) }, "Entrevista", 30, if state[7] & 4 != 0 { 0xffffff } else { ink(dark) })
     }
-    text(mut out, 20, top + 104, state[0] - 32, cyan, "FUENTES")
+    text(mut out, 20, top + 132, state[0] - 36, mint(), "Fuentes")
     if live {
-        for i in 0..input[17] { live_control(mut out, input, labels[i + 2], 16, top + 124 + i * 24, state[0] - 28, 10 + i, ink) }
-    } else {
-        control(mut out, 16, top + 124, state[0] - 28, "PANTALLA", 10, ink)
-        control(mut out, 16, top + 152, state[0] - 28, "MICROFONO", 16, ink)
-    }
-    control(mut out, 16, if live { bottom - 36 } else { top + 184 }, state[0] - 28, "+ FUENTE / NODO", 31, amber)
-    panel(mut out, gx, top, gw, bottom - top - 8, 0x0a1626, 0)
-    text(mut out, gx + 12, top + 12, gw - 24, cyan, "NODOS // PREVIEW")
-    control(mut out, gx + 12, top + 30, 112, "BUSCAR / +", 31, ink)
-    control(mut out, gx + 130, top + 30, 60, if live && input[16] & 4 != 0 { "UNDO" } else { "UNDO --" }, if live { if input[16] & 4 != 0 { 66 } else { 0 } } else { 65 }, ink)
-    control(mut out, gx + 194, top + 30, 60, if live && input[16] & 8 != 0 { "REDO" } else { "REDO --" }, if live { if input[16] & 8 != 0 { 67 } else { 0 } } else { 65 }, ink)
-    control(mut out, gx + gw - 164, top + 30, 36, "-", 26, ink)
-    control(mut out, gx + gw - 124, top + 30, 36, "+", 25, ink)
-    control(mut out, gx + gw - 84, top + 30, 36, "<", 27, ink)
-    control(mut out, gx + gw - 44, top + 30, 36, ">", 28, ink)
-    if live {
-        control(mut out, gx + 12, top + 58, 64, "ANT.", if input[16] & 256 != 0 { 91 } else { 0 }, ink)
-        control(mut out, gx + 80, top + 58, 64, "SIG.", if input[16] & 128 != 0 { 90 } else { 0 }, ink)
-    }
-    let graph_y = top + 68
-    if state[7] & 1 != 0 { box(mut out, gx, top, gw, 2, cyan, 0) }
-    if state[7] & 2 != 0 {
-        for line in 0..((bottom - graph_y - 16) / 4) {
-            box(mut out, gx + 4, graph_y + line * 4, gw - 8, 1, 0x1b3144, 0)
+        for i in 0..input[17] {
+            let row_y = top + 156 + i * 40
+            if row_y + 36 < bottom - 52 {
+                live_control(mut out, input, labels[i + 2], 16, row_y, state[0] - 32, card(dark), 10 + i, ink(dark))
+            }
         }
+    } else {
+        control(mut out, 16, top + 156, state[0] - 32, yellow(), "Pantalla", 10, 0x2a241c)
+        control(mut out, 16, top + 198, state[0] - 32, mint(), "Microfono", 16, 0x2a241c)
     }
-    for line in 0..((bottom - graph_y - 16) / 24) {
-        box(mut out, gx + 4, graph_y + line * 24, gw - 8, 1, 0x162538, 0)
+    control(mut out, 16, bottom - 48, state[0] - 32, yellow(), "Anadir fuente", 31, 0x2a241c)
+    box(mut out, gx + 4, top + 4, gw, bottom - top - 8, shadow(dark), 0)
+    panel(mut out, gx, top, gw, bottom - top - 8, panel_fill(dark), 0)
+    text(mut out, gx + 12, top + 12, gw - 24, cobalt(), "Nodos")
+    control(mut out, gx + 12, top + 36, 120, yellow(), "Anadir", 31, 0x2a241c)
+    control(mut out, gx + 140, top + 36, 88, card(dark), if live && input[16] & 4 != 0 { "Deshacer" } else { "Deshacer" }, if live { if input[16] & 4 != 0 { 66 } else { 0 } } else { 65 }, ink(dark))
+    control(mut out, gx + 236, top + 36, 80, card(dark), if live && input[16] & 8 != 0 { "Rehacer" } else { "Rehacer" }, if live { if input[16] & 8 != 0 { 67 } else { 0 } } else { 65 }, ink(dark))
+    control(mut out, gx + gw - 176, top + 36, 36, card(dark), "-", 26, ink(dark))
+    control(mut out, gx + gw - 132, top + 36, 36, card(dark), "+", 25, ink(dark))
+    control(mut out, gx + gw - 88, top + 36, 36, card(dark), "<", 27, ink(dark))
+    control(mut out, gx + gw - 44, top + 36, 36, card(dark), ">", 28, ink(dark))
+    if live {
+        control(mut out, gx + 12, top + 80, 72, card(dark), "Antes", if input[16] & 256 != 0 { 91 } else { 0 }, ink(dark))
+        control(mut out, gx + 92, top + 80, 80, card(dark), "Sigue", if input[16] & 128 != 0 { 90 } else { 0 }, ink(dark))
     }
+    let graph_y = top + 84
     let nw = liucast_core.node_width(state[5])
-    let nh: u32 = if live { 96 } else { 64 }
+    let nh: u32 = if live { 100 } else { 72 }
     if live {
         for i in 0..input[edge_start] {
             let e = edge_start + 1 + i * 5
@@ -281,8 +297,8 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
             if sx + nw < gx + gw && dx + nw < gx + gw && sy + nh < bottom - 12 && dy + nh < bottom - 12 {
                 let x1 = sx + nw - 3
                 let x2 = dx + 3
-                let y1 = sy + 20 + input[e + 1] * 10
-                let y2 = dy + 20 + input[e + 3] * 10
+                let y1 = sy + 24 + input[e + 1] * 10
+                let y2 = dy + 24 + input[e + 3] * 10
                 let middle = (x1 + x2) / 2
                 let color = port_color(input[e + 4])
                 horizontal(mut out, x1, middle, y1, color)
@@ -291,22 +307,14 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
             }
         }
     }
-    let wire_cols: u64 = if live { 0 } else { 2 }
-    for col in 0..wire_cols {
-        let start = gx + 14 + col.to_u32() * (gw - 28) / 3 + nw + state[6] / 4
-        let end = gx + 14 + (col.to_u32() + 1) * (gw - 28) / 3 + state[6] / 4
-        if end > start && end < gx + gw {
-            box(mut out, start, graph_y + 70, end - start, 2, cyan, 0)
-            if graph_y + 178 < bottom { box(mut out, start, graph_y + 176, end - start, 2, magenta, 0) }
-        }
-    }
     for i in 0..if live { input[17] } else { 6 } {
         let x = node_x(gx, gw, i, state[6])
         let y = node_y(graph_y, i)
         if x + nw < gx + gw && y + nh < bottom - 12 {
-            panel(mut out, x, y, nw, nh, if state[3] == i + 1 { 0x255467 } else { 0x183047 }, i + 10)
-            if live { live_text(mut out, input, labels[i + 2], x + 8, y + 10, nw - 16, ink) }
-            else { text(mut out, x + 8, y + 10, nw - 16, ink, if i == 0 { "PANTALLA" } else if i == 1 { "ESCALA" } else if i == 2 { "LUT" } else if i == 3 { "TEXTO" } else if i == 4 { "MEZCLA" } else { "SALIDA" }) }
+            panel(mut out, x, y, nw, nh, if state[3] == i + 1 { cobalt() } else { card(dark) }, i + 10)
+            box(mut out, x + 2, y + 2, nw - 4, 8, node_cat(i), 0)
+            if live { live_text(mut out, input, labels[i + 2], x + 8, y + 18, nw - 16, if state[3] == i + 1 { 0xffffff } else { ink(dark) }) }
+            else { text(mut out, x + 8, y + 18, nw - 16, if state[3] == i + 1 { 0xffffff } else { ink(dark) }, if i == 0 { "Pantalla" } else if i == 1 { "Escala" } else if i == 2 { "LUT" } else if i == 3 { "Texto" } else if i == 4 { "Mezcla" } else { "Salida" }) }
             if live {
                 let sides: u32 = 2
                 let ports: u32 = 8
@@ -314,96 +322,94 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
                     for port in 0..ports {
                         let kind = (input[25 + i * 2 + side] >> (port * 4)) & 15
                         if kind != 0 {
-                            box(mut out, if side == 0 { x } else { x + nw - 6 }, y + 16 + port * 10, 6, 8, port_color(kind), 100 + i * 16 + side * 8 + port)
+                            box(mut out, if side == 0 { x } else { x + nw - 8 }, y + 28 + port * 10, 8, 8, port_color(kind), 100 + i * 16 + side * 8 + port)
                         }
                     }
                 }
             } else {
-                box(mut out, x, y + 38, 6, 8, if i == 4 { amber } else { cyan }, 0)
-                box(mut out, x + nw - 6, y + 38, 6, 8, if i == 3 { magenta } else { cyan }, 0)
+                box(mut out, x, y + 42, 8, 8, if i == 4 { yellow() } else { mint() }, 0)
+                box(mut out, x + nw - 8, y + 42, 8, 8, if i == 3 { yellow() } else { mint() }, 0)
             }
-            text(mut out, x + 10, y + 42, nw - 20, amber, if live { "NODO REAL" } else { "SIN MOTOR" })
+            text(mut out, x + 10, y + 50, nw - 20, muted(dark), if live { "Nodo listo" } else { "Sin motor" })
         }
     }
-    box(mut out, gx + gw - 112, bottom - 72, 100, 52, 0x183047, 28)
-    text(mut out, gx + gw - 104, bottom - 62, 84, cyan, "MINIMAPA")
+    panel(mut out, gx + gw - 120, bottom - 78, 108, 58, card(dark), 28)
+    text(mut out, gx + gw - 112, bottom - 70, 92, cobalt(), "Mapa")
     for i in 0..if live { input[17] } else { 6 } {
-        box(mut out, gx + gw - 102 + (i % 3) * 28, bottom - 46 + (i / 3) * 12, 20, 7, if state[3] == i + 1 { cyan } else { 0x46617b }, 0)
+        box(mut out, gx + gw - 110 + (i % 3) * 32, bottom - 48 + (i / 3) * 14, 24, 8, if state[3] == i + 1 { cobalt() } else { muted(dark) }, 0)
     }
-    panel(mut out, rx + 4, top, state[1] - 12, bottom - top - 8, 0x101e30, 0)
-    text(mut out, rx + 16, top + 12, state[1] - 36, cyan, "INSPECTOR")
-    if live && state[3] != 0 { live_text(mut out, input, labels[state[3] + 1], rx + 16, top + 40, state[1] - 36, ink) }
-    else { text(mut out, rx + 16, top + 40, state[1] - 36, ink, if state[3] == 0 { "SELECCIONA UN NODO" } else if state[3] == 1 { "PANTALLA / VIDEO" } else if state[3] == 2 { "ESCALA / VIDEO" } else if state[3] == 3 { "LUT / COLOR" } else if state[3] == 4 { "TEXTO / CAPA" } else if state[3] == 5 { "MEZCLA / VIDEO" } else if state[3] == 6 { "SALIDA / VIDEO" } else { "MICROFONO / AUDIO" }) }
-    control(mut out, rx + 12, top + 68, state[1] - 28, if live { if input[16] & 2048 != 0 { "LUT / ARCHIVO / MEZCLA" } else { "SELECCIONA NODO LUT" } } else { "LUT / ARCHIVO / MEZCLA" }, if live && input[16] & 2048 == 0 { 0 } else { 22 }, magenta)
-    control(mut out, rx + 12, top + 100, state[1] - 28, if live { "BYPASS / MOTOR" } else { "BYPASS: PARTE 2" }, if live { if state[3] != 0 { 68 } else { 0 } } else { 65 }, amber)
-    control(mut out, rx + 12, top + 144, state[1] - 28, "BRILLO", 40, cyan)
-    control(mut out, rx + 12, top + 174, state[1] - 28, "SCANLINES", 41, cyan)
-    panel(mut out, 8, bottom, width - 16, 76, 0x101e30, 0)
-    text(mut out, 20, bottom + 12, 300, cyan, if live { "MEZCLADOR / MOTOR" } else { "MEZCLADOR / SIN AUDIO" })
-    text(mut out, 20, bottom + 36, 500, ink, "MIC [--]     SISTEMA [--]     MASTER [--]")
+    box(mut out, rx + 8, top + 4, state[1] - 16, bottom - top - 8, shadow(dark), 0)
+    panel(mut out, rx + 4, top, state[1] - 16, bottom - top - 8, panel_fill(dark), 0)
+    text(mut out, rx + 16, top + 12, state[1] - 36, cobalt(), "Inspector")
+    if live && state[3] != 0 { live_text(mut out, input, labels[state[3] + 1], rx + 16, top + 40, state[1] - 36, ink(dark)) }
+    else { text(mut out, rx + 16, top + 40, state[1] - 36, ink(dark), if state[3] == 0 { "Elige un nodo" } else if state[3] == 1 { "Pantalla" } else if state[3] == 2 { "Escala" } else if state[3] == 3 { "LUT de color" } else if state[3] == 4 { "Texto" } else if state[3] == 5 { "Mezcla" } else if state[3] == 6 { "Salida" } else { "Microfono" }) }
+    control(mut out, rx + 12, top + 68, state[1] - 32, mint(), if live { if input[16] & 2048 != 0 { "Abrir LUT" } else { "Elige un nodo LUT" } } else { "Abrir LUT" }, if live && input[16] & 2048 == 0 { 0 } else { 22 }, 0x2a241c)
+    control(mut out, rx + 12, top + 112, state[1] - 32, card(dark), if live { "Saltar nodo" } else { "Saltar nodo" }, if live { if state[3] != 0 { 68 } else { 0 } } else { 65 }, ink(dark))
+    text(mut out, rx + 16, top + 160, state[1] - 36, muted(dark), "Lo avanzado aparece al pedirlo.")
+    panel(mut out, 8, bottom, width - 16, 80, panel_fill(dark), 0)
+    text(mut out, 20, bottom + 10, 220, cobalt(), "Mezclador")
     for i in 0..3 {
-        box(mut out, 20 + i.to_u32() * 150, bottom + 56, 130, 6, 0x26384b, 0)
+        box(mut out, 20 + i.to_u32() * 150, bottom + 58, 130, 8, shadow(dark), 0)
     }
     if live {
-        control(mut out, 20, bottom + 28, 60, if input[21] != 0 { "MUTE" } else { "MIC" }, 80, ink)
-        control(mut out, 84, bottom + 28, 28, "-", 83, ink)
-        control(mut out, 116, bottom + 28, 28, "+", 84, ink)
-        control(mut out, 320, bottom + 28, 60, if input[22] != 0 { "MUTE" } else { "MAST" }, 81, ink)
-        control(mut out, 384, bottom + 28, 28, "-", 85, ink)
-        control(mut out, 416, bottom + 28, 28, "+", 86, ink)
-        box(mut out, 20, bottom + 56, liucast_core.bar_width(input[23], 130), 6, cyan, 0)
-        box(mut out, 320, bottom + 56, liucast_core.bar_width(input[24], 130), 6, cyan, 0)
+        control(mut out, 20, bottom + 32, 72, card(dark), if input[21] != 0 { "Silencio" } else { "Micro" }, 80, ink(dark))
+        control(mut out, 100, bottom + 32, 36, card(dark), "-", 83, ink(dark))
+        control(mut out, 144, bottom + 32, 36, card(dark), "+", 84, ink(dark))
+        control(mut out, 320, bottom + 32, 80, card(dark), if input[22] != 0 { "Silencio" } else { "Master" }, 81, ink(dark))
+        control(mut out, 408, bottom + 32, 36, card(dark), "-", 85, ink(dark))
+        control(mut out, 452, bottom + 32, 36, card(dark), "+", 86, ink(dark))
+        box(mut out, 20, bottom + 58, liucast_core.bar_width(input[23], 130), 8, mint(), 0)
+        box(mut out, 320, bottom + 58, liucast_core.bar_width(input[24], 130), 8, cobalt(), 0)
+    } else {
+        text(mut out, 20, bottom + 36, 420, muted(dark), "Micro     Sistema     Master")
     }
-    control(mut out, width - 264, bottom + 16, 116, if live && input[16] & 1 != 0 { "DETENER / REC" } else if live && input[16] & 32 != 0 { "GRABAR" } else { "GRABAR [--]" }, if live && input[16] & 33 == 0 { 0 } else { 3 }, magenta)
-    control(mut out, width - 140, bottom + 16, 116, "EMITIR [--]", 4, cyan)
+    control(mut out, width - 280, bottom + 20, 124, coral(), if live && input[16] & 1 != 0 { "Detener" } else { "Grabar" }, if live && input[16] & 33 == 0 { 0 } else { 3 }, 0xffffff)
+    control(mut out, width - 144, bottom + 20, 124, coral(), "Emitir", 4, 0xffffff)
     if live {
-        live_text(mut out, input, labels[8], 480, bottom + 52, width - 760, amber)
-        live_text(mut out, input, labels[9], 16, height - 22, width - 32, ink)
-    } else { text(mut out, 16, height - 22, width - 32, ink, "EN ESPERA | TIEMPO -- | FPS -- | DROPS -- | BITRATE -- | CPU -- | DISCO --") }
-    box(mut out, state[0], top, 6, bottom - top, cyan, 50)
-    box(mut out, rx - 6, top, 6, bottom - top, cyan, 51)
-    box(mut out, 8, top - 4, width - 16, 4, cyan, 52)
+        live_text(mut out, input, labels[8], 500, bottom + 36, width - 800, coral())
+        live_text(mut out, input, labels[9], 16, height - 20, width - 32, ink(dark))
+    } else { text(mut out, 16, height - 20, width - 32, ink(dark), "EN ESPERA | Tiempo -- | FPS -- | Disco --") }
+    box(mut out, state[0] - 4, top, 8, bottom - top, cobalt(), 50)
+    box(mut out, rx - 4, top, 8, bottom - top, cobalt(), 51)
+    box(mut out, 8, top - 6, width - 16, 8, cobalt(), 52)
     if state[4] != 0 {
         box(mut out, 0, 0, width, height, 0, 0)
         out[out.len() - 8] = 4
         if editor && state[4] == 9 {
-            keys_popup(mut out, input, labels, width, top)
+            keys_popup(mut out, input, labels, width, top, dark)
         } else if editor && state[4] == 3 {
-            lut_popup(mut out, input, labels, width, top)
+            lut_popup(mut out, input, labels, width, top, dark)
         } else if editor && state[4] == 7 {
-            oauth_popup(mut out, input, labels, width, top)
+            oauth_popup(mut out, input, labels, width, top, dark)
         } else if live && state[4] == 8 {
-            forget_popup(mut out, input, width, top)
+            forget_popup(mut out, input, width, top, dark)
         } else {
-        let px = width / 2 - 230
-        let py = if state[4] == 1 { top + 4 } else { height / 2 - 110 }
-        box(mut out, px, py, 460, if state[4] == 1 { 308 } else { 220 }, 0x20374e, 0)
-        text(mut out, px + 20, py + 20, 420, cyan, if state[4] == 1 { "LOGIN / CUENTAS" } else if state[4] == 2 { "STREAM KEYS / ALMACEN SEGURO" } else if state[4] == 3 { "LUT / CONFIGURACION" } else if state[4] == 4 { "ASISTENTE DE PRIMER USO" } else if state[4] == 6 { "BUSCAR Y AGREGAR NODO" } else { "FUNCION NO CONECTADA" })
-        if live && state[4] == 1 { live_text(mut out, input, labels[8], px + 20, py + 52, 420, ink) }
-        else { text(mut out, px + 20, py + 52, 420, ink, if state[4] == 4 { "1 FUENTE > 2 PREVIEW > 3 CORTAR > 4 SALIDA" } else if live && state[4] == 6 { "AGREGAR CAMBIA SOLO PREVIEW. PROGRAM SE CONSERVA." } else if live { "ESTE CONTROL AUN NO ESTA CONECTADO AL MOTOR." } else { "MAQUETA NAVEGABLE. CONEXION REAL EN PARTE 2." }) }
-        text(mut out, px + 20, py + 78, 420, amber, if live && state[4] == 1 { "CLIENT ID; RENOVAR REQUIERE REFRESH TOKEN. NO EMITE." } else { "NO SE PIDEN NI GUARDAN SECRETOS EN ESTA PARTE" })
+        let px = width / 2 - 250
+        let py = if state[4] == 1 { top + 4 } else { height / 2 - 130 }
+        panel(mut out, px, py, 500, if state[4] == 1 { 292 } else { 250 }, panel_fill(dark), 0)
+        text(mut out, px + 20, py + 12, 460, cobalt(), if state[4] == 1 { "Entrar a tus cuentas" } else if state[4] == 2 { "Claves de emision" } else if state[4] == 3 { "LUT" } else if state[4] == 4 { "Primer uso" } else if state[4] == 6 { "Anadir nodo" } else { "No se pudo hacer" })
+        if live && state[4] == 1 { live_text(mut out, input, labels[8], px + 20, py + 36, 460, ink(dark)) }
+        else { text(mut out, px + 20, py + 36, 460, ink(dark), if state[4] == 4 { "1 Fuente  2 Preview  3 Cortar  4 Grabar" } else if live && state[4] == 6 { "Anadir cambia solo PREVIEW." } else if state[4] == 2 { "Pulsa Claves otra vez si el campo no abre." } else if live { "Este control aun no esta listo." } else { "Puedes recorrer la pantalla. El motor llega al abrir la app." }) }
+        text(mut out, px + 20, py + 58, 460, coral(), if state[4] == 5 { "Como resolverlo: cierra esto y usa Cortar, Grabar o Anadir." } else if live && state[4] == 1 { "Usa el ID publico. Nunca pegues el secreto." } else if state[4] == 4 { "Cuando PREVIEW se vea bien, pulsa Cortar y luego Grabar." } else { "Esc cierra esta ventana." })
         if state[4] == 1 {
             let twitch = !live || input[16] & 40960 == 8192
             let youtube = !live || input[16] & 49152 == 16384
-            control(mut out, px + 20, py + 108, 180, if twitch { if live && input[16] & 131072 != 0 { "TWITCH / VALIDADA" } else { "TWITCH / OAUTH" } } else { "TWITCH / OAUTH [--]" }, if twitch { 60 } else { 0 }, ink)
-            control(mut out, px + 216, py + 108, 220, if youtube { if live && input[16] & 262144 != 0 { "YOUTUBE / VALIDADA" } else { "YOUTUBE / OAUTH" } } else { "YOUTUBE / OAUTH [--]" }, if youtube { 61 } else { 0 }, ink)
-            control(mut out, px + 20, py + 136, 180, "BORRAR TWITCH LOCAL", if live && input[16] & 32768 == 0 { 221 } else { 0 }, magenta)
-            control(mut out, px + 216, py + 136, 220, "BORRAR YOUTUBE LOCAL", if live && input[16] & 32768 == 0 { 222 } else { 0 }, magenta)
-            control(mut out, px + 20, py + 168, 420, if live && input[16] & 32768 != 0 { "CONFIGURAR CLIENT IDS [--]" } else { "CONFIGURAR CLIENT IDS PUBLICOS" }, if live && input[16] & 32768 == 0 { 62 } else { 0 }, cyan)
-            control(mut out, px + 20, py + 196, 180, if live && twitch { "RESTAURAR TWITCH" } else { "RESTAURAR TWITCH [--]" }, if live && twitch { 230 } else { 0 }, cyan)
-            control(mut out, px + 216, py + 196, 220, if live && youtube { "RESTAURAR YOUTUBE" } else { "RESTAURAR YOUTUBE [--]" }, if live && youtube { 231 } else { 0 }, cyan)
-            control(mut out, px + 20, py + 224, 180, if live && twitch { "RENOVAR TWITCH" } else { "RENOVAR TWITCH [--]" }, if live && twitch { 240 } else { 0 }, amber)
-            control(mut out, px + 216, py + 224, 220, if live && youtube { "RENOVAR YOUTUBE" } else { "RENOVAR YOUTUBE [--]" }, if live && youtube { 241 } else { 0 }, amber)
+            modal_control(mut out, px + 20, py + 82, 220, card(dark), if twitch { if live && input[16] & 131072 != 0 { "Twitch listo" } else { "Entrar con Twitch" } } else { "Twitch no listo" }, if twitch { 60 } else { 0 }, ink(dark))
+            modal_control(mut out, px + 256, py + 82, 224, card(dark), if youtube { if live && input[16] & 262144 != 0 { "YouTube listo" } else { "Entrar con YouTube" } } else { "YouTube no listo" }, if youtube { 61 } else { 0 }, ink(dark))
+            modal_control(mut out, px + 20, py + 114, 220, card(dark), "Borrar Twitch local", if live && input[16] & 32768 == 0 { 221 } else { 0 }, coral())
+            modal_control(mut out, px + 256, py + 114, 224, card(dark), "Borrar YouTube local", if live && input[16] & 32768 == 0 { 222 } else { 0 }, coral())
+            modal_control(mut out, px + 20, py + 146, 460, cobalt(), if live && input[16] & 32768 != 0 { "Espera" } else { "Mas opciones: IDs publicos" }, if live && input[16] & 32768 == 0 { 62 } else { 0 }, 0xffffff)
+            modal_control(mut out, px + 20, py + 178, 220, card(dark), "Restaurar Twitch", if live && twitch { 230 } else { 0 }, cobalt())
+            modal_control(mut out, px + 256, py + 178, 224, card(dark), "Restaurar YouTube", if live && youtube { 231 } else { 0 }, cobalt())
+            modal_control(mut out, px + 20, py + 210, 220, card(dark), "Renovar Twitch", if live && twitch { 240 } else { 0 }, ink(dark))
+            modal_control(mut out, px + 256, py + 210, 224, card(dark), "Renovar YouTube", if live && youtube { 241 } else { 0 }, ink(dark))
         }
         if state[4] == 6 {
             for i in 0..6 {
-                control(mut out, px + 20 + (i % 2).to_u32() * 214, py + 96 + (i / 2).to_u32() * 28, 206, if i == 0 { "PANTALLA" } else if i == 1 { if live { "ESCALA [--]" } else { "ESCALA" } } else if i == 2 { "LUT" } else if i == 3 { "TEXTO" } else if i == 4 { "MEZCLA" } else { "SALIDA" }, if live && i == 1 { 0 } else { i.to_u32() + if live { 70 } else { 10 } }, ink)
-            }
-            if live && state[4] == 4 {
-                control(mut out, px + 20, py + 108, 420, "CONFIGURAR LOGIN / CLIENT IDS PUBLICOS", if input[16] & 32768 == 0 { 62 } else { 0 }, cyan)
+                modal_control(mut out, px + 20 + (i % 2).to_u32() * 230, py + 86 + (i / 2).to_u32() * 34, 220, if i == 0 || i == 3 { yellow() } else { mint() }, if i == 0 { "Pantalla" } else if i == 1 { "Escala" } else if i == 2 { "LUT" } else if i == 3 { "Texto" } else if i == 4 { "Mezcla" } else { "Salida" }, if live && i == 1 { 0 } else { i.to_u32() + if live { 70 } else { 10 } }, 0x2a241c)
             }
         }
-        control(mut out, px + 20, py + if state[4] == 1 { 252 } else if state[4] == 6 { 184 } else { 168 }, 420, "VOLVER / ESC", 24, cyan)
+        modal_control(mut out, px + 20, py + if state[4] == 1 { 246 } else if state[4] == 6 { 196 } else { 196 }, 460, cobalt(), "Volver", 24, 0xffffff)
         }
     }
     if out.len() > output.len() { return 1 }
@@ -453,8 +459,6 @@ test "LUT editor rejects truncated v4 labels without writes" {
     assert render(input, mut output) == 1 && output[0] == 99
 }
 
-// Two-node live v3 payload: 37 header/word slots, ten empty labels (37..46),
-// one edge count word at 47 and a five-word edge at 48..52.
 priv fn graph_case(out_of: u32, in_of: u32, edge: [u32]) -> Vec<u32> {
     let input = Vec.filled<u32>(53, 0)
     input[0] = 3; input[1] = 1280; input[2] = 720
@@ -468,33 +472,38 @@ priv fn graph_case(out_of: u32, in_of: u32, edge: [u32]) -> Vec<u32> {
 
 test "live render enforces graph rules through the wired export" {
     let output = Vec.filled<u32>(8192, 0)
-    // A well-formed video wire renders successfully.
     assert render(graph_case(1, 1, [0, 0, 1, 0, 1]), mut output) == 0
-    // A self loop never reaches the rasterizer.
     assert render(graph_case(1, 1, [0, 0, 0, 0, 1]), mut output) == 1
-    // A kind-mismatched edge (video out into audio in) is rejected too.
     assert render(graph_case(1, 2, [0, 0, 1, 0, 1]), mut output) == 1
 }
 
 test "abi glyph sanitizer keeps every label ASCII-safe" {
-    assert glyph(65) == 65    // 'A' passes through
-    assert glyph(32) == 32    // space is the lower printable bound
-    assert glyph(126) == 126  // '~' is the upper printable bound
-    assert glyph(241) == 63   // 'ñ' collapses to '?'
-    assert glyph(8364) == 63  // euro sign collapses to '?'
-    assert glyph(10) == 63    // newline would break layout, becomes '?'
-    assert glyph(0) == 63     // NUL becomes '?'
+    assert glyph(65) == 65
+    assert glyph(32) == 32
+    assert glyph(126) == 126
+    assert glyph(241) == 63
+    assert glyph(8364) == 63
+    assert glyph(10) == 63
+    assert glyph(0) == 63
 }
 
 test "live_text sanitizes non-ASCII label bytes before emitting" {
     let input = Vec.filled<u32>(16, 0)
-    // One label: length 3 with codes 'A'(65), 'ñ'(241), '\n'(10).
     input[0] = 3; input[1] = 65; input[2] = 241; input[3] = 10
     let out = Vec.with_capacity<u32>(32)
     live_text(mut out, input, 0, 0, 0, 200, 0xffffff)
     assert out.len() == 8 + 3
-    assert out[7] == 3      // length word preserved verbatim
-    assert out[8] == 65     // printable ASCII kept
-    assert out[9] == 63     // accent replaced
-    assert out[10] == 63    // control char replaced
+    assert out[7] == 3
+    assert out[8] == 65
+    assert out[9] == 63
+    assert out[10] == 63
+}
+
+test "light studio uses cream background and cobalt selection" {
+    let input = Vec.filled<u32>(16, 0)
+    let output = Vec.filled<u32>(8192, 0)
+    input[0] = 2; input[1] = 1280; input[2] = 720
+    input[4] = 220; input[5] = 250; input[6] = 210
+    assert render(input, mut output) == 0
+    assert output[10] == 1 && output[15] == 0xf3ebdd
 }

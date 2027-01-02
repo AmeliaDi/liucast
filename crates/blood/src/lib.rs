@@ -681,6 +681,168 @@ pub fn studio_panel_resize(axis: u8, extent: u32, cursor: u32) -> Result<u16, Bl
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StudioTheme {
+    pub background: u32,
+    pub panel: u32,
+    pub card: u32,
+    pub grid: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub preview: u32,
+    pub program: u32,
+    pub video_port: u32,
+    pub audio_port: u32,
+    pub widget_port: u32,
+    pub control_port: u32,
+    pub title_px: u32,
+    pub toolbar_h: u32,
+    pub status_h: u32,
+}
+
+pub fn studio_theme() -> Result<StudioTheme, BloodError> {
+    let mut output = [0; 17];
+    global_runtime()?.studio_layout(&[11], &mut output)?;
+    if output[0] != 11
+        || output[1] != 0x121418
+        || output[7] != 0xe0a14a
+        || output[8] != 0x3d8bfd
+        || output[9] != 0xe23d3d
+        || output[14] != 13
+        || output[15] != 38
+        || output[16] != 24
+    {
+        return Err(BloodError::Unavailable(
+            "invalid studio theme ABI reply".into(),
+        ));
+    }
+    Ok(StudioTheme {
+        background: output[1],
+        panel: output[2],
+        card: output[3],
+        grid: output[4],
+        text: output[5],
+        muted: output[6],
+        accent: output[7],
+        preview: output[8],
+        program: output[9],
+        video_port: output[10],
+        audio_port: output[11],
+        widget_port: output[12],
+        control_port: output[13],
+        title_px: output[14],
+        toolbar_h: output[15],
+        status_h: output[16],
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StudioCatalogEntry {
+    pub input_class: u32,
+    pub output_class: u32,
+    pub inspector_rows: u32,
+    pub video_filter: bool,
+    pub audio_filter: bool,
+}
+
+pub fn studio_catalog_describe(
+    family: u32,
+    variant: u32,
+) -> Result<StudioCatalogEntry, BloodError> {
+    let mut output = [0; 6];
+    global_runtime()?.studio_layout(&[12, family, variant], &mut output)?;
+    if output[0] != 12 {
+        return Err(BloodError::BloodStatus(-1));
+    }
+    Ok(StudioCatalogEntry {
+        input_class: output[1],
+        output_class: output[2],
+        inspector_rows: output[3],
+        video_filter: output[4] != 0,
+        audio_filter: output[5] != 0,
+    })
+}
+
+pub fn studio_catalog_counts() -> Result<[u32; 4], BloodError> {
+    let mut output = [0; 5];
+    global_runtime()?.studio_layout(&[13], &mut output)?;
+    if output != [13, 5, 12, 9, 9] {
+        return Err(BloodError::Unavailable(
+            "invalid studio catalog ABI reply".into(),
+        ));
+    }
+    Ok([output[1], output[2], output[3], output[4]])
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StudioEncodePlan {
+    pub bitrate_kbps: u32,
+    pub fps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub live: bool,
+}
+
+pub fn studio_encode_plan(
+    bitrate_kbps: u32,
+    fps: u32,
+    width: u32,
+    height: u32,
+    codec: u32,
+) -> Result<StudioEncodePlan, BloodError> {
+    let mut output = [0; 6];
+    global_runtime()?.studio_layout(&[14, bitrate_kbps, fps, width, height, codec], &mut output)?;
+    if output[0] != 14 || output[3] == 0 || output[4] == 0 {
+        return Err(BloodError::BloodStatus(-1));
+    }
+    Ok(StudioEncodePlan {
+        bitrate_kbps: output[1],
+        fps: output[2],
+        width: output[3],
+        height: output[4],
+        live: output[5] != 0,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StudioMixerPlan {
+    pub gain_milli: u32,
+    pub gate_milli: u32,
+    pub limiter: bool,
+}
+
+pub fn studio_mixer_plan(
+    gain_db: i8,
+    mute: bool,
+    gate: bool,
+    gate_db: i8,
+    limiter: bool,
+) -> Result<StudioMixerPlan, BloodError> {
+    let gain = u32::from((i16::from(gain_db.clamp(-60, 12)) + 60) as u16);
+    let gate_word = u32::from((i16::from(gate_db.clamp(-60, 0)) + 60) as u16);
+    let mut output = [0; 4];
+    global_runtime()?.studio_layout(
+        &[
+            15,
+            gain,
+            u32::from(mute),
+            u32::from(gate),
+            gate_word,
+            u32::from(limiter),
+        ],
+        &mut output,
+    )?;
+    if output[0] != 15 {
+        return Err(BloodError::BloodStatus(-1));
+    }
+    Ok(StudioMixerPlan {
+        gain_milli: output[1],
+        gate_milli: output[2],
+        limiter: output[3] != 0,
+    })
+}
+
 pub fn studio_luma_scope(samples: &[u32]) -> Result<[u32; 16], BloodError> {
     if samples.is_empty() || samples.len() > STUDIO_SCOPE_SAMPLES {
         return Err(BloodError::BloodStatus(2));
@@ -900,6 +1062,37 @@ mod tests {
         assert_eq!(
             runtime.studio_layout(&[2, 1280, 720, 180, 220, 160], &mut [99; 5]),
             Err(BloodError::BloodStatus(2))
+        );
+    }
+
+    #[test]
+    fn studio_theme_catalog_and_tools_use_real_blood() {
+        if cfg!(blood_stub) {
+            assert!(studio_theme().is_err());
+            return;
+        }
+        let theme = studio_theme().unwrap();
+        assert_eq!(theme.background, 0x121418);
+        assert_eq!(theme.accent, 0xe0a14a);
+        assert_eq!(studio_catalog_counts().unwrap(), [5, 12, 9, 9]);
+        let luma = studio_catalog_describe(2, 4).unwrap();
+        assert!(luma.video_filter && !luma.audio_filter);
+        let gain = studio_catalog_describe(2, 6).unwrap();
+        assert!(gain.audio_filter && !gain.video_filter);
+        let plan = studio_encode_plan(100, 0, 1921, 1081, 0).unwrap();
+        assert_eq!(plan.bitrate_kbps, 500);
+        assert_eq!(plan.fps, 1);
+        assert_eq!((plan.width, plan.height), (1920, 1080));
+        assert!(plan.live);
+        assert!(!studio_encode_plan(8000, 60, 1280, 720, 2).unwrap().live);
+        let mixer = studio_mixer_plan(0, false, true, -40, true).unwrap();
+        assert_eq!(mixer.gain_milli, 1000);
+        assert!(mixer.gate_milli > 0 && mixer.limiter);
+        assert_eq!(
+            studio_mixer_plan(0, true, false, -40, false)
+                .unwrap()
+                .gain_milli,
+            0
         );
     }
 }

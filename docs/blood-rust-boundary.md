@@ -95,6 +95,23 @@ lógicas y devuelve `[10, tamaño]`. Blood aplica los límites de la bandeja
 izquierda, el inspector derecho o los monitores. Rust solo reemplaza el
 tamaño del divisor activo. Ya no se calculan límites para la UI retirada.
 
+Studio Lite v11 recibe `[11]` y devuelve la paleta del estudio:
+`[11, fondo, panel, tarjeta, rejilla, texto, muted, acento, preview,
+programa, puerto_vídeo, puerto_audio, puerto_widget, puerto_control,
+cuerpo_px, barra, estado]`. Rust rasteriza con esos colores; no cruzan
+píxeles.
+
+Studio Lite v12 recibe `[12, familia, variante]` y devuelve
+`[12, clase_entrada, clase_salida, filas_inspector, filtro_vídeo, filtro_audio]`.
+Las familias son 1 captura, 2 filtro, 3 widget y 4 salida. Studio Lite v13
+recibe `[13]` y devuelve `[13, capturas, filtros, widgets, salidas]`.
+
+Studio Lite v14 recibe `[14, bitrate_kbps, fps, ancho, alto, códec]` y
+devuelve el plan de encode acotado, con `live=1` solo para H.264. Studio
+Lite v15 recibe `[15, ganancia_db+60, mute, puerta, umbral_db+60, limitador]`
+y devuelve una aproximación entera de mezcla para la UI; el DSP de muestras
+sigue en Rust. Ninguno de estos mensajes recibe frames, audio ni secretos.
+
 El motor v25 inspecciona hasta 16 bytes de cabecera fMP4 y recibe el
 tamaño restante del contenedor. Blood valida el alcance de cada caja;
 Rust conserva sus datos. Se mantienen las cajas externas de longitud

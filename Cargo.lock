@@ -247,6 +247,7 @@ dependencies = [
  "liucast-blood",
  "liucast-control",
  "liucast-core",
+ "liucast-encoding",
  "liucast-graph",
  "liucast-log",
  "liucast-sys",

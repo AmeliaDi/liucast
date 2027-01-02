@@ -9,6 +9,10 @@ fn main() {
     println!("cargo:rerun-if-changed=../../blood/engine/pacing.blood");
     println!("cargo:rerun-if-changed=../../blood/engine/package.blood");
     println!("cargo:rerun-if-changed=../../blood/core/design.blood");
+    println!("cargo:rerun-if-changed=../../blood/core/theme.blood");
+    println!("cargo:rerun-if-changed=../../blood/core/catalog.blood");
+    println!("cargo:rerun-if-changed=../../blood/core/tools.blood");
+    println!("cargo:rerun-if-changed=../../blood/core/graph.blood");
     println!("cargo:rustc-check-cfg=cfg(blood_stub)");
     println!("cargo:rustc-check-cfg=cfg(blood_skip_build)");
     println!("cargo:rerun-if-env-changed=BLOOD");
