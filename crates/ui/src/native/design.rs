@@ -1,6 +1,9 @@
 //! Independent Blood design host: command validation and rasterization only.
 use super::*;
 
+#[path = "screens.rs"]
+pub(crate) mod screens;
+
 pub fn initial_state() -> [u32; 8] {
     [220, 250, 210, 0, 4, 100, 0, 0]
 }
@@ -23,7 +26,9 @@ pub fn transition(
 pub(super) fn render(state: [u32; 8], width: usize, height: usize) -> Result<RenderedUi, UiError> {
     let reply = liucast_blood::studio_design(width as u32, height as u32, state, 0, 0, 0)
         .map_err(|error| UiError::Native(error.to_string()))?;
-    render_commands(&reply, width, height, None)
+    let mut rendered = render_commands(&reply, width, height, None)?;
+    screens::overlay_demo(&mut rendered, state, width, height);
+    Ok(rendered)
 }
 
 pub(super) fn render_live(
@@ -293,7 +298,11 @@ pub(super) fn render_live(
         liucast_blood::studio_design_live(width as u32, height as u32, state, &payload)
     }
     .map_err(|error| UiError::Native(error.to_string()))?;
-    render_commands(&reply, width, height, Some(snapshot))
+    let mut rendered = render_commands(&reply, width, height, Some(snapshot))?;
+    screens::blit_actual(&mut rendered, snapshot, state, width, height, false);
+    screens::blit_actual(&mut rendered, snapshot, state, width, height, true);
+    screens::overlay_live(&mut rendered, snapshot, state, width, height);
+    Ok(rendered)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -445,10 +454,10 @@ fn render_commands(
             }
             1 | 3 if length == 0 => {
                 if kind == 1 && x == 0 && y == 0 && w == width as u32 && h == height as u32 {
-                    border = if color == 0x002b_2b2b {
-                        0x00f3_ebdd
+                    border = if color == 0x001a_1b1e {
+                        0x00f3_ede4
                     } else {
-                        0x002a_241c
+                        0x001c_1915
                     };
                 }
                 if kind == 3 && w >= 12 && h >= 12 {

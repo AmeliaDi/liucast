@@ -9,6 +9,7 @@ use liucast_core::Point;
 use liucast_ui_core::{AudioChannel, ConfigAction, ViewMode};
 
 use super::chrome::{self, LibraryTab, Page};
+use super::design::screens;
 use super::theme;
 use super::{HitMap, InspectorRowAction, UiHit};
 use crate::UiEvent;
@@ -289,12 +290,30 @@ impl Interaction {
         }
         match hit {
             UiHit::Design(action) => {
+                if screens::handle_design_action(action) {
+                    self.redraw = true;
+                    return;
+                }
+                if let Some(event) = screens::layer_event(action) {
+                    out.push_back(event);
+                    self.redraw = true;
+                    return;
+                }
+                if let Some(event) = screens::context_action(action, screens::selected_node()) {
+                    out.push_back(event);
+                    screens::close_overlays();
+                    self.redraw = true;
+                    return;
+                }
                 if action == 21 {
                     self.design_stream_keys_editing = true;
                 }
                 if (50..=52).contains(&action) {
                     self.pointer = Some(PointerAction::DesignResize(action));
                 } else {
+                    if action == 24 {
+                        screens::close_overlays();
+                    }
                     out.push_back(UiEvent::DesignAction {
                         action,
                         x: x as u32,
@@ -541,20 +560,22 @@ impl Interaction {
         hitmap: &HitMap,
         x: i32,
         y: i32,
-        out: &mut VecDeque<UiEvent>,
+        _out: &mut VecDeque<UiEvent>,
     ) {
         let (x, y) = hitmap.logical_point(x, y);
         let (x, y) = clamp_window(hitmap, x, y);
         chrome::set_cursor(x, y);
+        if self.design_mode {
+            screens::open_context(x, y);
+            self.redraw = true;
+            return;
+        }
         if hitmap
             .graph_panel
             .contains(Point::new(f64::from(x), f64::from(y)))
             || chrome::snapshot().search_open
         {
-            chrome::open_search(x, y);
-            if !self.palette_open {
-                out.push_back(UiEvent::TogglePalette);
-            }
+            screens::open_context(x, y);
             self.redraw = true;
         }
     }
@@ -892,7 +913,49 @@ impl Interaction {
                 }
                 return;
             }
+            if self.scene_renaming {
+                match key {
+                    Key::Char(ch) => out.push_back(UiEvent::SceneRenameChar(ch)),
+                    Key::Backspace => out.push_back(UiEvent::SceneRenameBackspace),
+                    Key::Enter | Key::Escape => out.push_back(UiEvent::SceneRenameCommit),
+                    _ => {}
+                }
+                self.redraw = true;
+                return;
+            }
+            if self.palette_open {
+                match key {
+                    Key::Char(ch) => out.push_back(UiEvent::PaletteChar(ch)),
+                    Key::Digit1 => out.push_back(UiEvent::PaletteChar('1')),
+                    Key::Digit2 => out.push_back(UiEvent::PaletteChar('2')),
+                    Key::Backspace => out.push_back(UiEvent::PaletteBackspace),
+                    Key::Escape | Key::Tab => out.push_back(UiEvent::TogglePalette),
+                    _ => {}
+                }
+                self.redraw = true;
+                return;
+            }
+            if self.inspector_text_focus {
+                match key {
+                    Key::Char(ch) => out.push_back(UiEvent::InspectorChar(ch)),
+                    Key::Backspace => out.push_back(UiEvent::InspectorBackspace),
+                    Key::Escape => out.push_back(UiEvent::BlurInspector),
+                    _ => {}
+                }
+                self.redraw = true;
+                return;
+            }
             if mods.ctrl {
+                if matches!(key, Key::Char('f' | 'F')) {
+                    out.push_back(UiEvent::TogglePalette);
+                    self.redraw = true;
+                    return;
+                }
+                if matches!(key, Key::Char('g' | 'G')) {
+                    out.push_back(UiEvent::GroupSelectedNodes);
+                    self.redraw = true;
+                    return;
+                }
                 let action = match key {
                     Key::Char('z' | 'Z') => Some(if mods.shift { 67 } else { 66 }),
                     Key::Char('y' | 'Y') => Some(67),
@@ -917,7 +980,7 @@ impl Interaction {
                 Key::F4 => Some(22),
                 Key::F5 => Some(3),
                 Key::F6 => Some(1),
-                Key::Tab => Some(31),
+                Key::Tab => None,
                 Key::Char('+') => Some(25),
                 Key::Char('-') => Some(26),
                 Key::Char('h') => Some(27),
@@ -926,6 +989,18 @@ impl Interaction {
                 Key::Delete => Some(82),
                 _ => None,
             };
+            if key == Key::Tab {
+                out.push_back(UiEvent::TogglePalette);
+                self.redraw = true;
+                return;
+            }
+            if key == Key::Escape
+                && (screens::settings_open() || screens::error_log_open() || screens::context_open())
+            {
+                screens::close_overlays();
+                self.redraw = true;
+                return;
+            }
             if let Some(action) = action {
                 if action == 21 {
                     self.design_stream_keys_editing = true;
@@ -1380,12 +1455,12 @@ mod tests {
                 delta: -1,
             })
         );
-        let (x, y) = center(UiHit::GainUp(AudioChannel::System));
+        let (x, y) = center(UiHit::GainUp(AudioChannel::Master));
         interaction.pointer_down(&hitmap, x, y, &mut events);
         assert_eq!(
             events.pop_front(),
             Some(UiEvent::ChannelGainDelta {
-                channel: AudioChannel::System,
+                channel: AudioChannel::Master,
                 delta: 1,
             })
         );

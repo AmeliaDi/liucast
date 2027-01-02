@@ -45,6 +45,37 @@ pub(super) fn draw_graph_chrome(p: &mut Paint, snapshot: &UiSnapshot, graph: Are
         }),
         false,
     );
+    let mini = Area(graph.right() - 118, graph.bottom() - 78, 108, 68);
+    p.fill(mini, p.theme.panel);
+    p.text(
+        Area(mini.0 + 6, mini.1 + 4, 96, 12),
+        p.theme.muted,
+        "Mapa",
+        font::PX_META,
+        false,
+    );
+    let count = snapshot.graph.nodes.len().max(1) as i32;
+    for (i, node) in snapshot.graph.nodes.iter().enumerate() {
+        let dx = mini.0 + 8 + (node.x.rem_euclid(80));
+        let dy = mini.1 + 20 + (node.y.rem_euclid(40));
+        p.fill(
+            Area(dx.min(mini.right() - 10), dy.min(mini.bottom() - 8), 8, 6),
+            if snapshot.selected_node == Some(node.id) {
+                p.theme.preview
+            } else {
+                p.theme.muted
+            },
+        );
+        let _ = (i, count);
+    }
+    p.hit(
+        mini,
+        UiHit::Viewport {
+            zoom: snapshot.workspace.graph_zoom_percent,
+            x: snapshot.workspace.graph_pan_x.saturating_add(40),
+            y: snapshot.workspace.graph_pan_y,
+        },
+    );
 }
 
 pub(super) fn draw_search(p: &mut Paint, snapshot: &UiSnapshot, window: Area, at: (i32, i32)) {

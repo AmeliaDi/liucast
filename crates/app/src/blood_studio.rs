@@ -44,6 +44,37 @@ pub(super) fn apply(
                     .into(),
             )
         }
+        32 => Some(UiEvent::CreateScene),
+        33 => Some(UiEvent::BeginRenameScene(
+            core.controller().profile().active_scene,
+        )),
+        34 => Some(UiEvent::DuplicateScene(
+            core.controller().profile().active_scene,
+        )),
+        39 => Some(UiEvent::TogglePalette),
+        41 => Some(UiEvent::ToggleMute(AudioChannel::System)),
+        42 => Some(UiEvent::ChannelGainDelta {
+            channel: AudioChannel::System,
+            delta: -1,
+        }),
+        43 => Some(UiEvent::ChannelGainDelta {
+            channel: AudioChannel::System,
+            delta: 1,
+        }),
+        44 => Some(UiEvent::ToggleSolo(AudioChannel::Mic)),
+        45 => Some(UiEvent::ToggleSolo(AudioChannel::System)),
+        46 => Some(UiEvent::ToggleSolo(AudioChannel::Master)),
+        69 => Some(UiEvent::ToggleNodeMute(
+            snapshot
+                .selected_node
+                .ok_or("selecciona un nodo para silenciar")?,
+        )),
+        87 => Some(UiEvent::DisconnectNode(
+            snapshot
+                .selected_node
+                .ok_or("selecciona un nodo para desconectar")?,
+        )),
+        95 => Some(UiEvent::ApplyGraphPreset),
         10..=15 => Some(UiEvent::SelectNode(
             snapshot
                 .graph
@@ -336,6 +367,17 @@ mod tests {
         let mut restored = UiCore::default();
         restored.load_layout(&text).unwrap();
         assert_eq!(initial_state(&restored)[0], 300);
+        apply(
+            &mut core,
+            &mut recording,
+            &path,
+            &mut state,
+            32,
+            [0, 0],
+            [1280, 720],
+        )
+        .unwrap();
+        assert!(core.controller().profile().scenes.len() >= 2);
         apply(
             &mut core,
             &mut recording,

@@ -95,9 +95,11 @@ pub(super) fn draw_inspector(
         false,
     );
     let row_height = 28;
-    for (index, &control) in inspector.rows.iter().enumerate() {
+    let max_rows = ((panel.bottom() - 56 - (y + 58)) / row_height).max(1) as usize;
+    let start = 0usize;
+    for (index, &control) in inspector.rows.iter().skip(start).take(max_rows).enumerate() {
         let row_y = y + 58 + index as i32 * row_height;
-        if row_y + row_height > panel.bottom() - 30 {
+        if row_y + row_height > panel.bottom() - 56 {
             break;
         }
         draw_inspector_row(
@@ -147,7 +149,7 @@ fn draw_mix_strip(p: &mut Paint, panel: Area) {
     p.button(
         Area(panel.0 + 168, mix_y, 20, 20),
         "+",
-        Some(UiHit::GainUp(AudioChannel::System)),
+        Some(UiHit::GainUp(AudioChannel::Master)),
         false,
     );
 }
@@ -183,8 +185,10 @@ fn draw_inspector_row(
         InspectorControlKind::Step => {
             let track = Area(x + w / 2, y + 10, w / 2 - 52, 6);
             p.fill(track, p.theme.border);
+            let current = chrome::step_value(&inspector.params, control).unsigned_abs() as i32;
+            let span = current.clamp(0, 100);
             p.fill(
-                Area(track.0, track.1, track.2 / 2, track.3),
+                Area(track.0, track.1, (track.2 * span / 100).max(0), track.3),
                 p.theme.preview,
             );
             p.button(
