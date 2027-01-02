@@ -58,7 +58,7 @@ impl Paint {
     pub(super) fn text(&mut self, area: Area, color: u32, text: &str, px: i32, mono: bool) {
         if area.0 < self.clip.right() && area.1 < self.clip.bottom() && area.bottom() >= self.clip.1
         {
-            super::draw_text_ex(
+            font::draw_text(
                 &mut self.out.pixels,
                 self.size.0,
                 self.size.1,
@@ -92,7 +92,11 @@ impl Paint {
         } else {
             self.theme.card
         };
-        self.round(area, self.theme.radius_control, fill);
+        self.round(
+            area,
+            font::scale::to_physical(self.theme.radius_control),
+            fill,
+        );
         outline(self, area, self.theme.border);
         let label = fit_label(text, (area.2 - 12).max(8), font::PX_CTRL);
         let label_w = font::text_width(&label, font::PX_CTRL, false);
@@ -125,23 +129,17 @@ impl Paint {
         if width == 0 || height == 0 || width as usize * height as usize != pixels.len() {
             return;
         }
-        for row in y..y + h {
-            let src_y = if area.3 == height as i32 {
-                (row - area.1) as usize
-            } else {
-                ((row - area.1) as usize * height as usize) / area.3 as usize
-            };
-            let src = src_y * width as usize;
-            let dst = row as usize * self.size.0;
-            for col in x..x + w {
-                let src_x = if area.2 == width as i32 {
-                    (col - area.0) as usize
-                } else {
-                    ((col - area.0) as usize * width as usize) / area.2 as usize
-                };
-                self.out.pixels[dst + col as usize] = pixels[src + src_x];
-            }
-        }
+        font::preview::blit_preview_physical(
+            &mut self.out.pixels,
+            self.size.0,
+            self.size.1,
+            font::preview::DestRect { x, y, w, h },
+            width,
+            height,
+            pixels,
+            font::preview::PreviewFit::Fit,
+            0x0011_1111,
+        );
     }
 }
 

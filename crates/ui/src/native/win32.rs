@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::ffi::{c_int, c_uint, c_void};
 use std::os::windows::ffi::OsStrExt;
 
+use super::font::scale;
 use super::interaction::{Interaction, Key, Modifiers};
 use super::{
     try_render_ui_sized, HitMap, MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH, WIDE_HEIGHT,
@@ -132,7 +133,21 @@ unsafe extern "system" {
     fn SetCapture(window: Hwnd) -> Hwnd;
     fn ReleaseCapture() -> c_int;
     fn GetKeyState(virtual_key: c_int) -> i16;
+    fn GetDpiForWindow(window: Hwnd) -> Uint;
+    fn GetDpiForSystem() -> Uint;
+    fn SetProcessDpiAwarenessContext(value: isize) -> c_int;
+    fn SetWindowPos(
+        window: Hwnd,
+        insert_after: Hwnd,
+        x: c_int,
+        y: c_int,
+        cx: c_int,
+        cy: c_int,
+        flags: Uint,
+    ) -> c_int;
 }
+
+const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 
 #[link(name = "gdi32")]
 unsafe extern "system" {
@@ -333,6 +348,10 @@ impl Win32Backend {
         // SAFETY: all strings are NUL-terminated UTF-16 and structures use the
         // documented Win32 ABI on both x86_64 and aarch64.
         unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let dpi = GetDpiForSystem();
+            let scale_percent = scale::from_environment().unwrap_or_else(|| scale::from_dpi(dpi));
+            scale::set_percent(scale_percent);
             let instance = GetModuleHandleW(std::ptr::null());
             if instance.is_null() {
                 liucast_log::warn!("ui::win32", "GetModuleHandleW returned null");
@@ -372,8 +391,8 @@ impl Win32Backend {
                 0x00cf_0000,
                 i32::MIN,
                 i32::MIN,
-                WIDE_WIDTH as c_int,
-                WIDE_HEIGHT as c_int,
+                scale::to_physical(WIDE_WIDTH as i32),
+                scale::to_physical(WIDE_HEIGHT as i32),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 instance,
@@ -383,6 +402,22 @@ impl Win32Backend {
                 liucast_log::error!("ui::win32", "CreateWindowExW returned null");
                 return Err(UiError::Unsupported("Win32 window creation failed"));
             }
+            let dpi = GetDpiForWindow(backend.window);
+            if dpi > 0 {
+                scale::set_percent(scale::from_environment().unwrap_or_else(|| scale::from_dpi(dpi)));
+            }
+            let (phys_w, phys_h) = scale::physical_size(WIDE_WIDTH, WIDE_HEIGHT);
+            backend.width = phys_w.clamp(MIN_WIDTH, MAX_WIDTH);
+            backend.height = phys_h.clamp(MIN_HEIGHT, MAX_HEIGHT);
+            SetWindowPos(
+                backend.window,
+                std::ptr::null_mut(),
+                0,
+                0,
+                backend.width as c_int,
+                backend.height as c_int,
+                0x0002 | 0x0004 | 0x0020,
+            );
             ShowWindow(backend.window, 5);
             UpdateWindow(backend.window);
             liucast_log::info!(
@@ -465,8 +500,10 @@ impl Win32Backend {
                 }
                 RawInput::Resize(width, height) => {
                     if width > 0 && height > 0 {
-                        let new_width = (width as usize).clamp(MIN_WIDTH, MAX_WIDTH);
-                        let new_height = (height as usize).clamp(MIN_HEIGHT, MAX_HEIGHT);
+                        let min_w = scale::to_physical_usize(MIN_WIDTH).max(MIN_WIDTH);
+                        let min_h = scale::to_physical_usize(MIN_HEIGHT).max(MIN_HEIGHT);
+                        let new_width = (width as usize).clamp(min_w, MAX_WIDTH);
+                        let new_height = (height as usize).clamp(min_h, MAX_HEIGHT);
                         if (new_width, new_height) != (self.width, self.height) {
                             self.width = new_width;
                             self.height = new_height;
