@@ -51,7 +51,7 @@ const TARGETS: [PackageTarget; 4] = [
         architecture: "",
         depends: None,
         magic: b"MZ",
-        blood_skip: true,
+        blood_skip: false,
     },
     PackageTarget {
         artifact_suffix: "windows_arm64.exe",
@@ -61,7 +61,7 @@ const TARGETS: [PackageTarget; 4] = [
         architecture: "",
         depends: None,
         magic: b"MZ",
-        blood_skip: true,
+        blood_skip: false,
     },
 ];
 

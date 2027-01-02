@@ -179,8 +179,19 @@ fn matrix(allow_missing: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn blood_target_supported(target: &str) -> bool {
+    matches!(
+        target,
+        "x86_64-unknown-linux-gnu"
+            | "aarch64-unknown-linux-gnu"
+            | "aarch64-unknown-linux-musl"
+            | "x86_64-pc-windows-msvc"
+            | "aarch64-pc-windows-msvc"
+    )
+}
+
 fn blood_build_environment<'a>(target: &str, host: &str) -> Vec<(&'a str, &'a str)> {
-    if target == host {
+    if target == host || blood_target_supported(target) {
         Vec::new()
     } else {
         vec![("LIOCAST_BLOOD_SKIP_BUILD", "1")]
@@ -307,11 +318,19 @@ mod tests {
     }
 
     #[test]
-    fn cross_targets_use_the_single_blood_skip_flag() {
+    fn supported_cross_targets_build_the_real_blood_runtime() {
+        let host = rustc_host().unwrap();
         for target in TARGETS {
-            if *target != rustc_host().unwrap() {
+            if *target == host {
+                assert!(blood_build_environment(target, &host).is_empty());
+            } else if blood_target_supported(target) {
+                assert!(
+                    blood_build_environment(target, &host).is_empty(),
+                    "{target} should compile the real Blood runtime"
+                );
+            } else {
                 assert_eq!(
-                    blood_build_environment(target, &rustc_host().unwrap()),
+                    blood_build_environment(target, &host),
                     vec![("LIOCAST_BLOOD_SKIP_BUILD", "1")]
                 );
             }
