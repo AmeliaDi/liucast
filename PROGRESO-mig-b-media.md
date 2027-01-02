@@ -129,14 +129,34 @@ setup de encode y packetización de producción no se tocaron.
 
 ## Bugs
 
-Ningún bug de producción se corrigió. Los commits de tests y de migración
-quedan separados. No hubo commit de bugfix.
+`ChromaKeyConfig::parse_hex_color` medía `str::len()` en bytes y cortaba
+`[0..2]`, `[2..4]`, `[4..6]`. Entradas UTF-8 de 6 bytes (`€€`, `a©aaa`)
+caían a mitad de carácter y panicaban. `#€€aa` ya devolvía `None` por
+longitud 8, pero el test de QA también exige que no panique.
+
+Arreglo: `trimmed.get(0..2)` / `get(2..4)` / `get(4..6)`. Un corte fuera
+de frontera UTF-8 devuelve `None`. El CLI `--chroma-key` (crate `app`, no
+editado) convierte `None` en error de uso.
+
+**Probado**
+
+- `cargo test --locked -p liucast-video --offline`: 94 unitarios +
+  `parse_hex_color_rejects_utf8_without_panicking`. El test existente
+  `hex_color_parsing_round_trips` sigue igual.
+- `liucast record-live --video-source synthetic --audio-capture synthetic
+  --duration-ms 200 --chroma-key` con `€€`, `a©aaa` y `#€€aa`: sale 1,
+  mensaje `--chroma-key must be green, blue or #RRGGBB`. Ya no sale 101.
+
+El commit de bugfix queda separado de los de migración.
 
 ## Archivos editados
 
 - `crates/container/src/lib.rs`
 - `crates/container/src/flv.rs` (solo tests)
 - `crates/stream/src/lib.rs` (solo tests)
+- `crates/video/src/key.rs` (solo `parse_hex_color`; el snapshot luma-key
+  sucio se conservó sin commitear)
+- `crates/video/tests/parse_hex_color_utf8.rs` (test de QA)
 - `blood/engine/flv.blood` (nuevo)
 - `blood/engine/scale.blood` (nuevo)
 - `blood/engine/stream.blood` (nuevo)
@@ -152,3 +172,5 @@ No se editó `PROGRESO.md`, UI, `crates/blood`, `Cargo.toml`, probe ni
 
 1. `c36b429` `test(media): freeze FLV headers, ISO BMFF scans, and reconnect backoff`
 2. `2a1140f` `feat(media): scan ISO BMFF boxes through Blood and add engine kernels`
+3. `5b75c2e` `docs(media): record Migration B commit hashes in the progress log`
+4. bugfix UTF-8 de `parse_hex_color` (commit separado de la migración)

@@ -89,9 +89,9 @@ impl ChromaKeyConfig {
         if trimmed.len() != 6 {
             return None;
         }
-        let red = u8::from_str_radix(&trimmed[0..2], 16).ok()?;
-        let green = u8::from_str_radix(&trimmed[2..4], 16).ok()?;
-        let blue = u8::from_str_radix(&trimmed[4..6], 16).ok()?;
+        let red = u8::from_str_radix(trimmed.get(0..2)?, 16).ok()?;
+        let green = u8::from_str_radix(trimmed.get(2..4)?, 16).ok()?;
+        let blue = u8::from_str_radix(trimmed.get(4..6)?, 16).ok()?;
         Some([red, green, blue])
     }
 
