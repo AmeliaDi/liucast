@@ -1172,7 +1172,13 @@ impl Interaction {
                 self.redraw = true;
                 return;
             }
+            if key == Key::Escape && screens::first_use_open() {
+                screens::skip_first_use();
+            }
             if let Some(action) = action {
+                if action == 23 {
+                    screens::handle_design_action(23);
+                }
                 if action == 21 {
                     self.design_stream_keys_editing = true;
                 }

@@ -5,7 +5,7 @@ use super::*;
 pub(crate) mod screens;
 
 pub fn initial_state() -> [u32; 8] {
-    [220, 250, 210, 0, 4, 100, 0, 0]
+    [292, 260, 210, 0, 0, 100, 0, 1]
 }
 
 pub fn transition(
@@ -510,6 +510,9 @@ fn render_commands(
                     })
                     .collect::<Result<String, UiError>>()?;
                 let px = if (12..=20).contains(&h) { h as i32 } else { 14 };
+                // FreeType glyphs are `px + 4` tall so Spanish descenders such as
+                // the `g` in "Elige" stay inside the clip instead of looking cut.
+                let max_y = (y as i32 + px + 6).min(height as i32);
                 draw_text_ex(
                     &mut pixels,
                     width,
@@ -521,7 +524,7 @@ fn render_commands(
                     color,
                     &text,
                     (x + w) as i32,
-                    (y + h.max(px as u32) + 2) as i32,
+                    max_y,
                 );
                 cursor += length as usize;
             }
@@ -540,6 +543,25 @@ mod tests {
 
     fn transition(state: [u32; 8], action: u32, x: u32, y: u32) -> Result<[u32; 8], UiError> {
         super::transition(state, action, x, y, [1280, 720])
+    }
+
+    #[test]
+    fn blood_design_starts_dark_without_blocking_modal() {
+        let state = initial_state();
+        assert_eq!(state[4], 0, "studio must open without the first-use modal");
+        assert_eq!(state[7] & 1, 1, "studio must open in the dark theme");
+        let ui = render(state, 1280, 720).unwrap();
+        assert_eq!(ui.pixels[0], 0x001a_1b1e);
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
+            .any(|region| region.hit == UiHit::Design(32)));
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
+            .any(|region| region.hit == UiHit::Design(1)));
     }
 
     #[test]
@@ -689,7 +711,7 @@ mod tests {
     #[test]
     fn design_modals_block_background_and_resize_uses_current_window() {
         let base = transition(initial_state(), 24, 0, 0).unwrap();
-        for action in [20, 21, 22, 23, 31, 3] {
+        for action in [20, 21, 22, 31, 3] {
             let modal = transition(base, action, 0, 0).unwrap();
             let rendered = render(modal, 1280, 720).unwrap();
             assert!(rendered.hitmap.regions.iter().all(|region| {
@@ -754,6 +776,12 @@ mod tests {
                 cursor += length;
             }
             for title in ["Escenas", "Fuentes", "Nodos", "Inspector", "Mezclador"] {
+                assert!(
+                    labels.iter().any(|(text, _, _)| text == title),
+                    "missing {title}"
+                );
+            }
+            for title in ["Nueva", "Elige un nodo", "Anadir fuente"] {
                 assert!(
                     labels.iter().any(|(text, _, _)| text == title),
                     "missing {title}"

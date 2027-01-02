@@ -1,6 +1,6 @@
 # LiuCast: diagnóstico y avance del estudio
 
-Fecha de corte: 2027-01-01. Estado: **higiene UI en `ui-integracion`; la UI no está aprobada**.
+Fecha de corte: 2027-01-01. Estado: **regresiones visuales del rebuild corregidas en `ui-integracion`; la UI no está aprobada**.
 
 ## Estado actual y siguientes pasos
 
@@ -10,8 +10,10 @@ Fecha de corte: 2027-01-01. Estado: **higiene UI en `ui-integracion`; la UI no e
   no se tocó. La aprobación visual sigue pendiente.
 - **Integración UI.** Rama `ui-integracion` en
   `/home/marcy/Desktop/liucast test/wt-ui-integracion`. `liucast ui`
-  abre una ventana Wayland 1280×720. Studio Lite queda en
-  `--studio-lite`. No se analizaron capturas.
+  arranca en tema oscuro, sin modal de primer uso. Studio Lite queda
+  en `--studio-lite`. No se analizaron capturas.
+- **Integración Blood.** Rama `integracion-blood` en
+  `/home/marcy/Desktop/liucast test/wt-integracion-blood`.
 - **Integración Blood.** Rama `integracion-blood` en
   `/home/marcy/Desktop/liucast test/wt-integracion-blood`.
 - [Motor DAG](docs/phase1-dag-obs.md): planificación hasta ABI v43, kernels
@@ -31,6 +33,31 @@ Fecha de corte: 2027-01-01. Estado: **higiene UI en `ui-integracion`; la UI no e
   deshabilitado. Sin dependencias C nuevas.
 
 Las secciones numeradas conservan el historial, no el estado vigente.
+
+## 32. Tema oscuro, primer uso opcional y etiquetas completas
+
+2027-01-01. Worktree `/home/marcy/Desktop/liucast test/wt-ui-integracion`.
+Blood 0.0.30. Sin push, sin `.ok`, sin secretos, sin emisión real, sin
+analizar capturas y sin tocar el checkout sucio del usuario.
+
+El estudio casual arranca en oscuro (`state[7]` bit 0) y sin modal
+bloqueante. Ayuda/F1 abre una banda de primer uso en la barra de
+estado, con Siguiente y Saltar. Las etiquetas Nueva, Duplicar,
+Renombrar, Elige un nodo, SALIDA y Silencio caben a 1280×720; el
+recorte vertical ya no corta el descendente de la `g`.
+
+`cargo test --workspace` PASS. `liucast ui` se relanzó en X11
+(`backend=X11`) a 1280×720. Captura guardada sin abrirla:
+
+| Archivo | Bytes |
+|---|---|
+| `docs/capturas/fix-oscuro-x11-1280x720.bmp` | 2.764.854 |
+
+**probado:** `cargo test --workspace`, ventana X11 1280×720, BMP
+guardado.
+**sin probar:** arrastre real, Win32, ARM64 runtime, aspecto de la
+captura, Wayland en esta pasada.
+**pendiente:** revisión humana. No se declara la UI aprobada.
 
 ## 31. Recaptura tras higiene de bloqueos UI
 

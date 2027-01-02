@@ -1,6 +1,6 @@
 //! Casual studio design tokens.
 //!
-//! Flat sRGB fills, one accent family, no glow. Light is the default.
+//! Flat sRGB fills, one accent family, no glow. Dark is the default.
 //! Blood `liucast_tokens` owns the same numbers; this module is the Rust
 //! runtime until the coordinator wires a Blood ABI for the new palette.
 

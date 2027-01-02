@@ -44,6 +44,7 @@ struct ScreenState {
     fuente_scroll: usize,
     theme_token_scroll: usize,
     first_use_step: u8,
+    first_use_open: bool,
     errors: Vec<String>,
     last_status: String,
     selected_node: Option<u64>,
@@ -65,6 +66,7 @@ impl Default for ScreenState {
             fuente_scroll: 0,
             theme_token_scroll: 0,
             first_use_step: 1,
+            first_use_open: false,
             errors: Vec::new(),
             last_status: String::new(),
             selected_node: None,
@@ -125,6 +127,7 @@ pub(crate) fn close_overlays() {
         state.settings_open = false;
         state.error_log_open = false;
         state.context_menu = None;
+        state.first_use_open = false;
     });
     chrome::close_theme_editor();
 }
@@ -202,7 +205,21 @@ fn scroll_theme_tokens(delta: i32) {
 pub(crate) fn advance_first_use() {
     with_state(|state| {
         state.first_use_step = (state.first_use_step + 1).min(5);
+        if state.first_use_step >= 5 {
+            state.first_use_open = false;
+        }
     });
+}
+
+pub(crate) fn skip_first_use() {
+    with_state(|state| {
+        state.first_use_step = 5;
+        state.first_use_open = false;
+    });
+}
+
+pub(crate) fn first_use_open() -> bool {
+    with_state(|state| state.first_use_open)
 }
 
 pub(crate) fn note_status(status: &str) {
@@ -230,6 +247,15 @@ pub(crate) fn note_status(status: &str) {
 
 pub(crate) fn handle_design_action(action: u32) -> bool {
     match action {
+        23 => {
+            with_state(|state| {
+                state.first_use_open = true;
+                if state.first_use_step >= 5 {
+                    state.first_use_step = 1;
+                }
+            });
+            true
+        }
         24 => {
             close_overlays();
             false
@@ -278,6 +304,10 @@ pub(crate) fn handle_design_action(action: u32) -> bool {
         }
         282 => {
             advance_first_use();
+            true
+        }
+        291 => {
+            skip_first_use();
             true
         }
         283 => {
@@ -341,7 +371,7 @@ fn label(
         color,
         text,
         x + w,
-        y + 16,
+        y + 20,
     );
 }
 
@@ -468,9 +498,6 @@ pub(crate) fn overlay_live(
     ui.hitmap.nodal = false;
 
     if state[4] != 0 {
-        if state[4] == 4 {
-            draw_first_use(ui, snapshot, width, height, state[7] & 1 != 0);
-        }
         return;
     }
 
@@ -1054,7 +1081,7 @@ fn draw_inspector_rows(
             height,
             rx + 16,
             y + 6,
-            panel_w / 2 - 8,
+            (panel_w / 2 - 4).max(88),
             muted,
             control.label_es(),
         );
@@ -1165,9 +1192,9 @@ fn draw_mixer_extras(
         ui,
         width,
         height,
-        180,
+        204,
         bottom + 32,
-        72,
+        84,
         28,
         card,
         ink,
@@ -1182,7 +1209,7 @@ fn draw_mixer_extras(
         ui,
         width,
         height,
-        256,
+        292,
         bottom + 32,
         28,
         28,
@@ -1195,7 +1222,7 @@ fn draw_mixer_extras(
         ui,
         width,
         height,
-        288,
+        320,
         bottom + 32,
         28,
         28,
@@ -1205,9 +1232,9 @@ fn draw_mixer_extras(
         Some(UiHit::GainUp(AudioChannel::System)),
     );
     let meter = (snapshot.system_level.clamp(0.0, 1.0) * 130.0) as i32;
-    fill(ui, width, height, 170, bottom + 64, 130, 8, 0x00e7_dfd2);
+    fill(ui, width, height, 204, bottom + 64, 130, 8, 0x00e7_dfd2);
     if !snapshot.system_muted {
-        fill(ui, width, height, 170, bottom + 64, meter.max(0), 8, accent);
+        fill(ui, width, height, 204, bottom + 64, meter.max(0), 8, accent);
     }
     button(
         ui,
@@ -1226,7 +1253,7 @@ fn draw_mixer_extras(
         ui,
         width,
         height,
-        170,
+        204,
         bottom + 4,
         28,
         24,
@@ -1239,7 +1266,7 @@ fn draw_mixer_extras(
         ui,
         width,
         height,
-        320,
+        348,
         bottom + 4,
         28,
         24,
@@ -1308,7 +1335,7 @@ fn draw_search(
         return;
     }
     let (_bg, raised, card, ink, muted, accent, _program) = tokens(dark);
-    let w = 360;
+    let w = 440;
     let h = 320;
     let x = (width as i32 - w) / 2;
     let y = (height as i32 - h) / 2;
@@ -1345,9 +1372,9 @@ fn draw_search(
             ui,
             width,
             height,
-            x + 16 + i as i32 * 84,
+            x + 16 + i as i32 * 96,
             y + 60,
-            80,
+            92,
             28,
             if snapshot.palette_category == category {
                 accent
@@ -2221,42 +2248,6 @@ fn draw_context(
     let _ = program;
 }
 
-fn draw_first_use(
-    ui: &mut RenderedUi,
-    snapshot: &UiSnapshot,
-    width: usize,
-    height: usize,
-    dark: bool,
-) {
-    let (_bg, raised, card, ink, muted, accent, _program) = tokens(dark);
-    let step = with_state(|s| s.first_use_step);
-    let px = width as i32 / 2 - 250;
-    let py = height as i32 / 2 - 40;
-    fill(ui, width, height, px, py + 150, 500, 80, raised);
-    let copy = match step {
-        1 => "Paso 1: anade una fuente con Anadir o Buscar.",
-        2 => "Paso 2: mira PREVIEW. Si no hay senal, revisa captura.",
-        3 => "Paso 3: cuando PREVIEW este bien, pulsa Cortar.",
-        4 => "Paso 4: pulsa Grabar solo si PROGRAMA tiene captura.",
-        _ => "Listo. Puedes abrir Ajustes cuando lo necesites.",
-    };
-    label(ui, width, height, px + 16, py + 158, 468, ink, copy);
-    button(
-        ui,
-        width,
-        height,
-        px + 16,
-        py + 186,
-        140,
-        32,
-        accent,
-        0x00ff_ffff,
-        "Siguiente",
-        Some(UiHit::Design(282)),
-    );
-    let _ = (snapshot, card, muted);
-}
-
 fn draw_first_use_banner(
     ui: &mut RenderedUi,
     snapshot: &UiSnapshot,
@@ -2264,37 +2255,58 @@ fn draw_first_use_banner(
     height: usize,
     dark: bool,
 ) {
-    let step = with_state(|s| s.first_use_step);
-    if step >= 5 || snapshot.graph.nodes.len() > 4 {
+    if !with_state(|s| s.first_use_open) {
         return;
     }
-    let (_bg, raised, _card, ink, _muted, accent, _program) = tokens(dark);
-    fill(
-        ui,
-        width,
-        height,
-        200,
-        height as i32 - 132,
-        width as i32 - 520,
-        20,
-        raised,
-    );
+    let step = with_state(|s| s.first_use_step);
+    if step >= 5 {
+        return;
+    }
+    let (_bg, raised, card, ink, _muted, accent, _program) = tokens(dark);
+    let y = height as i32 - 26;
+    fill(ui, width, height, 448, y, 430, 22, raised);
     label(
         ui,
         width,
         height,
-        208,
-        height as i32 - 130,
-        width as i32 - 540,
+        456,
+        y + 3,
+        250,
         ink,
         match step {
             1 => "Primer uso: anade una fuente.",
             2 => "Primer uso: revisa PREVIEW.",
             3 => "Primer uso: pulsa Cortar.",
-            _ => "Primer uso: pulsa Grabar si hay captura.",
+            _ => "Primer uso: pulsa Grabar.",
         },
     );
-    let _ = accent;
+    button(
+        ui,
+        width,
+        height,
+        712,
+        y,
+        80,
+        22,
+        accent,
+        0x00ff_ffff,
+        "Siguiente",
+        Some(UiHit::Design(282)),
+    );
+    button(
+        ui,
+        width,
+        height,
+        796,
+        y,
+        72,
+        22,
+        card,
+        ink,
+        "Saltar",
+        Some(UiHit::Design(291)),
+    );
+    let _ = snapshot;
 }
 
 pub(crate) fn blit_actual(

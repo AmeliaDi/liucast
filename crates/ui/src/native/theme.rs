@@ -3,7 +3,7 @@
 //! Colors, radii and spacing live here so the renderer never hardcodes a
 //! palette. Built-in themes map onto the section 3 design tokens. User themes
 //! load from `~/.config/liucast/themes/*.lct` as JSON or CSS-like `key: value`
-//! parsed here. Missing or invalid fields fall back to Casual Light.
+//! parsed here. Missing or invalid fields fall back to Casual Dark.
 //!
 //! Tokens and components live in sibling native modules declared by the
 //! coordinator.
@@ -154,7 +154,7 @@ impl ThemeTokens {
     }
 
     fn fallback() -> Self {
-        Self::casual_light()
+        Self::casual_dark()
     }
 
     fn to_json(&self) -> JsonValue {
@@ -251,7 +251,7 @@ impl Default for Registry {
     fn default() -> Self {
         Self {
             themes: ThemeTokens::builtins().into(),
-            active: 0,
+            active: 1,
             warning: None,
             menu_open: false,
             scanned: None,
@@ -264,7 +264,7 @@ impl Default for Registry {
 #[cfg(not(test))]
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     themes: Vec::new(),
-    active: 0,
+    active: 1,
     warning: None,
     menu_open: false,
     scanned: None,
@@ -277,7 +277,7 @@ thread_local! {
     static REGISTRY: RefCell<Registry> = const {
         RefCell::new(Registry {
             themes: Vec::new(),
-            active: 0,
+            active: 1,
             warning: None,
             menu_open: false,
             scanned: None,
@@ -302,7 +302,7 @@ fn with_registry<T>(f: impl FnOnce(&mut Registry) -> T) -> T {
 fn ensure(registry: &mut Registry) {
     if !registry.loaded || registry.themes.is_empty() {
         registry.themes = ThemeTokens::builtins().into();
-        registry.active = 0;
+        registry.active = 1;
         registry.loaded = true;
         reload_locked(registry);
         restore_selection(registry);
@@ -330,7 +330,7 @@ pub(crate) fn active() -> ThemeTokens {
             .themes
             .get(registry.active)
             .cloned()
-            .unwrap_or_else(ThemeTokens::casual_light)
+            .unwrap_or_else(ThemeTokens::casual_dark)
     })
 }
 
@@ -580,6 +580,9 @@ fn load_json_theme(path: &Path, text: &str) -> Result<(ThemeTokens, Option<Strin
         };
     }
     apply_json_colors(&value, &mut theme, &mut notes);
+    if value.get("dark").is_none() {
+        theme.design.dark = background_is_dark(theme.design.bg);
+    }
     theme.radius_panel = int_field(
         &value,
         "radius_panel",
@@ -651,6 +654,7 @@ fn load_css_theme(path: &Path, text: &str) -> Result<(ThemeTokens, Option<String
     let mut theme = ThemeTokens::fallback();
     let mut notes = Vec::new();
     let mut saw_token = false;
+    let mut saw_dark = false;
     for (line_no, raw) in text.lines().enumerate() {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') && !trimmed.contains(':') {
@@ -670,6 +674,7 @@ fn load_css_theme(path: &Path, text: &str) -> Result<(ThemeTokens, Option<String
             "id" => theme.id = value.to_string(),
             "name" => theme.name = value.to_string(),
             "dark" => {
+                saw_dark = true;
                 theme.design = if value == "1" || value.eq_ignore_ascii_case("true") {
                     DesignTokens::dark()
                 } else {
@@ -691,18 +696,21 @@ fn load_css_theme(path: &Path, text: &str) -> Result<(ThemeTokens, Option<String
             }
         }
     }
-    if theme.id.is_empty() || theme.id == "casual-light" && path.file_stem().is_some() {
+    if theme.id.is_empty() || theme.id == "casual-dark" && path.file_stem().is_some() {
         if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
-            if theme.id == "casual-light" {
+            if theme.id == "casual-dark" {
                 theme.id = stem.to_string();
             }
         }
     }
-    if theme.name.is_empty() || theme.name == "Casual Light" && theme.id != "casual-light" {
+    if theme.name.is_empty() || theme.name == "Casual Dark" && theme.id != "casual-dark" {
         theme.name = theme.id.clone();
     }
     if !saw_token {
         return Err("el tema CSS no declara colores".into());
+    }
+    if !saw_dark {
+        theme.design.dark = background_is_dark(theme.design.bg);
     }
     theme.sync_compat();
     let note = if notes.is_empty() {
@@ -711,6 +719,13 @@ fn load_css_theme(path: &Path, text: &str) -> Result<(ThemeTokens, Option<String
         Some(format!("tema {}: {}", theme.name, notes.join(", ")))
     };
     Ok((theme, note))
+}
+
+fn background_is_dark(bg: u32) -> bool {
+    let r = (bg >> 16) & 255;
+    let g = (bg >> 8) & 255;
+    let b = bg & 255;
+    r * 3 + g * 4 + b < 128 * 8
 }
 
 fn optional_color(value: &JsonValue, key: &str, notes: &mut Vec<String>) -> Option<u32> {
@@ -879,7 +894,7 @@ mod tests {
         assert!(select_id("mine"));
         let theme = active();
         assert_eq!(theme.background, 0x0020_2428);
-        assert_eq!(theme.text, ThemeTokens::casual_light().text);
+        assert_eq!(theme.text, ThemeTokens::casual_dark().text);
         assert!(warning().unwrap().contains("text"));
         fs::write(dir.join("broken.lct"), "{").unwrap();
         reset();
@@ -943,14 +958,14 @@ mod tests {
     }
 
     #[test]
-    fn casual_light_is_the_default_and_maps_compat_fields() {
+    fn casual_dark_is_the_default_and_maps_compat_fields() {
         let dir = temp_dir();
         THEME_DIR.with(|slot| *slot.borrow_mut() = Some(dir.clone()));
         reset();
         let theme = active();
-        assert_eq!(theme.id, "casual-light");
-        assert_eq!(theme.background, 0x00f4_efe6);
-        assert_eq!(theme.text, 0x001c_1915);
+        assert_eq!(theme.id, "casual-dark");
+        assert_eq!(theme.background, 0x001a_1b1e);
+        assert_eq!(theme.text, 0x00f3_ede4);
         assert_eq!(theme.stroke, 2);
         assert_eq!(theme.radius_control, 6);
         assert!(select_id("warm-graphite"));

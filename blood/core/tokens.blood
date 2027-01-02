@@ -1,7 +1,7 @@
 namespace liucast_tokens
 
 // Design-system tokens for the casual studio. Flat sRGB fills, one accent
-// family, no glow. Light is the default. Dark is selected with dark != 0.
+// family, no glow. Dark is the default. Light is selected with dark == 0.
 // Hover mixes 8% ink into the fill; active mixes 16%. Focus is a 2 px accent
 // ring outside the control. Overlay alpha is stored apart from RGB.
 

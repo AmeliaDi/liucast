@@ -46,12 +46,12 @@ priv fn panel(mut out: Vec<u32>, x: u32, y: u32, w: u32, h: u32, color: u32, hit
 
 priv fn control(mut out: Vec<u32>, x: u32, y: u32, w: u32, fill: u32, value: str, hit: u32, color: u32) {
     panel(mut out, x, y, w, 36, fill, hit)
-    text(mut out, x + 10, y + 11, w - 20, color, value)
+    text(mut out, x + 8, y + 10, w - 16, color, value)
 }
 
 priv fn modal_control(mut out: Vec<u32>, x: u32, y: u32, w: u32, fill: u32, value: str, hit: u32, color: u32) {
     panel(mut out, x, y, w, 28, fill, hit)
-    text(mut out, x + 10, y + 7, w - 20, color, value)
+    text(mut out, x + 8, y + 6, w - 16, color, value)
 }
 
 priv fn live_text(mut out: Vec<u32>, input: [u32], start: u32, x: u32, y: u32, w: u32, color: u32) {
@@ -62,7 +62,7 @@ priv fn live_text(mut out: Vec<u32>, input: [u32], start: u32, x: u32, y: u32, w
 
 priv fn live_control(mut out: Vec<u32>, input: [u32], start: u32, x: u32, y: u32, w: u32, fill: u32, hit: u32, color: u32) {
     panel(mut out, x, y, w, 36, fill, hit)
-    live_text(mut out, input, start, x + 10, y + 11, w - 20, color)
+    live_text(mut out, input, start, x + 8, y + 10, w - 16, color)
 }
 
 priv fn node_x(gx: u32, gw: u32, index: u32, pan: u32) -> u32 { gx + 14 + (index % 3) * (gw - 28) / 3 + pan / 4 }
@@ -186,7 +186,7 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     state[5] = bound(state[5], 50, 180)
     state[6] = bound(state[6], 0, 400)
     if action >= 10 && action <= 16 { state[3] = action - 9; state[4] = 0 }
-    if action >= 20 && action <= 23 { state[4] = action - 19 }
+    if action >= 20 && action <= 22 { state[4] = action - 19 }
     if action == 24 { state[4] = 0 }
     if action == 25 { state[5] = state[5] + 10 }
     if action == 26 { state[5] = if state[5] > 60 { state[5] - 10 } else { 50 } }
@@ -195,7 +195,7 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     if action == 40 { state[7] = state[7] ^ 1 }
     if action == 39 || action == 53 { state[4] = 0 }
     if action == 50 { state[0] = input[12] }
-    if action == 51 { state[1] = if input[12] < width { width - input[12] } else { 180 } }
+    if action == 51 { state[1] = if input[12] < width { width - input[12] } else { 240 } }
     if action == 52 { state[2] = input[13] }
     if action == 1 || action == 2 || action == 3 || action == 4 || action == 60 || action == 61 || action == 65 { state[4] = 5 }
     if action == 31 { state[4] = 6 }
@@ -203,8 +203,8 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     if action == 221 || action == 222 { state[4] = 8 }
     if action == 29 { state[7] = state[7] & 0xffff03 }
     if action == 30 { state[7] = state[7] | 4 }
-    state[0] = bound(state[0], 180, width / 4)
-    state[1] = bound(state[1], 200, width / 4)
+    state[0] = bound(state[0], 280, width / 4)
+    state[1] = bound(state[1], 240, width / 4)
     state[2] = bound(state[2], 170, height / 3)
     state[5] = bound(state[5], 50, 180)
     state[6] = bound(state[6], 0, 400)
@@ -226,7 +226,7 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     text(mut out, 152, 20, 100, if live_now { 0xffffff } else { ink(dark) }, if live_now { "EN VIVO" } else { "EN ESPERA" })
     control(mut out, width - 640, 10, 88, card(dark), "Buscar", 39, ink(dark))
     control(mut out, width - 544, 10, 88, card(dark), "Ajustes", 53, ink(dark))
-    control(mut out, width - 448, 10, 108, card(dark), if dark != 0 { "Tema claro" } else { "Tema oscuro" }, 40, ink(dark))
+    control(mut out, width - 456, 10, 120, card(dark), if dark != 0 { "Tema claro" } else { "Tema oscuro" }, 40, ink(dark))
     control(mut out, width - 332, 10, 100, card(dark), "Entrar", 20, ink(dark))
     control(mut out, width - 224, 10, 100, card(dark), "Claves", 21, ink(dark))
     control(mut out, width - 116, 10, 100, cobalt(), "Ayuda", 23, 0xffffff)
@@ -251,13 +251,13 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     panel(mut out, 8, top, state[0] - 16, bottom - top - 8, panel_fill(dark), 0)
     text(mut out, 20, top + 12, state[0] - 36, cobalt(), "Escenas")
     if live {
-        control(mut out, 16, top + 36, 56, cobalt(), "Nueva", 32, 0xffffff)
-        control(mut out, 76, top + 36, 64, card(dark), "Duplicar", 34, ink(dark))
-        control(mut out, 144, top + 36, 72, card(dark), "Renombrar", 33, ink(dark))
+        control(mut out, 16, top + 36, 68, cobalt(), "Nueva", 32, 0xffffff)
+        control(mut out, 88, top + 36, 80, card(dark), "Duplicar", 34, ink(dark))
+        control(mut out, 172, top + 36, 100, card(dark), "Renombrar", 33, ink(dark))
         control(mut out, state[0] - 96, top + 6, 36, card(dark), "<", if input[16] & 1024 != 0 { 93 } else { 0 }, ink(dark))
         control(mut out, state[0] - 56, top + 6, 36, card(dark), ">", if input[16] & 512 != 0 { 92 } else { 0 }, ink(dark))
     } else {
-        control(mut out, 16, top + 36, 56, cobalt(), "Nueva", 32, 0xffffff)
+        control(mut out, 16, top + 36, 68, cobalt(), "Nueva", 32, 0xffffff)
     }
     if live {
         for i in 0..input[18] { live_control(mut out, input, labels[i], 16, top + 80 + i * 42, state[0] - 32, if input[20] == i + 1 { cobalt() } else { card(dark) }, 29 + i, if input[20] == i + 1 { 0xffffff } else { ink(dark) }) }
@@ -319,8 +319,8 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
         if x + nw < gx + gw && y + nh < bottom - 12 {
             panel(mut out, x, y, nw, nh, if state[3] == i + 1 { cobalt() } else { card(dark) }, i + 10)
             box(mut out, x + 2, y + 2, nw - 4, 8, node_cat(i), 0)
-            if live { live_text(mut out, input, labels[i + 2], x + 8, y + 18, nw - 16, if state[3] == i + 1 { 0xffffff } else { ink(dark) }) }
-            else { text(mut out, x + 8, y + 18, nw - 16, if state[3] == i + 1 { 0xffffff } else { ink(dark) }, if i == 0 { "Pantalla" } else if i == 1 { "Escala" } else if i == 2 { "LUT" } else if i == 3 { "Texto" } else if i == 4 { "Mezcla" } else { "Salida" }) }
+            if live { live_text(mut out, input, labels[i + 2], x + 8, y + 18, nw - 12, if state[3] == i + 1 { 0xffffff } else { ink(dark) }) }
+            else { text(mut out, x + 8, y + 18, nw - 12, if state[3] == i + 1 { 0xffffff } else { ink(dark) }, if i == 0 { "Pantalla" } else if i == 1 { "Escala" } else if i == 2 { "LUT" } else if i == 3 { "Texto" } else if i == 4 { "Mezcla" } else { "Salida" }) }
             if live {
                 let sides: u32 = 2
                 let ports: u32 = 8
@@ -357,14 +357,14 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
         box(mut out, 20 + i.to_u32() * 150, bottom + 58, 130, 8, shadow(dark), 0)
     }
     if live {
-        control(mut out, 20, bottom + 32, 72, card(dark), if input[21] != 0 { "Silencio" } else { "Micro" }, 80, ink(dark))
-        control(mut out, 100, bottom + 32, 36, card(dark), "-", 83, ink(dark))
-        control(mut out, 144, bottom + 32, 36, card(dark), "+", 84, ink(dark))
-        control(mut out, 320, bottom + 32, 80, card(dark), if input[22] != 0 { "Silencio" } else { "Master" }, 81, ink(dark))
-        control(mut out, 408, bottom + 32, 36, card(dark), "-", 85, ink(dark))
-        control(mut out, 452, bottom + 32, 36, card(dark), "+", 86, ink(dark))
+        control(mut out, 20, bottom + 32, 88, card(dark), if input[21] != 0 { "Silencio" } else { "Micro" }, 80, ink(dark))
+        control(mut out, 116, bottom + 32, 36, card(dark), "-", 83, ink(dark))
+        control(mut out, 160, bottom + 32, 36, card(dark), "+", 84, ink(dark))
+        control(mut out, 348, bottom + 32, 88, card(dark), if input[22] != 0 { "Silencio" } else { "Master" }, 81, ink(dark))
+        control(mut out, 444, bottom + 32, 36, card(dark), "-", 85, ink(dark))
+        control(mut out, 488, bottom + 32, 36, card(dark), "+", 86, ink(dark))
         box(mut out, 20, bottom + 58, liucast_core.bar_width(input[23], 130), 8, mint(), 0)
-        box(mut out, 320, bottom + 58, liucast_core.bar_width(input[24], 130), 8, cobalt(), 0)
+        box(mut out, 348, bottom + 58, liucast_core.bar_width(input[24], 130), 8, cobalt(), 0)
     } else {
         text(mut out, 20, bottom + 36, 420, muted(dark), "Micro     Sistema     Master")
     }
@@ -504,11 +504,14 @@ test "live_text keeps Spanish accents and sanitizes control bytes" {
     assert out[10] == 63
 }
 
-test "light studio uses cream background and cobalt selection" {
+test "dark studio is the default shell and light remains optional" {
     let input = Vec.filled<u32>(16, 0)
     let output = Vec.filled<u32>(8192, 0)
     input[0] = 2; input[1] = 1280; input[2] = 720
-    input[4] = 220; input[5] = 250; input[6] = 210
+    input[4] = 292; input[5] = 260; input[6] = 210; input[11] = 1
     assert render(input, mut output) == 0
-    assert output[10] == 1 && output[15] == 0xf4efe6
+    assert output[6] == 0 && output[10] == 1 && output[15] == 0x1a1b1e
+    input[11] = 0
+    assert render(input, mut output) == 0
+    assert output[15] == 0xf4efe6
 }
