@@ -222,8 +222,9 @@ impl NodeDrag {
 }
 
 /// Upper bound on the preview bitmap side to keep snapshots cheap to clone.
-pub const PREVIEW_MAX_WIDTH: u32 = 320;
-pub const PREVIEW_MAX_HEIGHT: u32 = 320;
+/// Landscape preview is 640×360 and portrait is 360×640, so both sides fit in 640.
+pub const PREVIEW_MAX_WIDTH: u32 = 640;
+pub const PREVIEW_MAX_HEIGHT: u32 = 640;
 
 /// Legacy view-mode identifiers retained for API compatibility.
 /// `UiCore` always selects `Nodos`; hosts must not offer a mode selector.
