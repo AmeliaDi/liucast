@@ -2770,6 +2770,12 @@ impl Graph {
                     return Err(GraphError::UnknownSubgraph(subgraph));
                 }
             }
+            if node.x < 0 || node.x > GRAPH_MAX_X || node.y < 0 || node.y > GRAPH_MAX_Y {
+                return Err(GraphError::Json(format!(
+                    "coordenada fuera de rango en nodo {}",
+                    node.id
+                )));
+            }
         }
 
         let mut edge_set = BTreeSet::new();
@@ -3346,8 +3352,8 @@ impl Graph {
                     .and_then(JsonValue::as_str)
                     .map(str::to_string)
                     .unwrap_or_else(|| kind.label_es().to_string());
-                let x = value.get("x").and_then(json_i32).unwrap_or(0);
-                let y = value.get("y").and_then(json_i32).unwrap_or(0);
+                let x = json_coord(value.get("x"), GRAPH_MAX_X)?;
+                let y = json_coord(value.get("y"), GRAPH_MAX_Y)?;
                 let subgraph = match value.get("subgraph") {
                     None | Some(JsonValue::Null) => None,
                     Some(other) => Some(
@@ -3892,7 +3898,24 @@ fn json_i32(value: &JsonValue) -> Option<i32> {
     if !number.is_finite() || number.fract() != 0.0 {
         return None;
     }
-    Some(number.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+    if number < f64::from(i32::MIN) || number > f64::from(i32::MAX) {
+        return None;
+    }
+    Some(number as i32)
+}
+
+fn json_coord(value: Option<&JsonValue>, max: i32) -> Result<i32, GraphError> {
+    match value {
+        None => Ok(0),
+        Some(raw) => {
+            let coord = json_i32(raw)
+                .ok_or_else(|| GraphError::Json("coordenada invalida".into()))?;
+            if coord < 0 || coord > max {
+                return Err(GraphError::Json("coordenada fuera de rango".into()));
+            }
+            Ok(coord)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5478,6 +5501,33 @@ mod tests {
             assert!(node.params.is_empty());
         }
         assert_eq!(decoded.to_json().unwrap(), text);
+    }
+
+    #[test]
+    fn from_json_rejects_out_of_range_node_coordinates() {
+        let mut root = parse_json(&Graph::preset_local_mkv_1min().to_json().unwrap()).unwrap();
+        if let JsonValue::Object(fields) = &mut root {
+            if let Some((_, JsonValue::Array(nodes))) =
+                fields.iter_mut().find(|(key, _)| key == "nodes")
+            {
+                if let JsonValue::Object(node) = &mut nodes[0] {
+                    for (key, value) in node.iter_mut() {
+                        if key == "x" {
+                            *value = JsonValue::Number(1e20);
+                        }
+                    }
+                }
+            }
+        }
+        let text = to_json(&root).unwrap();
+        let loaded = Graph::from_json(&text);
+        assert!(
+            loaded.is_err(),
+            "out-of-range coordinates must be rejected, loaded x={:?}",
+            loaded
+                .ok()
+                .and_then(|graph| graph.nodes.first().map(|node| node.x))
+        );
     }
 
     #[test]
