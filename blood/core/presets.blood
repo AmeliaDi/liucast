@@ -1,0 +1,110 @@
+namespace liucast_presets
+
+// Built-in graph presets as packed topology. Titles stay in the Rust host;
+// this module only names the preset and emits node/edge integers.
+// Node row: [id, family, variant, x, y, subgraph]
+// Edge row: [from, from_port, to, to_port]
+
+pub fn preset_id(name: str) -> u32 {
+    if name == "16:9-twitch" { return 1 }
+    if name == "dual-16x9-9x16" { return 2 }
+    if name == "local-mkv-1min" { return 3 }
+    0
+}
+
+pub fn node_count(id: u32) -> u32 {
+    if id == 1 { return 5 }
+    if id == 2 || id == 3 { return 6 }
+    0
+}
+
+pub fn edge_count(id: u32) -> u32 {
+    if id == 1 { return 5 }
+    if id == 2 || id == 3 { return 7 }
+    0
+}
+
+priv fn write_node(mut output: [u32], at: u64, id: u32, family: u32, variant: u32, x: u32, y: u32, subgraph: u32) {
+    output[at] = id
+    output[at + 1] = family
+    output[at + 2] = variant
+    output[at + 3] = x
+    output[at + 4] = y
+    output[at + 5] = subgraph
+}
+
+priv fn write_edge(mut output: [u32], at: u64, from: u32, from_port: u32, to: u32, to_port: u32) {
+    output[at] = from
+    output[at + 1] = from_port
+    output[at + 2] = to
+    output[at + 3] = to_port
+}
+
+// Reply: [id, nodes, edges, node_rows..., edge_rows...]
+pub fn emit(id: u32, mut output: [u32]) -> i32 {
+    let nodes = node_count(id)
+    let edges = edge_count(id)
+    if nodes == 0 { return 2 }
+    let needed = 3 + nodes.to_u64() * 6 + edges.to_u64() * 4
+    if output.len() != needed { return 1 }
+    output[0] = id
+    output[1] = nodes
+    output[2] = edges
+    if id == 1 {
+        write_node(mut output, 3, 1, 1, 0, 8, 24, 1)
+        write_node(mut output, 9, 2, 1, 4, 8, 92, 1)
+        write_node(mut output, 15, 3, 2, 0, 140, 24, 1)
+        write_node(mut output, 21, 4, 4, 2, 296, 48, 1)
+        write_node(mut output, 27, 5, 3, 3, 140, 100, 1)
+        write_edge(mut output, 33, 1, 0, 3, 0)
+        write_edge(mut output, 37, 2, 0, 4, 1)
+        write_edge(mut output, 41, 3, 0, 4, 0)
+        write_edge(mut output, 45, 5, 0, 4, 2)
+        write_edge(mut output, 49, 5, 1, 4, 3)
+        return 0
+    }
+    write_node(mut output, 3, 1, 1, 0, 8, 24, 1)
+    write_node(mut output, 9, 2, 1, 4, 8, 92, 1)
+    write_node(mut output, 15, 3, 2, 0, 140, 24, 1)
+    let lane = if id == 2 { 2 } else { 0 }
+    write_node(mut output, 21, 4, 4, lane, 296, 48, 1)
+    write_node(mut output, 27, 5, 3, 1, 140, 100, 1)
+    write_node(mut output, 33, 6, 4, 4, 432, 60, 2)
+    write_edge(mut output, 39, 1, 0, 3, 0)
+    write_edge(mut output, 43, 2, 0, 4, 1)
+    write_edge(mut output, 47, 2, 0, 6, 1)
+    write_edge(mut output, 51, 3, 0, 4, 0)
+    write_edge(mut output, 55, 3, 0, 6, 0)
+    write_edge(mut output, 59, 5, 0, 4, 2)
+    write_edge(mut output, 63, 5, 1, 4, 3)
+    0
+}
+
+pub fn bench_preset_emit(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    let output = Vec.filled<u32>(67, 0)
+    while b.step() {
+        emit(3, mut output)
+        acc = acc.wrapping_add(output[1].to_u64())
+    }
+    acc
+}
+
+test "preset names and packed graphs match the frozen studio presets" {
+    assert preset_id("16:9-twitch") == 1
+    assert preset_id("dual-16x9-9x16") == 2
+    assert preset_id("local-mkv-1min") == 3
+    assert preset_id("nope") == 0
+    let twitch = Vec.filled<u32>(53, 0)
+    assert emit(1, mut twitch) == 0
+    assert twitch[1] == 5 && twitch[2] == 5
+    assert twitch[21] == 4 && twitch[23] == 2
+    let local = Vec.filled<u32>(67, 0)
+    assert emit(3, mut local) == 0
+    assert local[1] == 6 && local[23] == 0 && local[35] == 4
+    assert local[39] == 1 && local[41] == 3
+    let dual = Vec.filled<u32>(67, 0)
+    assert emit(2, mut dual) == 0 && dual[23] == 2
+    let bad = Vec.filled<u32>(3, 99)
+    assert emit(9, mut bad) == 2 && bad[0] == 99
+}

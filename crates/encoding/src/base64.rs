@@ -51,6 +51,13 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, EncodingError> {
                 _ => return Err(EncodingError::InvalidBase64),
             };
         }
+        if chunk[2] == b'=' {
+            if chunk[3] != b'=' || values[1] & 0x0f != 0 {
+                return Err(EncodingError::InvalidBase64);
+            }
+        } else if chunk[3] == b'=' && values[2] & 0x03 != 0 {
+            return Err(EncodingError::InvalidBase64);
+        }
         let triple = (u32::from(values[0]) << 18)
             | (u32::from(values[1]) << 12)
             | (u32::from(values[2]) << 6)
@@ -81,5 +88,13 @@ mod tests {
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64_decode("Zm9vYmFy").unwrap(), b"foobar");
         assert!(base64_decode("Zg=").is_err());
+    }
+
+    #[test]
+    fn base64_decode_rejects_nonzero_padding_bits() {
+        assert!(
+            base64_decode("Zh==").is_err(),
+            "non-canonical base64 pad bits must be rejected"
+        );
     }
 }

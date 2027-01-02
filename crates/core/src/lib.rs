@@ -82,13 +82,26 @@ pub mod geometry {
         }
 
         pub fn clamp_to(self, bounds: Rect) -> Rect {
-            let width = self.width.min(bounds.width.max(0.0));
-            let height = self.height.min(bounds.height.max(0.0));
-            let max_x = bounds.right() - width;
-            let max_y = bounds.bottom() - height;
+            // Non-finite inputs collapse to a finite origin/size so callers
+            // never observe NaN coordinates after clamping.
+            let finite_or = |value: f64, fallback: f64| {
+                if value.is_finite() {
+                    value
+                } else {
+                    fallback
+                }
+            };
+            let bounds_x = finite_or(bounds.x, 0.0);
+            let bounds_y = finite_or(bounds.y, 0.0);
+            let bounds_w = finite_or(bounds.width, 0.0);
+            let bounds_h = finite_or(bounds.height, 0.0);
+            let width = finite_or(self.width, 0.0).min(bounds_w.max(0.0));
+            let height = finite_or(self.height, 0.0).min(bounds_h.max(0.0));
+            let max_x = bounds_x + bounds_w - width;
+            let max_y = bounds_y + bounds_h - height;
             Rect::new(
-                self.x.clamp(bounds.x, max_x.max(bounds.x)),
-                self.y.clamp(bounds.y, max_y.max(bounds.y)),
+                finite_or(self.x, bounds_x).clamp(bounds_x, max_x.max(bounds_x)),
+                finite_or(self.y, bounds_y).clamp(bounds_y, max_y.max(bounds_y)),
                 width,
                 height,
             )
@@ -325,14 +338,23 @@ pub mod model {
         pub credential_id: String,
     }
 
+    fn stream_url_has_host(url: &str, prefix: &str) -> bool {
+        let Some(rest) = url.strip_prefix(prefix) else {
+            return false;
+        };
+        let authority = rest.split('/').next().unwrap_or("");
+        let host = authority.split(':').next().unwrap_or("");
+        !host.is_empty()
+    }
+
     impl StreamTarget {
         pub fn validate(&self) -> Result<StreamServiceKind, CoreError> {
             if self.credential_id.is_empty() {
                 return Err(CoreError::MissingCredential);
             }
-            if self.server_url.starts_with("rtmp://") {
+            if stream_url_has_host(&self.server_url, "rtmp://") {
                 Ok(StreamServiceKind::Rtmp)
-            } else if self.server_url.starts_with("rtmps://") {
+            } else if stream_url_has_host(&self.server_url, "rtmps://") {
                 Ok(StreamServiceKind::Rtmps)
             } else {
                 Err(CoreError::InvalidUrl)
@@ -363,6 +385,9 @@ pub use model::{
     CoreError, EncoderKind, Scene, SceneId, Source, SourceId, SourceKind, StreamService,
     StreamServiceKind, StreamTarget,
 };
+
+#[cfg(test)]
+extern crate std;
 
 #[cfg(test)]
 mod tests {
@@ -411,5 +436,111 @@ mod tests {
         };
         assert_eq!(target.validate(), Ok(StreamServiceKind::Rtmp));
         assert!(!format!("{target:?}").contains("live_secret"));
+    }
+
+    #[test]
+    fn source_kind_codec_and_url_scheme_are_frozen() {
+        for (kind, name) in [
+            (SourceKind::Display, "display"),
+            (SourceKind::Window, "window"),
+            (SourceKind::Camera, "camera"),
+            (SourceKind::AudioInput, "mic"),
+            (SourceKind::AudioOutput, "desktop_audio"),
+            (SourceKind::Image, "image"),
+            (SourceKind::Media, "media"),
+            (SourceKind::Color, "color"),
+            (SourceKind::Text, "text"),
+            (SourceKind::Browser, "browser"),
+        ] {
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(SourceKind::parse(name), Some(kind));
+        }
+        assert_eq!(SourceKind::parse("unknown"), None);
+        assert!(SourceKind::AudioInput.is_audio());
+        assert!(SourceKind::Media.is_audio());
+        assert!(!SourceKind::Camera.is_audio());
+        assert!(!EncoderKind::X264.is_hardware());
+        assert!(EncoderKind::Vaapi.is_hardware());
+        assert!(EncoderKind::Nvenc.is_hardware());
+
+        let rtmps = StreamTarget {
+            service: StreamService::Kick,
+            server_url: StreamService::Kick.default_server().to_string(),
+            credential_id: "kick-main".to_string(),
+        };
+        assert_eq!(rtmps.validate(), Ok(StreamServiceKind::Rtmps));
+        let missing = StreamTarget {
+            service: StreamService::Custom,
+            server_url: "rtmp://localhost/live".to_string(),
+            credential_id: String::new(),
+        };
+        assert_eq!(missing.validate(), Err(CoreError::MissingCredential));
+        let bad = StreamTarget {
+            service: StreamService::Custom,
+            server_url: "https://example.invalid/live".to_string(),
+            credential_id: "custom".to_string(),
+        };
+        assert_eq!(bad.validate(), Err(CoreError::InvalidUrl));
+    }
+
+    #[test]
+    fn stream_target_rejects_rtmp_url_without_host() {
+        let target = StreamTarget {
+            service: StreamService::Custom,
+            server_url: "rtmp://".into(),
+            credential_id: "local".into(),
+        };
+        assert!(
+            target.validate().is_err(),
+            "rtmp:// with an empty host must be rejected"
+        );
+    }
+
+    #[test]
+    fn rect_contains_fit_and_snap_edges_are_frozen() {
+        let canvas = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        assert!(canvas.contains(Point::new(0.0, 0.0)));
+        assert!(canvas.contains(Point::new(1920.0, 1080.0)));
+        assert!(!canvas.contains(Point::new(-0.1, 0.0)));
+        assert_eq!(
+            Rect::new(0.0, 0.0, 0.0, 10.0).fit_within(canvas),
+            Rect::default()
+        );
+        let right = Rect::new(1718.0, 4.0, 200.0, 100.0).snap(canvas, 5.0);
+        assert_eq!(right.x, 1720.0);
+        assert_eq!(right.y, 0.0);
+        let disjoint = Rect::new(0.0, 0.0, 10.0, 10.0)
+            .intersection(Rect::new(20.0, 20.0, 5.0, 5.0));
+        assert_eq!(disjoint, None);
+    }
+
+    #[test]
+    fn rect_clamp_to_keeps_nan_inputs_from_producing_nan() {
+        let clamped = Rect::new(f64::NAN, 0.0, 10.0, 10.0).clamp_to(Rect::new(0.0, 0.0, 100.0, 100.0));
+        assert!(
+            clamped.x.is_finite() && clamped.y.is_finite(),
+            "clamp_to must not leak NaN coordinates, got {clamped:?}"
+        );
+    }
+
+    #[test]
+    fn rect_snap_timing_smoke() {
+        let canvas = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let start = std::time::Instant::now();
+        let mut hits = 0u32;
+        for _ in 0..200_000 {
+            let rect = std::hint::black_box(Rect::new(3.0, 4.0, 200.0, 100.0));
+            let snapped = rect.snap(std::hint::black_box(canvas), std::hint::black_box(5.0));
+            if snapped.x == 0.0 && snapped.y == 0.0 {
+                hits += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(hits, 200_000);
+        std::eprintln!(
+            "rust Rect::snap 200000 calls in {:?} ({:.1} ns/op)",
+            elapsed,
+            elapsed.as_nanos() as f64 / 200_000.0
+        );
     }
 }
