@@ -102,6 +102,7 @@ struct RecordLiveOptions {
     height: u32,
     video_source: String,
     pipewire_target: Option<String>,
+    v4l2_device: Option<String>,
     audio_device: Option<String>,
     device: Option<PathBuf>,
     fallback_device: Option<PathBuf>,
@@ -184,6 +185,7 @@ impl Default for RecordLiveOptions {
             height: 0,
             video_source: "auto".into(),
             pipewire_target: None,
+            v4l2_device: None,
             audio_device: None,
             device: None,
             fallback_device: None,
@@ -275,14 +277,16 @@ fn parse_record_live_options(arguments: &[String]) -> Result<RecordLiveOptions, 
             "--video-source" => {
                 if !matches!(
                     value.as_str(),
-                    "auto" | "portal" | "pipewire" | "drm" | "synthetic"
+                    "auto" | "portal" | "pipewire" | "drm" | "synthetic" | "v4l2"
                 ) {
                     return Err(
-                        "--video-source must be auto, portal, pipewire, drm or synthetic".into(),
+                        "--video-source must be auto, portal, pipewire, drm, synthetic or v4l2"
+                            .into(),
                     );
                 }
                 options.video_source = value.clone();
             }
+            "--v4l2-device" => options.v4l2_device = Some(value.clone()),
             "--audio-capture" => {
                 if !matches!(value.as_str(), "alsa" | "synthetic") {
                     return Err("--audio-capture must be alsa or synthetic".into());
@@ -520,6 +524,9 @@ fn choose_video_backend(
     };
     let result = match requested {
         "synthetic" => Ok(CaptureBackendKind::Synthetic),
+        "v4l2" => find_live(CaptureBackendKind::V4l2)
+            .map(|info| info.kind)
+            .ok_or_else(|| "V4L2 capture is not live".into()),
         "portal" => find_live(CaptureBackendKind::WaylandPortal)
             .map(|info| info.kind)
             .ok_or_else(|| "Wayland portal capture is not live".into()),
@@ -4317,10 +4324,14 @@ fn run_pipeline_with_preview(
         options.duration.as_millis()
     );
     let mut video_settings = VideoCaptureSettings::new(options.width, options.height, options.fps);
-    video_settings.source = video_binding.as_ref().map_or_else(
-        || options.pipewire_target.clone(),
-        |binding| binding.target.clone(),
-    );
+    video_settings.source = if video_kind == liucast_capture::CaptureBackendKind::V4l2 {
+        options.v4l2_device.clone()
+    } else {
+        video_binding.as_ref().map_or_else(
+            || options.pipewire_target.clone(),
+            |binding| binding.target.clone(),
+        )
+    };
     let opened_video = capture_registry
         .open_video(video_kind, &video_settings)
         .map_err(|error| {
@@ -5589,6 +5600,22 @@ mod tests {
         ])
         .is_err());
         assert!(parse_record_live_options(&["--dual-width".into(), "3".into()]).is_err());
+    }
+
+    #[test]
+    fn parser_accepts_v4l2_device_flag() {
+        // A bare --v4l2-device records its path and defaults to no source.
+        let defaults = parse_record_live_options(&[]).unwrap();
+        assert_eq!(defaults.v4l2_device, None);
+        let options = parse_record_live_options(&[
+            "--video-source".into(),
+            "v4l2".into(),
+            "--v4l2-device".into(),
+            "/dev/video0".into(),
+        ])
+        .unwrap();
+        assert_eq!(options.video_source, "v4l2");
+        assert_eq!(options.v4l2_device.as_deref(), Some("/dev/video0"));
     }
 
     #[test]

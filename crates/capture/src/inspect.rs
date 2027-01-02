@@ -23,6 +23,7 @@ pub struct DisplayInspect {
     pub pipewire_library: bool,
     pub pipewire_socket: bool,
     pub drm_cards: Vec<DrmCardInspect>,
+    pub video_devices: Vec<String>,
     pub dxgi: CaptureAvailability,
     pub wgc: CaptureAvailability,
 }
@@ -112,6 +113,10 @@ fn inspect_display(portal_session: bool) -> DisplayInspect {
         pipewire_library,
         pipewire_socket,
         drm_cards,
+        video_devices: crate::linux::enumerate_video_devices()
+            .into_iter()
+            .map(|d| d.path.to_string_lossy().into_owned())
+            .collect(),
         dxgi: CaptureAvailability::Unavailable,
         wgc: CaptureAvailability::Unavailable,
     }
@@ -133,6 +138,7 @@ fn inspect_display(_portal_session: bool) -> DisplayInspect {
         pipewire_library: false,
         pipewire_socket: false,
         drm_cards: Vec::new(),
+        video_devices: Vec::new(),
         dxgi: backend_availability(CaptureBackendKind::DxgiDesktopDuplication),
         wgc: backend_availability(CaptureBackendKind::WindowsGraphicsCapture),
     }
@@ -154,6 +160,7 @@ fn inspect_display(_portal_session: bool) -> DisplayInspect {
         pipewire_library: false,
         pipewire_socket: false,
         drm_cards: Vec::new(),
+        video_devices: Vec::new(),
         dxgi: CaptureAvailability::Unavailable,
         wgc: CaptureAvailability::Unavailable,
     }

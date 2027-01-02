@@ -61,6 +61,15 @@ Fecha de corte: 2027-01-01. Estado: **corte mínimo sano listo para revisión; F
   Preview, grabación y emisión ejecutan esos nodos desde el grafo; las
   pruebas `wired_lut_*` y `wired_effect_shader_*` lo comprueban con captura
   sintética.
+- Webcam V4L2: `crates/capture/src/linux/v4l2.rs` captura YUYV por mmap sin
+  dependencias externas y expone `list_video_devices`; el nodo
+  `CaptureNodeKind::V4l2Webcam`, `--video-source v4l2 --v4l2-device PATH` y el
+  selector `WebcamDevice` del inspector quedan cableados. La paleta se recorre
+  con `↑`/`↓` y se añade con `Enter` (`palette_scroll`/`PaletteAddSelected`).
+  Pruebas `v4l2_webcam_node_kind_wired_to_capture_v4l2_backend`,
+  `palette_arrow_navigates_and_adds_selected`, `yuyv_*` e
+  `ioctl_constants_match_known_x86_64_values`. La captura física real sigue sin
+  probarse en este host (sin `/dev/video*`); la conversión y la navegación sí.
 - `xtask matrix` y `xtask package` compilan el runtime Blood real en Linux
   x64/ARM64 y Windows x64/ARM64 cuando el toolchain y las librerías MSVC
   están presentes. La ejecución cruzada ARM64/Windows sigue sin probar en
@@ -71,7 +80,9 @@ Fecha de corte: 2027-01-01. Estado: **corte mínimo sano listo para revisión; F
   la alternativa es Linux o Windows.
 - `CLAUDE.md` sigue ausente en el proyecto y en la carpeta padre.
 - En este corte: `cargo test --workspace` (app 116 passed, 1 ignored;
-  graph 49 passed), `xtask verify` y `xtask matrix` 4/4 pasaron. Matrix
+  graph 48 passed; ui-core 59 passed; capture 22 passed, 1 ignored),
+  `cargo clippy --workspace --all-targets` sin avisos nuevos y `cargo fmt
+  --check` limpio. `xtask verify` y `xtask matrix` 4/4 pasaron. Matrix
   compiló staticlib Blood Linux ARM64 y DLL Blood Windows x64/ARM64.
   `blood check/test/lint` pasó en core, probe, probe-win y engine
   (61 tests, 0 lint).

@@ -6,6 +6,7 @@ mod dl;
 mod drm;
 mod pipewire;
 mod pod;
+pub mod v4l2;
 
 use std::path::Path;
 
@@ -93,6 +94,24 @@ impl CaptureBackend for AlsaBackend {
     }
 }
 
+struct V4l2Backend {
+    info: CaptureBackendInfo,
+}
+
+impl CaptureBackend for V4l2Backend {
+    fn info(&self) -> CaptureBackendInfo {
+        self.info.clone()
+    }
+
+    fn open_video(
+        &self,
+        settings: &VideoCaptureSettings,
+    ) -> Result<Box<dyn VideoCaptureSource>, CaptureError> {
+        v4l2::open_v4l2_video(settings)
+    }
+}
+
+#[allow(dead_code)]
 struct UnsupportedBackend {
     info: CaptureBackendInfo,
 }
@@ -264,19 +283,15 @@ pub(crate) fn backends() -> Vec<Box<dyn CaptureBackend>> {
                 },
             ),
         }),
-        Box::new(UnsupportedBackend {
+        Box::new(V4l2Backend {
             info: backend_info(
                 CaptureBackendKind::V4l2,
-                "V4L2 camera probe",
+                "V4L2 YUYV mmap capture",
                 true,
                 false,
-                false,
-                "",
-                if v4l2 {
-                    "V4L2 device detected; streaming/ioctl capture is not implemented in this build"
-                } else {
-                    "no /dev/video* device found"
-                },
+                v4l2,
+                "V4L2 YUYV mmap capture (requires --v4l2-device PATH or auto-detect /dev/video*)",
+                "no /dev/video* device found",
             ),
         }),
         Box::new(AlsaBackend {
@@ -301,6 +316,10 @@ pub(crate) fn backends() -> Vec<Box<dyn CaptureBackend>> {
 
 pub(crate) fn inspect_drm() -> Vec<drm::DrmInspect> {
     drm::inspect_cards()
+}
+
+pub fn enumerate_video_devices() -> Vec<v4l2::V4l2DeviceInfo> {
+    v4l2::enumerate_devices()
 }
 
 pub(crate) fn inspect_alsa() -> alsa::AlsaInspect {

@@ -580,16 +580,35 @@ fn render_logical(
     }
     let row = if workspace.compact { 19 } else { 24 };
     let dock_y = side.bottom() - 154;
-    for (i, kind) in entries
+    let visible_count = ((dock_y - start).max(0) / row) as usize;
+    let scroll_offset = if snapshot.palette_open {
+        snapshot
+            .palette_selected
+            .saturating_sub(visible_count.saturating_sub(1))
+    } else {
+        0
+    };
+    for (vi, kind) in entries
         .iter()
         .enumerate()
-        .take(((dock_y - start).max(0) / row) as usize)
+        .skip(scroll_offset)
+        .take(visible_count)
     {
-        p.button(
-            Area(8, start + i as i32 * row, left - 16, row - 3),
-            kind.label_es(),
-            Some(UiHit::GraphPaletteAdd(*kind)),
-        );
+        let y = start + (vi - scroll_offset) as i32 * row;
+        let area = Area(8, y, left - 16, row - 3);
+        if snapshot.palette_open && vi == snapshot.palette_selected {
+            p.fill(area, ACCENT);
+            p.text(
+                Area(area.0 + 6, y + 4, area.2 - 12, 12),
+                BG,
+                kind.label_es(),
+                1,
+            );
+            // Selected rows keep their click target so a pointer add still works.
+            p.hit(area, UiHit::GraphPaletteAdd(*kind));
+        } else {
+            p.button(area, kind.label_es(), Some(UiHit::GraphPaletteAdd(*kind)));
+        }
     }
     draw_dock(&mut p, snapshot, left, dock_y);
 

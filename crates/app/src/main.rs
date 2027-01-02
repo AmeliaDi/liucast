@@ -3204,6 +3204,7 @@ impl UiRecording {
 
     /// Progresses both buses; returns true when the UI should repaint.
     fn poll(&mut self, core: &mut UiCore) -> bool {
+        core.set_available_webcams(liucast_capture::list_video_devices());
         let mut changed = self.poll_live_preview(core);
         let finished = self.handle.as_mut().and_then(|handle| handle.try_finish());
         if let Some(result) = finished {
@@ -3919,6 +3920,11 @@ fn apply_ui_event(
         }
         UiEvent::PaletteChar(ch) => apply_core_event(core, UiCoreEvent::PaletteChar(ch)),
         UiEvent::PaletteBackspace => apply_core_event(core, UiCoreEvent::PaletteBackspace),
+        UiEvent::PalettePrev => apply_core_event(core, UiCoreEvent::PalettePrev),
+        UiEvent::PaletteNext => apply_core_event(core, UiCoreEvent::PaletteNext),
+        UiEvent::PaletteAddSelected => {
+            apply_core_event(core, UiCoreEvent::PaletteAddSelected);
+        }
         UiEvent::PaletteAdd(kind) => {
             apply_core_event(core, UiCoreEvent::PaletteAdd(kind));
             liucast_log::debug!("app::ui", "graph node added from palette: {kind:?}");

@@ -286,10 +286,18 @@ impl PaletteCategory {
             Self::Salida => 3,
         };
         if let Ok(indices) = liucast_blood::studio_palette_catalog(category) {
-            let mapped: Vec<NodeKind> = indices
+            // The reference C catalog lists the original sources as a sequential
+            // prefix [0..n) into `kinds_local`. Kinds added on the Rust side
+            // after that prefix (e.g. the V4L2 webcam) are unknown to the
+            // catalog, so append them to keep new palette entries reachable
+            // without shadowing the originals the catalog already reports.
+            let local = self.kinds_local();
+            let known = indices.len().min(local.len());
+            let mut mapped: Vec<NodeKind> = indices
                 .into_iter()
-                .filter_map(|index| self.kind_at(index))
+                .filter_map(|index| local.get(index as usize).copied())
                 .collect();
+            mapped.extend(local.into_iter().skip(known));
             if !mapped.is_empty() {
                 return mapped;
             }
@@ -305,6 +313,7 @@ impl PaletteCategory {
                 NodeKind::Capture(CaptureNodeKind::DrmKms),
                 NodeKind::Capture(CaptureNodeKind::SyntheticVideo),
                 NodeKind::Capture(CaptureNodeKind::AlsaAudio),
+                NodeKind::Capture(CaptureNodeKind::V4l2Webcam),
             ],
             Self::Filtro => vec![
                 NodeKind::Filter(FilterKind::ColorDitherNoise),
@@ -321,10 +330,6 @@ impl PaletteCategory {
                 .map(|kind| NodeKind::Output(*kind))
                 .collect(),
         }
-    }
-
-    fn kind_at(self, index: u8) -> Option<NodeKind> {
-        self.kinds_local().get(index as usize).copied()
     }
 }
 
@@ -1565,7 +1570,8 @@ pub fn inspector_rows(kind: NodeKind) -> Vec<InspectorControl> {
         NodeKind::Capture(CaptureNodeKind::SyntheticVideo)
         | NodeKind::Capture(CaptureNodeKind::WaylandPortal)
         | NodeKind::Capture(CaptureNodeKind::PipeWire)
-        | NodeKind::Capture(CaptureNodeKind::DrmKms) => &[
+        | NodeKind::Capture(CaptureNodeKind::DrmKms)
+        | NodeKind::Capture(CaptureNodeKind::V4l2Webcam) => &[
             C::VideoSource,
             C::Width,
             C::Height,
@@ -1998,6 +2004,9 @@ pub enum UiCoreEvent {
     SetPaletteCategory(PaletteCategory),
     PaletteChar(char),
     PaletteBackspace,
+    PalettePrev,
+    PaletteNext,
+    PaletteAddSelected,
     PaletteAdd(NodeKind),
     // Contextual inspector parameters.
     NodeCropDelta {
@@ -2172,6 +2181,7 @@ pub struct UiCoreSnapshot {
     pub palette_open: bool,
     pub palette_category: PaletteCategory,
     pub palette_query: String,
+    pub palette_selected: usize,
     pub palette_results: Vec<NodeKind>,
     pub node_inspector: Option<NodeInspector>,
     pub inspector_text_focus: bool,
@@ -2277,6 +2287,8 @@ pub struct UiCore {
     palette_open: bool,
     palette_category: PaletteCategory,
     palette_query: String,
+    palette_selected: usize,
+    available_webcams: Vec<(String, String)>,
     node_params: BTreeMap<u64, NodeParams>,
     inspector_text_focus: bool,
     inspector_focus_control: Option<InspectorControl>,
@@ -2385,6 +2397,8 @@ impl UiCore {
             palette_open: false,
             palette_category: PaletteCategory::Entrada,
             palette_query: String::new(),
+            palette_selected: 0,
+            available_webcams: Vec::new(),
             node_params: BTreeMap::new(),
             inspector_text_focus: false,
             inspector_focus_control: None,
@@ -2498,6 +2512,7 @@ impl UiCore {
             palette_open: self.palette_open,
             palette_category: self.palette_category,
             palette_query: self.palette_query.clone(),
+            palette_selected: self.palette_selected,
             palette_results: self.palette_results(),
             node_inspector: self.build_inspector(),
             inspector_text_focus: self.inspector_text_focus,
@@ -3282,6 +3297,9 @@ impl UiCore {
 
     pub fn toggle_palette(&mut self) {
         self.palette_open = !self.palette_open;
+        if self.palette_open {
+            self.palette_selected = 0;
+        }
         self.status = if self.palette_open {
             format!(
                 "paleta: {} | escribe para buscar",
@@ -3295,6 +3313,7 @@ impl UiCore {
     pub fn set_palette_category(&mut self, category: PaletteCategory) {
         self.palette_category = category;
         self.palette_open = true;
+        self.palette_selected = 0;
         let count = self.palette_results().len();
         self.status = format!("paleta: {} | {count} nodos", category.label_es());
     }
@@ -3303,11 +3322,34 @@ impl UiCore {
         if self.palette_query.chars().count() < 24 && !ch.is_control() {
             self.palette_query.push(ch);
             self.palette_open = true;
+            self.palette_selected = 0;
         }
     }
 
     pub fn palette_backspace(&mut self) {
         self.palette_query.pop();
+        self.palette_selected = 0;
+    }
+
+    pub fn set_available_webcams(&mut self, devices: Vec<(String, String)>) {
+        self.available_webcams = devices;
+    }
+
+    fn palette_scroll(&mut self, delta: isize) {
+        let len = self.palette_results().len().max(1);
+        self.palette_selected =
+            (self.palette_selected as isize + delta).rem_euclid(len as isize) as usize;
+    }
+
+    pub fn palette_selected_kind(&self) -> Option<NodeKind> {
+        self.palette_results().get(self.palette_selected).cloned()
+    }
+
+    fn palette_add_selected(&mut self) -> Result<u64, UiCoreError> {
+        let kind = self
+            .palette_selected_kind()
+            .ok_or_else(|| UiCoreError::InvalidState("palette: no selected item".into()))?;
+        self.palette_add(kind)
     }
 
     /// Node palette results: category kinds whose Spanish label, internal name
@@ -5126,6 +5168,11 @@ impl UiCore {
             UiCoreEvent::SetPaletteCategory(category) => self.set_palette_category(category),
             UiCoreEvent::PaletteChar(ch) => self.palette_char(ch),
             UiCoreEvent::PaletteBackspace => self.palette_backspace(),
+            UiCoreEvent::PalettePrev => self.palette_scroll(-1),
+            UiCoreEvent::PaletteNext => self.palette_scroll(1),
+            UiCoreEvent::PaletteAddSelected => {
+                self.palette_add_selected()?;
+            }
             UiCoreEvent::PaletteAdd(kind) => {
                 self.palette_add(kind)?;
             }
@@ -6407,7 +6454,7 @@ mod tests {
         core.apply(UiCoreEvent::TogglePalette).unwrap();
         assert!(core.snapshot().palette_open);
         assert_eq!(core.snapshot().palette_category, PaletteCategory::Entrada);
-        assert_eq!(core.snapshot().palette_results.len(), 5);
+        assert_eq!(core.snapshot().palette_results.len(), 6);
 
         core.apply(UiCoreEvent::SetPaletteCategory(PaletteCategory::Widget))
             .unwrap();
@@ -6444,6 +6491,52 @@ mod tests {
         assert!(!snapshot.palette_open);
         assert!(snapshot.graph_valid);
         assert!(snapshot.node_inspector.as_ref().unwrap().controls == vec![InspectorControl::Mock]);
+    }
+
+    #[test]
+    fn palette_arrow_navigates_and_adds_selected() {
+        let mut core = UiCore::default();
+        core.apply(UiCoreEvent::SetViewMode(ViewMode::Nodos))
+            .unwrap();
+        core.apply(UiCoreEvent::TogglePalette).unwrap();
+        let results = core.snapshot().palette_results;
+        assert!(!results.is_empty());
+        // Opening the palette lands the cursor on the first row.
+        assert_eq!(core.snapshot().palette_selected, 0);
+        assert_eq!(core.palette_selected_kind(), results.first().copied());
+
+        // Arrow down walks the list, keeping the selected kind in sync.
+        core.apply(UiCoreEvent::PaletteNext).unwrap();
+        assert_eq!(core.snapshot().palette_selected, 1);
+        assert_eq!(core.palette_selected_kind(), results.get(1).copied());
+
+        // The cursor wraps forward once past the last row.
+        for _ in 1..results.len() {
+            core.apply(UiCoreEvent::PaletteNext).unwrap();
+        }
+        assert_eq!(core.snapshot().palette_selected, 0);
+
+        // Arrow up from the top wraps to the bottom row.
+        core.apply(UiCoreEvent::PalettePrev).unwrap();
+        let last = results.len() - 1;
+        assert_eq!(core.snapshot().palette_selected, last);
+        let target = results[last];
+
+        // Enter adds exactly the highlighted kind.
+        let before = core.snapshot().graph.nodes.len();
+        core.apply(UiCoreEvent::PaletteAddSelected).unwrap();
+        let snapshot = core.snapshot();
+        assert_eq!(snapshot.graph.nodes.len(), before + 1);
+        let id = snapshot.selected_node.expect("added node selected");
+        let added = snapshot
+            .graph
+            .nodes
+            .iter()
+            .find(|node| node.id == id)
+            .expect("selected node present");
+        assert_eq!(added.kind, target);
+        // Adding closes the palette.
+        assert!(!snapshot.palette_open);
     }
 
     #[test]

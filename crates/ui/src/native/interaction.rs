@@ -30,6 +30,8 @@ pub(crate) enum Key {
     Backspace,
     Delete,
     Enter,
+    Up,
+    Down,
     Char(char),
 }
 
@@ -49,6 +51,8 @@ impl Key {
             0xff08 => Some(Self::Backspace),
             0xff0d => Some(Self::Enter),
             0xffff => Some(Self::Delete),
+            0xff52 => Some(Self::Up),
+            0xff54 => Some(Self::Down),
             0x31 => Some(Self::Digit1),
             0x32 => Some(Self::Digit2),
             0x20..=0x7e => char::from_u32(keysym as u32).map(Self::Char),
@@ -71,6 +75,8 @@ impl Key {
             0x08 => Some(Self::Backspace),
             0x0d => Some(Self::Enter),
             0x2e => Some(Self::Delete),
+            0x26 => Some(Self::Up),
+            0x28 => Some(Self::Down),
             0x31 => Some(Self::Digit1),
             0x32 => Some(Self::Digit2),
             _ => None,
@@ -866,6 +872,21 @@ impl Interaction {
                     self.redraw = true;
                     return;
                 }
+                Key::Up => {
+                    out.push_back(UiEvent::PalettePrev);
+                    self.redraw = true;
+                    return;
+                }
+                Key::Down => {
+                    out.push_back(UiEvent::PaletteNext);
+                    self.redraw = true;
+                    return;
+                }
+                Key::Enter => {
+                    out.push_back(UiEvent::PaletteAddSelected);
+                    self.redraw = true;
+                    return;
+                }
                 Key::Digit1 | Key::Digit2 => {
                     out.push_back(UiEvent::PaletteChar(if key == Key::Digit1 {
                         '1'
@@ -918,7 +939,7 @@ impl Interaction {
             Key::Char('z') => out.push_back(UiEvent::UndoGraph),
             Key::Char('y') => out.push_back(UiEvent::RedoGraph),
             Key::Delete => out.push_back(UiEvent::DeleteSelectedNodes),
-            Key::Enter | Key::Backspace | Key::Char(_) => {}
+            Key::Enter | Key::Backspace | Key::Char(_) | Key::Up | Key::Down => {}
         }
         self.redraw = true;
     }

@@ -191,6 +191,9 @@ pub enum UiEvent {
     SetPaletteCategory(PaletteCategory),
     PaletteChar(char),
     PaletteBackspace,
+    PalettePrev,
+    PaletteNext,
+    PaletteAddSelected,
     PaletteAdd(NodeKind),
     // Contextual inspector edits.
     NodeCropDelta {
@@ -371,6 +374,7 @@ pub struct UiSnapshot {
     pub palette_open: bool,
     pub palette_category: PaletteCategory,
     pub palette_query: String,
+    pub palette_selected: usize,
     pub palette_results: Vec<NodeKind>,
     pub node_inspector: Option<NodeInspector>,
     pub inspector_text_focus: bool,
@@ -495,6 +499,7 @@ impl UiSnapshot {
             palette_open: snapshot.palette_open,
             palette_category: snapshot.palette_category,
             palette_query: snapshot.palette_query,
+            palette_selected: snapshot.palette_selected,
             palette_results: snapshot.palette_results,
             node_inspector: snapshot.node_inspector,
             inspector_text_focus: snapshot.inspector_text_focus,
@@ -668,6 +673,9 @@ impl UiModel {
             | UiEvent::SetPaletteCategory(_)
             | UiEvent::PaletteChar(_)
             | UiEvent::PaletteBackspace
+            | UiEvent::PalettePrev
+            | UiEvent::PaletteNext
+            | UiEvent::PaletteAddSelected
             | UiEvent::PaletteAdd(_)
             | UiEvent::NodeCropDelta { .. }
             | UiEvent::NodeScaleDelta { .. }
@@ -778,6 +786,7 @@ impl UiModel {
             palette_open: false,
             palette_category: PaletteCategory::Entrada,
             palette_query: String::new(),
+            palette_selected: 0,
             palette_results: Vec::new(),
             node_inspector: None,
             inspector_text_focus: false,

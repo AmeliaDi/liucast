@@ -17,6 +17,22 @@ pub use inspect::{
     inspect_peripherals, AudioInspect, DisplayInspect, DrmCardInspect, PeripheralInspect,
 };
 
+/// Returns available V4L2 video devices as `(path, name)` pairs.
+/// On non-Linux platforms returns an empty vec.
+pub fn list_video_devices() -> Vec<(String, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::enumerate_video_devices()
+            .into_iter()
+            .map(|d| (d.path.to_string_lossy().into_owned(), d.name))
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CaptureBackendKind {
     Synthetic,

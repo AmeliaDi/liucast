@@ -728,6 +728,7 @@ pub enum CaptureNodeKind {
     PipeWire,
     DrmKms,
     SyntheticVideo,
+    V4l2Webcam,
     AlsaAudio,
 }
 
@@ -738,6 +739,7 @@ impl CaptureNodeKind {
             Self::PipeWire => "PIPEWIRE",
             Self::DrmKms => "DRM/KMS",
             Self::SyntheticVideo => "SINTETICO",
+            Self::V4l2Webcam => "WEBCAM V4L2",
             Self::AlsaAudio => "ALSA MIC",
         }
     }
@@ -748,6 +750,7 @@ impl CaptureNodeKind {
             Self::PipeWire => "pipewire",
             Self::DrmKms => "drm-kms",
             Self::SyntheticVideo => "synthetic-video",
+            Self::V4l2Webcam => "v4l2-webcam",
             Self::AlsaAudio => "alsa-audio",
         }
     }
@@ -758,6 +761,7 @@ impl CaptureNodeKind {
             Self::PipeWire => CaptureBackendKind::PipeWire,
             Self::DrmKms => CaptureBackendKind::DrmKms,
             Self::SyntheticVideo => CaptureBackendKind::Synthetic,
+            Self::V4l2Webcam => CaptureBackendKind::V4l2,
             Self::AlsaAudio => CaptureBackendKind::Alsa,
         }
     }
@@ -949,6 +953,7 @@ impl NodeKind {
         match self {
             Self::Capture(CaptureNodeKind::AlsaAudio) => (NO_PORTS, AUDIO_PCM_OUT),
             Self::Capture(CaptureNodeKind::SyntheticVideo) => (NO_PORTS, VIDEO_RGBA_OUT),
+            Self::Capture(CaptureNodeKind::V4l2Webcam) => (NO_PORTS, VIDEO_RGBA_OUT),
             Self::Capture(_) => (NO_PORTS, VIDEO_BGRA_OUT),
             Self::Filter(FilterKind::ColorDitherNoise)
             | Self::Filter(FilterKind::Lut)
@@ -1129,6 +1134,7 @@ fn parse_node_kind(type_name: &str, kind: &str) -> Option<NodeKind> {
         ("capture", "pipewire") => Some(NodeKind::Capture(CaptureNodeKind::PipeWire)),
         ("capture", "drm-kms") => Some(NodeKind::Capture(CaptureNodeKind::DrmKms)),
         ("capture", "synthetic-video") => Some(NodeKind::Capture(CaptureNodeKind::SyntheticVideo)),
+        ("capture", "v4l2-webcam") => Some(NodeKind::Capture(CaptureNodeKind::V4l2Webcam)),
         ("capture", "alsa-audio") => Some(NodeKind::Capture(CaptureNodeKind::AlsaAudio)),
         ("filter", "color-dither-noise") => Some(NodeKind::Filter(FilterKind::ColorDitherNoise)),
         ("filter", "audio-mix") => Some(NodeKind::Filter(FilterKind::AudioMix)),
@@ -5577,7 +5583,14 @@ mod tests {
         use OutputNodeKind::*;
         use WidgetNodeKind::*;
 
-        let captures = [WaylandPortal, PipeWire, DrmKms, SyntheticVideo, AlsaAudio];
+        let captures = [
+            WaylandPortal,
+            PipeWire,
+            DrmKms,
+            SyntheticVideo,
+            AlsaAudio,
+            V4l2Webcam,
+        ];
         for &cap in &captures {
             let kind = NodeKind::Capture(cap);
             assert!(!kind.label_es().is_empty(), "capture {cap:?} has no label");
@@ -5617,6 +5630,28 @@ mod tests {
             assert!(!inputs.is_empty(), "output {out:?} has no input ports");
             assert!(kind.is_output());
         }
+    }
+
+    #[test]
+    fn v4l2_webcam_node_kind_wired_to_capture_v4l2_backend() {
+        let kind = NodeKind::Capture(CaptureNodeKind::V4l2Webcam);
+        assert_eq!(kind.label_es(), "WEBCAM V4L2");
+        assert_eq!(kind.name(), "v4l2-webcam");
+        assert_eq!(
+            CaptureNodeKind::V4l2Webcam.backend(),
+            CaptureBackendKind::V4l2
+        );
+        // A webcam delivers RGBA8 on a single video output, like the synthetic
+        // source, and takes no required inputs.
+        let (inputs, outputs) = kind.ports();
+        assert!(inputs.is_empty());
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(
+            outputs[0].payload,
+            PortPayload::VideoFrame(VideoLayout::Rgba8)
+        );
+        // Round-trips through the persisted kind parser.
+        assert_eq!(parse_node_kind("capture", "v4l2-webcam"), Some(kind));
     }
 
     #[test]

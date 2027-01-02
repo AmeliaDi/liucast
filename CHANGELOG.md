@@ -32,6 +32,25 @@ Todos los cambios relevantes de LiuCast. El workspace sigue una sola versión
 
 ### Añadido
 
+- **Captura de webcam V4L2 (YUYV por mmap):** `crates/capture/src/linux/v4l2.rs`
+  abre `/dev/videoN` vía `ioctl` sin dependencias externas (mismo patrón FFI que
+  `drm.rs`), pide `V4L2_PIX_FMT_YUYV`, negocia 4 buffers con `VIDIOC_REQBUFS`/
+  `QUERYBUF`/mmap, y `next_frame` convierte YUYV→RGBA8 (BT.601 rango completo) en
+  el `VideoCaptureSource` `V4l2Source`. `enumerate_devices` lee
+  `/sys/class/video4linux/video*/name`; `liucast_capture::list_video_devices`
+  expone `(ruta, nombre)`. Se registra `V4l2Backend` (Live cuando hay
+  `/dev/video*`) en `crates/capture/src/linux/mod.rs`, un nodo nuevo
+  `CaptureNodeKind::V4l2Webcam` (`WEBCAM V4L2`, backend `V4l2`, salida RGBA8) en
+  `crates/graph`, y `--video-source v4l2` con `--v4l2-device PATH` en
+  `record-live`. El inspector muestra un selector `WebcamDevice` que recorre los
+  dispositivos enumerados (`set_available_webcams` alimentado en cada `poll`).
+- **Navegación de la paleta con flechas:** con la paleta abierta, `↑`/`↓`
+  mueven el resaltado (`UiEvent::PalettePrev`/`PaletteNext` →
+  `palette_scroll`) y `Enter` añade la fila seleccionada
+  (`PaletteAddSelected`); `Key::Up`/`Key::Down` mapeados desde X11
+  (`0xff52`/`0xff54`) y Win32 (`0x26`/`0x28`). `nodal.rs` dibuja la fila activa
+  con fondo de acento y desplaza la lista para mantener el cursor visible, sin
+  perder el objetivo de clic (`GraphPaletteAdd`) de la fila resaltada.
 - **LUT 1D/3D `.cube`, chroma key / luma key y cadena de filtros en `record-live`:**
   `crates/video/src/lut.rs` parsea `.cube` 1D/3D en Rust puro (`parse_cube`,
   `Lut`, `LutSpace::{Log,Rec709}`, `apply_lut_frame`,
