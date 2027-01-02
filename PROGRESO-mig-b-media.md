@@ -150,5 +150,5 @@ No se editó `PROGRESO.md`, UI, `crates/blood`, `Cargo.toml`, probe ni
 
 ## Commits locales
 
-1. `test(media): freeze FLV headers, ISO BMFF scans, and reconnect backoff`
-2. `feat(media): scan ISO BMFF boxes through Blood and add engine kernels`
+1. `c36b429` `test(media): freeze FLV headers, ISO BMFF scans, and reconnect backoff`
+2. `2a1140f` `feat(media): scan ISO BMFF boxes through Blood and add engine kernels`
