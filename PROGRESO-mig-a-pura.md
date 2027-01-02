@@ -17,7 +17,8 @@ Alcance: grafo, nodos, configuración y presets. No se tocó UI, sondas,
 | Quitar la ruta Rust | **pendiente** (Blood aún no es el camino de producción) |
 | `cargo check --workspace --all-targets --locked` | **probado** |
 | Windows / ARM64 en ejecución | **sin probar** |
-| JSON `.lcg`, disponibilidad en vivo, miniaturas, runner | **pendiente** / se queda en Rust |
+| JSON `.lcg`, disponibilidad en vivo, miniaturas, runner | se queda en Rust; overflow JSON **probado** |
+| Bugs QA de encoding/core/graph | **probado** |
 
 ## Líneas de producción (`xtask loc`)
 
@@ -150,6 +151,25 @@ Ningún mensaje propuesto lleva secretos, tokens, frames ni audio.
 - `blood check && blood test && blood lint` (workspace Blood)
 - `blood bench core` (3 benches nuevos)
 - `cargo run -p xtask -- loc`
+
+## Bugs QA (handoff)
+
+Cinco fallos aterrizados en los crates dueños, sin relajar pruebas previas.
+Los llamadores de producción siguen en Rust; no se cableó ABI nueva.
+
+| Bug | Esperado | Estado |
+|---|---|---|
+| `parse_json("1e999")` | `Err` (no `Number(inf)`) | **probado** |
+| `base64_decode("Zh==")` | `Err` (bits de pad no canónicos) | **probado** |
+| `StreamTarget` `rtmp://` | `InvalidUrl` | **probado** |
+| `Rect::clamp_to` con `x=NaN` | coordenadas finitas | **probado** |
+| `from_json` con `x=1e20` | rechazo, sin clamp silencioso a 492 | **probado** |
+
+`blood/core/config.blood` alinea el oráculo de esquema RTMP y de clamp
+finito. `move_node` sigue acotando al lienzo; la carga JSON ya no acepta
+coordenadas fuera de `[0, GRAPH_MAX_*]`.
+
+Pruebas de este corte: encoding 8, core 9, graph 49; `cargo check --workspace --all-targets --locked`; `blood test core`.
 
 ## Commits locales
 
