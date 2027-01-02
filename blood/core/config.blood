@@ -1,0 +1,167 @@
+namespace liucast_config
+
+// Pure configuration and geometry from crates/core. No credential values,
+// tokens or device handles cross this module: only scheme prefixes, kind
+// names and rectangles.
+
+pub fn source_kind(name: str) -> u32 {
+    if name == "display" { return 1 }
+    if name == "window" { return 2 }
+    if name == "camera" { return 3 }
+    if name == "mic" { return 4 }
+    if name == "desktop_audio" { return 5 }
+    if name == "image" { return 6 }
+    if name == "media" { return 7 }
+    if name == "color" { return 8 }
+    if name == "text" { return 9 }
+    if name == "browser" { return 10 }
+    0
+}
+
+pub fn source_is_audio(kind: u32) -> bool {
+    kind == 4 || kind == 5 || kind == 7 || kind == 10
+}
+
+pub fn encoder_hardware(kind: u32) -> bool {
+    kind == 1 || kind == 2
+}
+
+// 0 missing credential, 1 rtmp, 2 rtmps, 3 invalid URL.
+// `credential_len` is the reference length, never the secret itself.
+pub fn stream_scheme(url: str, credential_len: u32) -> u32 {
+    if credential_len == 0 { return 0 }
+    if url.starts_with("rtmp://") { return 1 }
+    if url.starts_with("rtmps://") { return 2 }
+    3
+}
+
+pub fn rect_contains(x: f64, y: f64, width: f64, height: f64, px: f64, py: f64) -> bool {
+    px >= x && px <= x + width && py >= y && py <= y + height
+}
+
+// Writes [x, y, w, h] or leaves `out` untouched and returns 1 when empty.
+pub fn rect_intersection(ax: f64, ay: f64, aw: f64, ah: f64, bx: f64, by: f64, bw: f64, bh: f64, mut out: [f64]) -> i32 {
+    if out.len() != 4 { return 2 }
+    let x = if ax > bx { ax } else { bx }
+    let y = if ay > by { ay } else { by }
+    let right = if ax + aw < bx + bw { ax + aw } else { bx + bw }
+    let bottom = if ay + ah < by + bh { ay + ah } else { by + bh }
+    if right > x && bottom > y {
+        out[0] = x
+        out[1] = y
+        out[2] = right - x
+        out[3] = bottom - y
+        return 0
+    }
+    1
+}
+
+pub fn rect_clamp(x: f64, y: f64, width: f64, height: f64, bx: f64, by: f64, bw: f64, bh: f64, mut out: [f64]) -> i32 {
+    if out.len() != 4 { return 2 }
+    let w = if width < (if bw > 0.0 { bw } else { 0.0 }) { width } else { if bw > 0.0 { bw } else { 0.0 } }
+    let h = if height < (if bh > 0.0 { bh } else { 0.0 }) { height } else { if bh > 0.0 { bh } else { 0.0 } }
+    let max_x = bx + bw - w
+    let max_y = by + bh - h
+    let hi_x = if max_x > bx { max_x } else { bx }
+    let hi_y = if max_y > by { max_y } else { by }
+    out[0] = clamp_f64(x, bx, hi_x)
+    out[1] = clamp_f64(y, by, hi_y)
+    out[2] = w
+    out[3] = h
+    0
+}
+
+pub fn rect_fit(width: f64, height: f64, bx: f64, by: f64, bw: f64, bh: f64, mut out: [f64]) -> i32 {
+    if out.len() != 4 { return 2 }
+    if width <= 0.0 || height <= 0.0 || bw <= 0.0 || bh <= 0.0 {
+        out[0] = 0.0
+        out[1] = 0.0
+        out[2] = 0.0
+        out[3] = 0.0
+        return 0
+    }
+    let scale_w = bw / width
+    let scale_h = bh / height
+    let scale = if scale_w < scale_h { scale_w } else { scale_h }
+    let sw = width * scale
+    let sh = height * scale
+    out[0] = bx + (bw - sw) * 0.5
+    out[1] = by + (bh - sh) * 0.5
+    out[2] = sw
+    out[3] = sh
+    0
+}
+
+pub fn rect_snap(x: f64, y: f64, width: f64, height: f64, cx: f64, cy: f64, cw: f64, ch: f64, threshold: f64, mut out: [f64]) -> i32 {
+    if out.len() != 4 { return 2 }
+    let limit = if threshold < 0.0 { -threshold } else { threshold }
+    let sx = x
+    let sy = y
+    sx = snap_edge(sx, width, cx, cw, limit)
+    sy = snap_edge(sy, height, cy, ch, limit)
+    out[0] = sx
+    out[1] = sy
+    out[2] = width
+    out[3] = height
+    0
+}
+
+priv fn snap_edge(origin: f64, extent: f64, canvas_origin: f64, canvas_extent: f64, threshold: f64) -> f64 {
+    let result = origin
+    let targets_mid = canvas_origin + canvas_extent * 0.5
+    let targets_end = canvas_origin + canvas_extent
+    if abs_f64(origin - canvas_origin) <= threshold { result = canvas_origin }
+    if abs_f64(origin + extent - canvas_origin) <= threshold { result = canvas_origin - extent }
+    if abs_f64(origin - targets_mid) <= threshold { result = targets_mid }
+    if abs_f64(origin + extent - targets_mid) <= threshold { result = targets_mid - extent }
+    if abs_f64(origin - targets_end) <= threshold { result = targets_end }
+    if abs_f64(origin + extent - targets_end) <= threshold { result = targets_end - extent }
+    result
+}
+
+priv fn clamp_f64(value: f64, low: f64, high: f64) -> f64 {
+    if value < low { low } else if value > high { high } else { value }
+}
+
+priv fn abs_f64(value: f64) -> f64 {
+    if value < 0.0 { -value } else { value }
+}
+
+test "source kinds and stream schemes match the frozen core rules" {
+    assert source_kind("mic") == 4 && source_kind("unknown") == 0
+    assert source_is_audio(4) && source_is_audio(7) && !source_is_audio(3)
+    assert !encoder_hardware(0) && encoder_hardware(1)
+    assert stream_scheme("rtmp://live.twitch.tv/app", 4) == 1
+    assert stream_scheme("rtmps://fa723fc1b171.global-contribute.live-video.net/app", 4) == 2
+    assert stream_scheme("rtmp://localhost/live", 0) == 0
+    assert stream_scheme("https://example.invalid/live", 4) == 3
+}
+
+pub fn bench_rect_snap(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    let out = Vec.filled<f64>(4, 0.0)
+    while b.step() {
+        rect_snap(3.0, 4.0, 200.0, 100.0, 0.0, 0.0, 1920.0, 1080.0, 5.0, mut out)
+        acc = acc.wrapping_add(out[0].to_u64())
+    }
+    acc
+}
+
+test "rect geometry matches the frozen intersection clamp fit and snap cases" {
+    let out = Vec.filled<f64>(4, 0.0)
+    assert rect_intersection(10.0, 10.0, 100.0, 50.0, 50.0, 30.0, 100.0, 100.0, mut out) == 0
+    assert out[0] == 50.0 && out[1] == 30.0 && out[2] == 60.0 && out[3] == 30.0
+    assert rect_intersection(0.0, 0.0, 10.0, 10.0, 20.0, 20.0, 5.0, 5.0, mut out) == 1
+    assert rect_clamp(10.0, 10.0, 100.0, 50.0, 0.0, 0.0, 80.0, 80.0, mut out) == 0
+    assert out[0] == 0.0 && out[1] == 10.0 && out[2] == 80.0 && out[3] == 50.0
+    assert rect_fit(640.0, 480.0, 0.0, 0.0, 1920.0, 1080.0, mut out) == 0
+    assert out[2] == 1440.0 && out[3] == 1080.0
+    assert rect_fit(0.0, 10.0, 0.0, 0.0, 1920.0, 1080.0, mut out) == 0
+    assert out[2] == 0.0 && out[3] == 0.0
+    assert rect_snap(3.0, 4.0, 200.0, 100.0, 0.0, 0.0, 1920.0, 1080.0, 5.0, mut out) == 0
+    assert out[0] == 0.0 && out[1] == 0.0
+    assert rect_snap(1718.0, 4.0, 200.0, 100.0, 0.0, 0.0, 1920.0, 1080.0, 5.0, mut out) == 0
+    assert out[0] == 1720.0 && out[1] == 0.0
+    assert rect_contains(0.0, 0.0, 1920.0, 1080.0, 1920.0, 1080.0)
+    assert !rect_contains(0.0, 0.0, 1920.0, 1080.0, -0.1, 0.0)
+}
