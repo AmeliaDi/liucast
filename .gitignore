@@ -18,7 +18,7 @@ target/
 *.ilk
 *.exp
 
-# ── Toolchain Blood 0.0.23: salidas locales fuera de target/ ───────────
+# ── Toolchain Blood 0.0.30: salidas locales fuera de target/ ───────────
 # build.rs emite staticlib/DLL y header en OUT_DIR (bajo target/);
 # estas reglas cubren builds manuales con `blood build` dentro de blood/.
 blood/**/out/
