@@ -36,6 +36,7 @@ pub(crate) fn from_dpi(dpi: u32) -> u16 {
 }
 
 /// Convert an integer buffer scale (1 = 100 %, 2 = 200 %) into UI scale.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn from_buffer_scale(factor: i32) -> u16 {
     snap((factor.max(1) as u16).saturating_mul(100))
 }
@@ -59,6 +60,7 @@ pub(crate) fn to_physical_usize(logical: usize) -> usize {
 }
 
 /// Map a physical pointer coordinate back to logical layout space.
+#[allow(dead_code)]
 pub(crate) fn to_logical(physical: i32) -> i32 {
     let scale = i32::from(percent()).max(1);
     ((i64::from(physical) * 100) / i64::from(scale)) as i32
@@ -92,6 +94,7 @@ pub(crate) fn from_environment() -> Option<u16> {
 }
 
 /// Parse `Xft.dpi` from an X resource manager string.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn dpi_from_xrm(resources: &str) -> Option<u32> {
     for line in resources.lines() {
         let line = line.trim();
@@ -128,7 +131,10 @@ mod tests {
         assert_eq!(from_dpi(168), 175);
         assert_eq!(from_dpi(192), 200);
         assert_eq!(from_buffer_scale(2), 200);
-        assert_eq!(dpi_from_xrm("Xft.dpi:\t144\nXft.antialias:\t1\n"), Some(144));
+        assert_eq!(
+            dpi_from_xrm("Xft.dpi:\t144\nXft.antialias:\t1\n"),
+            Some(144)
+        );
     }
 
     #[test]

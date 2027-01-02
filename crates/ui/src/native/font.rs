@@ -11,14 +11,14 @@
 //! declare the new render modules, so they are included here until that
 //! split lands.
 
-#[path = "scale.rs"]
-pub(crate) mod scale;
 #[path = "freetype.rs"]
 mod freetype;
 #[path = "icons.rs"]
 pub(crate) mod icons;
 #[path = "preview.rs"]
 pub(crate) mod preview;
+#[path = "scale.rs"]
+pub(crate) mod scale;
 #[cfg(target_os = "linux")]
 #[path = "wayland.rs"]
 pub(crate) mod wayland;

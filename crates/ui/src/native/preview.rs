@@ -22,12 +22,7 @@ pub(crate) struct DestRect {
 }
 
 /// Compute the destination rectangle of a source frame inside `well`.
-pub(crate) fn fit_rect(
-    well: DestRect,
-    src_w: u32,
-    src_h: u32,
-    mode: PreviewFit,
-) -> DestRect {
+pub(crate) fn fit_rect(well: DestRect, src_w: u32, src_h: u32, mode: PreviewFit) -> DestRect {
     if well.w <= 0 || well.h <= 0 || src_w == 0 || src_h == 0 {
         return DestRect {
             x: well.x,
@@ -164,16 +159,29 @@ fn copy_1to1(
             if dx < 0 || dx >= dst_width as i32 {
                 continue;
             }
-            dst[dy as usize * dst_width + dx as usize] = src[row as usize * src_w as usize + col as usize];
+            dst[dy as usize * dst_width + dx as usize] =
+                src[row as usize * src_w as usize + col as usize];
         }
     }
 }
 
-fn sample_box(src: &[u32], src_w: u32, src_h: u32, col: i32, row: i32, dest_w: i32, dest_h: i32) -> u32 {
+fn sample_box(
+    src: &[u32],
+    src_w: u32,
+    src_h: u32,
+    col: i32,
+    row: i32,
+    dest_w: i32,
+    dest_h: i32,
+) -> u32 {
     let x0 = (col as u32 * src_w) / dest_w as u32;
     let y0 = (row as u32 * src_h) / dest_h as u32;
-    let x1 = (((col + 1) as u32 * src_w) / dest_w as u32).max(x0 + 1).min(src_w);
-    let y1 = (((row + 1) as u32 * src_h) / dest_h as u32).max(y0 + 1).min(src_h);
+    let x1 = (((col + 1) as u32 * src_w) / dest_w as u32)
+        .max(x0 + 1)
+        .min(src_w);
+    let y1 = (((row + 1) as u32 * src_h) / dest_h as u32)
+        .max(y0 + 1)
+        .min(src_h);
     let mut r = 0_u32;
     let mut g = 0_u32;
     let mut b = 0_u32;
@@ -254,8 +262,8 @@ mod tests {
             PreviewFit::OneToOne,
             0x0011_1111,
         );
-        assert_eq!(dst[1 * 4 + 1], 0x00ff_0000);
-        assert_eq!(dst[1 * 4 + 2], 0x0000_ff00);
+        assert_eq!(dst[4 + 1], 0x00ff_0000);
+        assert_eq!(dst[4 + 2], 0x0000_ff00);
         assert_eq!(dst[2 * 4 + 1], 0x0000_00ff);
         assert_eq!(dst[2 * 4 + 2], 0x00ff_ffff);
         assert_eq!(dst[0], 0x0011_1111);

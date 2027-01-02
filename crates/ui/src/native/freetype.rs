@@ -129,6 +129,7 @@ unsafe impl Send for Engine {}
 
 static ENGINE: OnceLock<Option<Mutex<Engine>>> = OnceLock::new();
 
+#[allow(dead_code)]
 pub(crate) fn available() -> bool {
     engine().is_some()
 }
@@ -175,7 +176,13 @@ impl Engine {
         }))
     }
 
-    fn raster_uncached(&mut self, ch: char, px: i32, mono: bool, bold: bool) -> Option<GlyphBitmap> {
+    fn raster_uncached(
+        &mut self,
+        ch: char,
+        px: i32,
+        mono: bool,
+        bold: bool,
+    ) -> Option<GlyphBitmap> {
         let face = if mono {
             self.mono
         } else if bold {
@@ -228,8 +235,19 @@ impl Drop for Engine {
     }
 }
 
+fn ft_long_to_i32(value: c_long) -> i32 {
+    #[cfg(windows)]
+    {
+        value
+    }
+    #[cfg(not(windows))]
+    {
+        i32::try_from(value).unwrap_or(i32::MAX)
+    }
+}
+
 fn compose_slot(slot: &FtGlyphSlotRec, px: i32, mono: bool) -> GlyphBitmap {
-    let advance_px = ((slot.advance.x + 32) >> 6).max(1) as i32;
+    let advance_px = ft_long_to_i32(((slot.advance.x + 32) >> 6).max(1));
     let height = px + 4;
     let bitmap_w = slot.bitmap.width as i32;
     let bitmap_h = slot.bitmap.rows as i32;

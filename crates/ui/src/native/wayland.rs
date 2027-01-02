@@ -104,7 +104,9 @@ impl Library {
     fn open() -> Result<Self, UiError> {
         let handle = unsafe { dlopen(c"libwayland-client.so.0".as_ptr(), 1) };
         if handle.is_null() {
-            Err(UiError::Unsupported("libwayland-client.so.0 is unavailable"))
+            Err(UiError::Unsupported(
+                "libwayland-client.so.0 is unavailable",
+            ))
         } else {
             Ok(Self(handle))
         }
@@ -122,7 +124,9 @@ impl Library {
     fn interface(&self, name: &CStr) -> Result<*const WlInterface, UiError> {
         let pointer = unsafe { dlsym(self.0, name.as_ptr()) };
         if pointer.is_null() {
-            Err(UiError::Unsupported("libwayland-client is missing interfaces"))
+            Err(UiError::Unsupported(
+                "libwayland-client is missing interfaces",
+            ))
         } else {
             Ok(pointer.cast())
         }
@@ -156,7 +160,8 @@ struct Api {
         u32,
         *mut WlArgument,
     ) -> *mut c_void,
-    proxy_add_listener: unsafe extern "C" fn(*mut c_void, *const *const c_void, *mut c_void) -> c_int,
+    proxy_add_listener:
+        unsafe extern "C" fn(*mut c_void, *const *const c_void, *mut c_void) -> c_int,
     proxy_destroy: unsafe extern "C" fn(*mut c_void),
     proxy_get_version: unsafe extern "C" fn(*mut c_void) -> u32,
     wl_display_interface: *const WlInterface,
@@ -586,7 +591,9 @@ impl WaylandBackend {
             ];
             (self.api.proxy_add_listener)(self.registry, listener.as_ptr(), data);
             (self.api.display_roundtrip)(self.display);
-            if self.shared.compositor_name == 0 || self.shared.shm_name == 0 || self.shared.wm_base_name == 0
+            if self.shared.compositor_name == 0
+                || self.shared.shm_name == 0
+                || self.shared.wm_base_name == 0
             {
                 return Err(UiError::Unsupported(
                     "Wayland compositor/shm/xdg_wm_base missing",
@@ -653,12 +660,7 @@ impl WaylandBackend {
                 0,
                 surface_args.as_mut_ptr(),
             );
-            let mut xdg_args = [
-                WlArgument { n: 0 },
-                WlArgument {
-                    o: self.surface,
-                },
-            ];
+            let mut xdg_args = [WlArgument { n: 0 }, WlArgument { o: self.surface }];
             self.xdg_surface = (self.api.proxy_marshal_array_flags)(
                 self.wm_base,
                 2,
@@ -680,9 +682,7 @@ impl WaylandBackend {
                 return Err(UiError::Unsupported("Wayland window creation failed"));
             }
             let title = CString::new("LiuCast - estudio local").unwrap();
-            let mut title_args = [WlArgument {
-                s: title.as_ptr(),
-            }];
+            let mut title_args = [WlArgument { s: title.as_ptr() }];
             (self.api.proxy_marshal_array_flags)(
                 self.toplevel,
                 2,
@@ -842,7 +842,11 @@ impl WaylandBackend {
                 close(fd);
                 return Err(UiError::Unsupported("Wayland shm mmap failed"));
             }
-            let mut pool_args = [WlArgument { n: 0 }, WlArgument { h: fd }, WlArgument { i: bytes as i32 }];
+            let mut pool_args = [
+                WlArgument { n: 0 },
+                WlArgument { h: fd },
+                WlArgument { i: bytes as i32 },
+            ];
             self.pool = (self.api.proxy_marshal_array_flags)(
                 self.shm,
                 0,
@@ -910,7 +914,8 @@ impl WaylandBackend {
             if logical_w != self.logical_width || logical_h != self.logical_height {
                 self.logical_width = logical_w.clamp(MIN_WIDTH, MAX_WIDTH);
                 self.logical_height = logical_h.clamp(MIN_HEIGHT, MAX_HEIGHT);
-                let (phys_w, phys_h) = scale::physical_size(self.logical_width, self.logical_height);
+                let (phys_w, phys_h) =
+                    scale::physical_size(self.logical_width, self.logical_height);
                 let _ = self.resize_buffer(phys_w, phys_h);
                 self.interaction.request_redraw();
             }
@@ -1047,7 +1052,11 @@ impl WaylandBackend {
             return Err(UiError::Unsupported("Wayland framebuffer is unavailable"));
         }
         unsafe {
-            ptr::copy_nonoverlapping(rendered.pixels.as_ptr(), self.pixels, self.width * self.height);
+            ptr::copy_nonoverlapping(
+                rendered.pixels.as_ptr(),
+                self.pixels,
+                self.width * self.height,
+            );
             let mut attach = [
                 WlArgument { o: self.buffer },
                 WlArgument { i: 0 },
@@ -1203,7 +1212,11 @@ unsafe extern "C" fn surface_leave(
 ) {
 }
 
-unsafe extern "C" fn surface_preferred_scale(data: *mut c_void, _surface: *mut c_void, factor: i32) {
+unsafe extern "C" fn surface_preferred_scale(
+    data: *mut c_void,
+    _surface: *mut c_void,
+    factor: i32,
+) {
     let shared = &mut *(data as *mut Shared);
     if factor > 0 {
         shared.output_scale = factor;
@@ -1310,11 +1323,9 @@ unsafe extern "C" fn pointer_axis(
     }
     let shared = &mut *(data as *mut Shared);
     let delta = if value > 0 { -1 } else { 1 };
-    shared.events.push_back(RawInput::Wheel(
-        shared.pointer_x,
-        shared.pointer_y,
-        delta,
-    ));
+    shared
+        .events
+        .push_back(RawInput::Wheel(shared.pointer_x, shared.pointer_y, delta));
 }
 
 unsafe extern "C" fn keyboard_keymap(
@@ -1449,7 +1460,11 @@ fn evdev_char(code: u32, shift: bool) -> Option<char> {
         57 => ' ',
         _ => return None,
     };
-    Some(if shift { plain.to_ascii_uppercase() } else { plain })
+    Some(if shift {
+        plain.to_ascii_uppercase()
+    } else {
+        plain
+    })
 }
 
 #[cfg(test)]
@@ -1458,7 +1473,12 @@ mod tests {
 
     #[test]
     fn wayland_library_and_xdg_interfaces_are_self_consistent() {
-        assert_eq!(unsafe { CStr::from_ptr(XDG_WM_BASE.name) }.to_str().unwrap(), "xdg_wm_base");
+        assert_eq!(
+            unsafe { CStr::from_ptr(XDG_WM_BASE.name) }
+                .to_str()
+                .unwrap(),
+            "xdg_wm_base"
+        );
         assert_eq!(XDG_TOPLEVEL.method_count, 14);
         if Library::open().is_ok() {
             let api = Api::load().expect("wayland symbols");

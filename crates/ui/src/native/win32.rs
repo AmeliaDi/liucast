@@ -404,7 +404,9 @@ impl Win32Backend {
             }
             let dpi = GetDpiForWindow(backend.window);
             if dpi > 0 {
-                scale::set_percent(scale::from_environment().unwrap_or_else(|| scale::from_dpi(dpi)));
+                scale::set_percent(
+                    scale::from_environment().unwrap_or_else(|| scale::from_dpi(dpi)),
+                );
             }
             let (phys_w, phys_h) = scale::physical_size(WIDE_WIDTH, WIDE_HEIGHT);
             backend.width = phys_w.clamp(MIN_WIDTH, MAX_WIDTH);

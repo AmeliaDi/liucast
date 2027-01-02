@@ -103,7 +103,11 @@ pub(crate) fn draw_icon(
 
 fn strokes(icon: Icon) -> &'static [(f32, f32, f32, f32)] {
     match icon {
-        Icon::Play => &[(8.0, 6.0, 8.0, 18.0), (8.0, 6.0, 18.0, 12.0), (8.0, 18.0, 18.0, 12.0)],
+        Icon::Play => &[
+            (8.0, 6.0, 8.0, 18.0),
+            (8.0, 6.0, 18.0, 12.0),
+            (8.0, 18.0, 18.0, 12.0),
+        ],
         Icon::Stop => &[
             (7.0, 7.0, 17.0, 7.0),
             (17.0, 7.0, 17.0, 17.0),
@@ -120,7 +124,11 @@ fn strokes(icon: Icon) -> &'static [(f32, f32, f32, f32)] {
             (6.0, 12.0, 7.5, 8.0),
             (7.5, 8.0, 12.0, 6.0),
         ],
-        Icon::Cut => &[(6.0, 12.0, 18.0, 12.0), (14.0, 8.0, 18.0, 12.0), (14.0, 16.0, 18.0, 12.0)],
+        Icon::Cut => &[
+            (6.0, 12.0, 18.0, 12.0),
+            (14.0, 8.0, 18.0, 12.0),
+            (14.0, 16.0, 18.0, 12.0),
+        ],
         Icon::Plus => &[(12.0, 6.0, 12.0, 18.0), (6.0, 12.0, 18.0, 12.0)],
         Icon::Minus => &[(6.0, 12.0, 18.0, 12.0)],
         Icon::Close => &[(7.0, 7.0, 17.0, 17.0), (17.0, 7.0, 7.0, 17.0)],
@@ -175,15 +183,7 @@ fn strokes(icon: Icon) -> &'static [(f32, f32, f32, f32)] {
     }
 }
 
-fn stroke_line(
-    coverage: &mut [u8],
-    size: i32,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    stroke: f32,
-) {
+fn stroke_line(coverage: &mut [u8], size: i32, x0: f32, y0: f32, x1: f32, y1: f32, stroke: f32) {
     let radius = stroke * 0.5;
     let min_x = (x0.min(x1) - radius - 1.0).floor().max(0.0) as i32;
     let max_x = (x0.max(x1) + radius + 1.0).ceil().min(size as f32 - 1.0) as i32;
