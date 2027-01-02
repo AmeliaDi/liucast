@@ -39,6 +39,18 @@ pub fn dag_order(input: [u32], mut output: [u32]) -> i32 {
     if input.len() > 0 && input[0] == 41 { return liucast_dag.bypass_scope(input, mut output) }
     if input.len() > 0 && input[0] == 42 { return liucast_dag.branch_targets(input, mut output) }
     if input.len() > 0 && input[0] == 43 { return liucast_dag.macro_budget(input, mut output) }
+    if input.len() > 0 && input[0] == 44 { return liucast_nodes.conversion_abi(input, mut output) }
+    if input.len() > 0 && input[0] == 45 { return liucast_nodes.resolve_abi(input, mut output) }
+    if input.len() > 0 && input[0] == 46 { return liucast_presets.preset_abi(input, mut output) }
+    if input.len() > 0 && input[0] == 47 { return liucast_nodes.param_abi(input, mut output) }
+    if input.len() > 0 && input[0] == 48 { return liucast_nodes.availability_abi(input, mut output) }
+    if input.len() > 0 && input[0] == 49 { return liucast_flv.header(input, mut output) }
+    if input.len() > 0 && input[0] == 50 { return liucast_flv.tag_header(input, mut output) }
+    if input.len() > 0 && input[0] == 51 { return liucast_scale.plan(input, mut output) }
+    if input.len() > 0 && input[0] == 52 { return liucast_stream.reconnect_delay(input, mut output) }
+    if input.len() > 0 && input[0] == 53 { return liucast_detect.recommend(input, mut output) }
+    if input.len() > 0 && input[0] == 54 { return liucast_adts.header(input, mut output) }
+    if input.len() > 0 && input[0] == 55 { return liucast_rtmp.basic_header_len(input, mut output) }
     liucast_dag.order(input, mut output)
 }
 

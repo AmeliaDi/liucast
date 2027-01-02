@@ -221,11 +221,38 @@ pub fn parse_kind(type_name: str, kind: str) -> u32 {
     255
 }
 
-// ABI candidate v44: [44, from_payload, to_payload] -> [44, conversion].
+// ABI v44: [44, from_payload, to_payload] -> [44, conversion].
 pub fn conversion_abi(input: [u32], mut output: [u32]) -> i32 {
     if input.len() != 3 || output.len() != 2 || input[0] != 44 { return 1 }
     output[0] = 44
     output[1] = declared_conversion(input[1], input[2])
+    0
+}
+
+// ABI v45: [45, out_kind, out_codec, out_payload, in_kind, in_codec, in_payload]
+// -> [45, status, conversion]. status 0 ok, 1 kind, 2 codec, 3 undeclared.
+pub fn resolve_abi(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 7 || output.len() != 3 || input[0] != 45 { return 1 }
+    let status = resolve_conversion(input[1], input[2], input[3], input[4], input[5], input[6])
+    output[0] = 45
+    output[1] = status
+    output[2] = if status == 0 { declared_conversion(input[3], input[6]) } else { 255 }
+    0
+}
+
+// ABI v47: [47, key_len, value_len] -> [47, ok]
+pub fn param_abi(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 3 || output.len() != 2 || input[0] != 47 { return 1 }
+    output[0] = 47
+    output[1] = if param_ok(input[1], input[2]) { 1 } else { 0 }
+    0
+}
+
+// ABI v48: [48, family, variant, linux] -> [48, 0 live / 1 contract / 2 unavailable]
+pub fn availability_abi(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 4 || output.len() != 2 || input[0] != 48 || input[3] > 1 { return 1 }
+    output[0] = 48
+    output[1] = nominal_availability(input[1], input[2], input[3])
     0
 }
 
@@ -291,4 +318,16 @@ test "conversion ABI writes only a complete reply" {
     assert output[0] == 44 && output[1] == 6
     assert conversion_abi([44, 2], mut output) == 1
     assert output[0] == 44
+    let resolved = Vec.filled<u32>(3, 99)
+    assert resolve_abi([45, 1, 0, 2, 1, 1, 5], mut resolved) == 0
+    assert resolved[0] == 45 && resolved[1] == 0 && resolved[2] == 6
+    assert resolve_abi([45, 1, 1, 5, 1, 2, 5], mut resolved) == 0
+    assert resolved[1] == 2
+    let params = Vec.filled<u32>(2, 99)
+    assert param_abi([47, 5, 4], mut params) == 0 && params[1] == 1
+    assert param_abi([47, 0, 1], mut params) == 0 && params[1] == 0
+    let avail = Vec.filled<u32>(2, 99)
+    assert availability_abi([48, 4, 4, 1], mut avail) == 0 && avail[1] == 1
+    assert availability_abi([48, 4, 6, 1], mut avail) == 0 && avail[1] == 0
+    assert availability_abi([48, 4, 6, 0], mut avail) == 0 && avail[1] == 2
 }

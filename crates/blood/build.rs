@@ -13,6 +13,15 @@ fn main() {
     println!("cargo:rerun-if-changed=../../blood/core/catalog.blood");
     println!("cargo:rerun-if-changed=../../blood/core/tools.blood");
     println!("cargo:rerun-if-changed=../../blood/core/graph.blood");
+    println!("cargo:rerun-if-changed=../../blood/core/nodes.blood");
+    println!("cargo:rerun-if-changed=../../blood/core/config.blood");
+    println!("cargo:rerun-if-changed=../../blood/core/presets.blood");
+    println!("cargo:rerun-if-changed=../../blood/engine/flv.blood");
+    println!("cargo:rerun-if-changed=../../blood/engine/scale.blood");
+    println!("cargo:rerun-if-changed=../../blood/engine/stream.blood");
+    println!("cargo:rerun-if-changed=../../blood/engine/detect.blood");
+    println!("cargo:rerun-if-changed=../../blood/engine/adts.blood");
+    println!("cargo:rerun-if-changed=../../blood/engine/rtmp.blood");
     println!("cargo:rustc-check-cfg=cfg(blood_stub)");
     println!("cargo:rustc-check-cfg=cfg(blood_skip_build)");
     println!("cargo:rerun-if-env-changed=BLOOD");

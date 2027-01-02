@@ -9,19 +9,22 @@ use std::sync::OnceLock;
 
 mod engine;
 pub use engine::{
-    compile_fragment, dag_branch_masks, dag_branch_targets, dag_bypass_scope, dag_classify_rewires,
-    dag_compile, dag_degradation, dag_macro_budget, dag_order, dag_plan, dag_primary_route,
-    dag_primary_source_route, dag_reachability, dag_reaches, dag_rgb_stages, dag_solo_scope,
-    dag_validate_rewires, ebml_append_track_entry, ebml_block, ebml_cluster_prefix,
-    ebml_document_prefix, ebml_element_prefix, ebml_header, ebml_read_element,
-    ebml_streaming_header, ebml_track, ebml_track_kind, ebml_track_media, ebml_uint, mask_rgba,
-    mp4_box, mp4_fragment_fields, mp4_movie_init, mp4_run_samples, mp4_sample_entry,
-    mp4_track_init, pace_video, replay_start, shade_rgba, widget_branch, widget_events,
-    widget_metrics, widget_profile_order, widget_raster, widget_theme, DagAvailability, DagBypass,
-    DagDependency, DagEffectiveness, DagMedia, DagOrderError, DagRewireMode, DagStep, EbmlElement,
-    EbmlHeader, EbmlTrackKind, EbmlTrackMedia, FragmentLanguage, Mp4Box, Mp4FragmentBox,
-    Mp4FragmentFields, Mp4Sample, Mp4TrackInit, RgbStage, RgbStages, VideoPacing,
-    WidgetEventTarget, WidgetMetric, WidgetProfileNode, WIDGET_PROFILE_LIMIT,
+    compile_fragment, dag_adts_header, dag_branch_masks, dag_branch_targets, dag_bypass_scope,
+    dag_classify_rewires, dag_compile, dag_declared_conversion, dag_degradation, dag_flv_header,
+    dag_flv_tag_header, dag_macro_budget, dag_nominal_availability, dag_order, dag_param_ok,
+    dag_plan, dag_preset_topology, dag_primary_route, dag_primary_source_route, dag_reachability,
+    dag_reaches, dag_recommend_gpus, dag_reconnect_delay, dag_resolve_conversion, dag_rgb_stages,
+    dag_rtmp_basic_header_len, dag_scale_plan, dag_solo_scope, dag_validate_rewires,
+    ebml_append_track_entry, ebml_block, ebml_cluster_prefix, ebml_document_prefix,
+    ebml_element_prefix, ebml_header, ebml_read_element, ebml_streaming_header, ebml_track,
+    ebml_track_kind, ebml_track_media, ebml_uint, mask_rgba, mp4_box, mp4_fragment_fields,
+    mp4_movie_init, mp4_run_samples, mp4_sample_entry, mp4_track_init, pace_video, replay_start,
+    shade_rgba, widget_branch, widget_events, widget_metrics, widget_profile_order, widget_raster,
+    widget_theme, DagAvailability, DagBypass, DagDependency, DagEffectiveness, DagMedia,
+    DagOrderError, DagRewireMode, DagStep, EbmlElement, EbmlHeader, EbmlTrackKind, EbmlTrackMedia,
+    FragmentLanguage, Mp4Box, Mp4FragmentBox, Mp4FragmentFields, Mp4Sample, Mp4TrackInit, RgbStage,
+    RgbStages, VideoPacing, WidgetEventTarget, WidgetMetric, WidgetProfileNode,
+    WIDGET_PROFILE_LIMIT,
 };
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1094,5 +1097,49 @@ mod tests {
                 .gain_milli,
             0
         );
+    }
+
+    #[test]
+    fn planning_abi_v44_to_v55_matches_frozen_rules() {
+        if cfg!(blood_stub) || cfg!(blood_skip_build) {
+            return;
+        }
+        assert_eq!(dag_declared_conversion(2, 5).unwrap(), Some(6));
+        assert_eq!(dag_declared_conversion(6, 1).unwrap(), None);
+        assert_eq!(
+            dag_resolve_conversion(1, 0, 2, 1, 1, 5).unwrap(),
+            (0, Some(6))
+        );
+        assert_eq!(dag_resolve_conversion(1, 1, 5, 1, 2, 5).unwrap().0, 2);
+        let twitch = dag_preset_topology(1).unwrap();
+        assert_eq!(&twitch[..3], &[46, 5, 5]);
+        assert!(dag_param_ok(5, 4).unwrap());
+        assert!(!dag_param_ok(0, 1).unwrap());
+        assert_eq!(dag_nominal_availability(4, 6, true).unwrap(), 0);
+        assert_eq!(dag_nominal_availability(4, 6, false).unwrap(), 2);
+        assert_eq!(
+            dag_flv_header(true, true).unwrap(),
+            [b'F', b'L', b'V', 1, 5, 0, 0, 0, 9, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            dag_flv_tag_header(9, 0x0102_0304, 5).unwrap(),
+            [9, 0, 0, 5, 2, 3, 4, 1, 0, 0, 0]
+        );
+        assert_eq!(
+            dag_scale_plan(1920, 1080, 1080, 1920, 0).unwrap(),
+            [656, 0, 608, 1080, 0, 0, 1080, 1920, 1]
+        );
+        assert_eq!(dag_reconnect_delay(2, 100, 350).unwrap(), 350);
+        assert_eq!(
+            dag_recommend_gpus(&[(1, 1), (2, 0)]).unwrap(),
+            (Some(1), Some(0))
+        );
+        assert_eq!(
+            dag_adts_header(&[0xff, 0xf1, 0x4c, 0x80, 0x10, 0xff, 0xfc]).unwrap(),
+            (7, 135)
+        );
+        assert_eq!(dag_rtmp_basic_header_len(3).unwrap(), 1);
+        assert_eq!(dag_rtmp_basic_header_len(64).unwrap(), 2);
+        assert_eq!(dag_rtmp_basic_header_len(320).unwrap(), 3);
     }
 }

@@ -40,6 +40,15 @@ priv fn write_edge(mut output: [u32], at: u64, from: u32, from_port: u32, to: u3
     output[at + 3] = to_port
 }
 
+// ABI v46: [46, preset_id] -> [46, nodes, edges, node rows ×6, edges ×4]
+pub fn preset_abi(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 2 || input[0] != 46 { return 2 }
+    let status = emit(input[1], mut output)
+    if status != 0 { return status }
+    output[0] = 46
+    0
+}
+
 // Reply: [id, nodes, edges, node_rows..., edge_rows...]
 pub fn emit(id: u32, mut output: [u32]) -> i32 {
     let nodes = node_count(id)
@@ -107,4 +116,7 @@ test "preset names and packed graphs match the frozen studio presets" {
     assert emit(2, mut dual) == 0 && dual[23] == 2
     let bad = Vec.filled<u32>(3, 99)
     assert emit(9, mut bad) == 2 && bad[0] == 99
+    let wired = Vec.filled<u32>(53, 0)
+    assert preset_abi([46, 1], mut wired) == 0
+    assert wired[0] == 46 && wired[1] == 5 && wired[2] == 5
 }

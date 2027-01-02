@@ -1,27 +1,27 @@
 namespace liucast_rtmp
 
 // Chunk basic-header length. Payload copies and sockets stay in Rust.
-// Requested ABI v50. Stream keys never enter this kernel.
+// Planning ABI v55. Stream keys never enter this kernel.
 
-// v50: [50, chunk_stream_id] -> [50, header_len]
+// v55: [55, chunk_stream_id] -> [55, header_len]
 pub fn basic_header_len(input: [u32], mut output: [u32]) -> i32 {
-    if input.len() != 2 || output.len() != 2 || input[0] != 50 { return 2 }
+    if input.len() != 2 || output.len() != 2 || input[0] != 55 { return 2 }
     let id = input[1]
     if id < 2 || id > 65599 { return 2 }
-    output[0] = 50
+    output[0] = 55
     output[1] = if id < 64 { 1 } else if id < 320 { 2 } else { 3 }
     0
 }
 
 test "basic header grows with the chunk stream id" {
     let output = Vec.filled<u32>(2, 99)
-    let one: [u32] = [50, 6]
+    let one: [u32] = [55, 6]
     assert basic_header_len(one, mut output) == 0
     assert output[1] == 1
-    let two: [u32] = [50, 64]
+    let two: [u32] = [55, 64]
     assert basic_header_len(two, mut output) == 0
     assert output[1] == 2
-    let three: [u32] = [50, 320]
+    let three: [u32] = [55, 320]
     assert basic_header_len(three, mut output) == 0
     assert output[1] == 3
 }

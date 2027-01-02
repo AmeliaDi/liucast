@@ -1624,6 +1624,221 @@ fn check_dag_edges(
     Ok(())
 }
 
+/// Planning ABI v44: declared payload conversion, or `None` when undeclared.
+pub fn dag_declared_conversion(from: u32, to: u32) -> Result<Option<u32>, DagOrderError> {
+    let mut reply = [0; 2];
+    dag_call(&[44, from, to], &mut reply)?;
+    if reply[0] != 44 {
+        return Err(invalid_dag_reply());
+    }
+    Ok((reply[1] != 255).then_some(reply[1]))
+}
+
+/// Planning ABI v45: port compatibility. Status 0 ok, 1 kind, 2 codec, 3 undeclared.
+pub fn dag_resolve_conversion(
+    out_kind: u32,
+    out_codec: u32,
+    out_payload: u32,
+    in_kind: u32,
+    in_codec: u32,
+    in_payload: u32,
+) -> Result<(u32, Option<u32>), DagOrderError> {
+    let mut reply = [0; 3];
+    dag_call(
+        &[
+            45,
+            out_kind,
+            out_codec,
+            out_payload,
+            in_kind,
+            in_codec,
+            in_payload,
+        ],
+        &mut reply,
+    )?;
+    if reply[0] != 45 || reply[1] > 3 {
+        return Err(invalid_dag_reply());
+    }
+    Ok((
+        reply[1],
+        (reply[1] == 0 && reply[2] != 255).then_some(reply[2]),
+    ))
+}
+
+/// Planning ABI v46: packed built-in preset topology. Titles stay in Rust.
+pub fn dag_preset_topology(preset_id: u32) -> Result<Vec<u32>, DagOrderError> {
+    let nodes = match preset_id {
+        1 => 5,
+        2 | 3 => 6,
+        _ => return Err(DagOrderError::Bounds),
+    };
+    let edges = if preset_id == 1 { 5 } else { 7 };
+    let mut reply = vec![0; 3 + nodes * 6 + edges * 4];
+    dag_call(&[46, preset_id], &mut reply)?;
+    if reply[0] != 46 || reply[1] != nodes as u32 || reply[2] != edges as u32 {
+        return Err(invalid_dag_reply());
+    }
+    Ok(reply)
+}
+
+/// Planning ABI v47: parameter key/value length gate.
+pub fn dag_param_ok(key_len: u32, value_len: u32) -> Result<bool, DagOrderError> {
+    let mut reply = [0; 2];
+    dag_call(&[47, key_len, value_len], &mut reply)?;
+    if reply[0] != 47 || reply[1] > 1 {
+        return Err(invalid_dag_reply());
+    }
+    Ok(reply[1] == 1)
+}
+
+/// Planning ABI v48: nominal node availability. 0 live, 1 contract, 2 unavailable.
+pub fn dag_nominal_availability(
+    family: u32,
+    variant: u32,
+    linux: bool,
+) -> Result<u32, DagOrderError> {
+    let mut reply = [0; 2];
+    dag_call(&[48, family, variant, u32::from(linux)], &mut reply)?;
+    if reply[0] != 48 || reply[1] > 2 {
+        return Err(invalid_dag_reply());
+    }
+    Ok(reply[1])
+}
+
+/// Planning ABI v49: 13-byte FLV file header.
+pub fn dag_flv_header(has_audio: bool, has_video: bool) -> Result<[u8; 13], DagOrderError> {
+    let mut reply = [0; 14];
+    dag_call(
+        &[49, u32::from(has_audio), u32::from(has_video)],
+        &mut reply,
+    )?;
+    if reply[0] != 49 || reply[1..].iter().any(|&byte| byte > 255) {
+        return Err(invalid_dag_reply());
+    }
+    let mut header = [0; 13];
+    for (slot, value) in header.iter_mut().zip(&reply[1..]) {
+        *slot = *value as u8;
+    }
+    Ok(header)
+}
+
+/// Planning ABI v50: 11-byte FLV tag header.
+pub fn dag_flv_tag_header(
+    tag_type: u8,
+    timestamp: u32,
+    body_len: u32,
+) -> Result<[u8; 11], DagOrderError> {
+    let mut reply = [0; 12];
+    dag_call(&[50, u32::from(tag_type), timestamp, body_len], &mut reply)?;
+    if reply[0] != 50 || reply[1..].iter().any(|&byte| byte > 255) {
+        return Err(invalid_dag_reply());
+    }
+    let mut header = [0; 11];
+    for (slot, value) in header.iter_mut().zip(&reply[1..]) {
+        *slot = *value as u8;
+    }
+    Ok(header)
+}
+
+/// Planning ABI v51: crop/letterbox plan. Pixel kernels stay in Rust.
+pub fn dag_scale_plan(
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+    mode: u32,
+) -> Result<[u32; 9], DagOrderError> {
+    let mut reply = [0; 11];
+    dag_call(
+        &[
+            51,
+            source_width,
+            source_height,
+            target_width,
+            target_height,
+            mode,
+        ],
+        &mut reply,
+    )?;
+    if reply[0] != 51 || reply[9] > 1 {
+        return Err(invalid_dag_reply());
+    }
+    Ok([
+        reply[1], reply[2], reply[3], reply[4], reply[5], reply[6], reply[7], reply[8], reply[9],
+    ])
+}
+
+/// Planning ABI v52: reconnect backoff in milliseconds.
+pub fn dag_reconnect_delay(
+    attempt: u32,
+    initial_ms: u64,
+    max_ms: u64,
+) -> Result<u64, DagOrderError> {
+    let mut reply = [0; 3];
+    dag_call(
+        &[
+            52,
+            attempt,
+            initial_ms as u32,
+            (initial_ms >> 32) as u32,
+            max_ms as u32,
+            (max_ms >> 32) as u32,
+        ],
+        &mut reply,
+    )?;
+    if reply[0] != 52 {
+        return Err(invalid_dag_reply());
+    }
+    Ok(u64::from(reply[1]) | (u64::from(reply[2]) << 32))
+}
+
+/// Planning ABI v53: composition/encoder GPU indices from probed flags.
+pub fn dag_recommend_gpus(
+    gpus: &[(u32, u32)],
+) -> Result<(Option<u32>, Option<u32>), DagOrderError> {
+    if gpus.len() > 64 {
+        return Err(DagOrderError::Bounds);
+    }
+    let mut input = Vec::with_capacity(2 + gpus.len() * 2);
+    input.extend([53, gpus.len() as u32]);
+    for &(integrated, backends) in gpus {
+        input.extend([integrated, backends]);
+    }
+    let mut reply = [0; 3];
+    dag_call(&input, &mut reply)?;
+    if reply[0] != 53 {
+        return Err(invalid_dag_reply());
+    }
+    let pick = |index: u32| (index != u32::MAX).then_some(index);
+    Ok((pick(reply[1]), pick(reply[2])))
+}
+
+/// Planning ABI v54: ADTS header and frame length. Payload copies stay in Rust.
+pub fn dag_adts_header(header: &[u8]) -> Result<(u32, u32), DagOrderError> {
+    if header.len() < 7 || header.len() > 9 {
+        return Err(DagOrderError::Bounds);
+    }
+    let mut input = Vec::with_capacity(1 + header.len());
+    input.push(54);
+    input.extend(header.iter().copied().map(u32::from));
+    let mut reply = [0; 3];
+    dag_call(&input, &mut reply)?;
+    if reply[0] != 54 {
+        return Err(invalid_dag_reply());
+    }
+    Ok((reply[1], reply[2]))
+}
+
+/// Planning ABI v55: RTMP basic-header length for a chunk stream id.
+pub fn dag_rtmp_basic_header_len(chunk_stream_id: u32) -> Result<u32, DagOrderError> {
+    let mut reply = [0; 2];
+    dag_call(&[55, chunk_stream_id], &mut reply)?;
+    if reply[0] != 55 || !(1..=3).contains(&reply[1]) {
+        return Err(invalid_dag_reply());
+    }
+    Ok(reply[1])
+}
+
 fn dag_call(input: &[u32], output: &mut [u32]) -> Result<(), DagOrderError> {
     let runtime = global_runtime().map_err(DagOrderError::Runtime)?;
     runtime.dag(input, output).map_err(|error| match error {

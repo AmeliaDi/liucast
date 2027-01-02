@@ -1,21 +1,21 @@
 namespace liucast_scale
 
 // Crop/letterbox plan only. Pixel kernels stay in Rust/SIMD.
-// Modes: 0 fill, 1 fit, 2 stretch. Requested ABI v46.
+// Modes: 0 fill, 1 fit, 2 stretch. Planning ABI v51.
 
 priv fn max1(value: u64) -> u64 {
     if value == 0 { 1 } else { value }
 }
 
-// v46: [46, sw, sh, tw, th, mode] -> [46, crop x,y,w,h, dest x,y,w,h, fills]
+// v51: [51, sw, sh, tw, th, mode] -> [51, crop x,y,w,h, dest x,y,w,h, fills]
 pub fn plan(input: [u32], mut output: [u32]) -> i32 {
-    if input.len() != 6 || output.len() != 11 || input[0] != 46 || input[5] > 2 { return 2 }
+    if input.len() != 6 || output.len() != 11 || input[0] != 51 || input[5] > 2 { return 2 }
     if input[1] == 0 || input[2] == 0 || input[3] == 0 || input[4] == 0 { return 2 }
     let source_w = input[1].to_u64()
     let source_h = input[2].to_u64()
     let target_w = input[3].to_u64()
     let target_h = input[4].to_u64()
-    output[0] = 46
+    output[0] = 51
     if input[5] == 2 {
         output[1] = 0
         output[2] = 0
@@ -76,7 +76,7 @@ pub fn plan(input: [u32], mut output: [u32]) -> i32 {
 
 test "fill crops landscape into portrait" {
     let output = Vec.filled<u32>(11, 99)
-    let fill: [u32] = [46, 1920, 1080, 1080, 1920, 0]
+    let fill: [u32] = [51, 1920, 1080, 1080, 1920, 0]
     assert plan(fill, mut output) == 0
     assert output[3] == 608 && output[4] == 1080 && output[1] == (1920 - 608) / 2
     assert output[7] == 1080 && output[8] == 1920 && output[9] == 1
@@ -84,17 +84,17 @@ test "fill crops landscape into portrait" {
 
 test "fit letterboxes and stretch covers" {
     let output = Vec.filled<u32>(11, 0)
-    let fit: [u32] = [46, 1920, 1080, 1080, 1920, 1]
+    let fit: [u32] = [51, 1920, 1080, 1080, 1920, 1]
     assert plan(fit, mut output) == 0
     assert output[7] == 1080 && output[8] == 608 && output[6] == (1920 - 608) / 2 && output[9] == 0
-    let stretch: [u32] = [46, 100, 50, 30, 70, 2]
+    let stretch: [u32] = [51, 100, 50, 30, 70, 2]
     assert plan(stretch, mut output) == 0
     assert output[3] == 100 && output[7] == 30 && output[8] == 70 && output[9] == 1
 }
 
 test "zero dimensions are rejected without a partial plan" {
     let output = Vec.filled<u32>(11, 99)
-    let zero: [u32] = [46, 0, 1080, 1080, 1920, 0]
+    let zero: [u32] = [51, 0, 1080, 1080, 1920, 0]
     assert plan(zero, mut output) == 2
     assert output[0] == 99
 }

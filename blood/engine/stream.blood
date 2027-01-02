@@ -1,16 +1,16 @@
 namespace liucast_stream
 
 // Reconnect backoff in milliseconds. Queueing and sockets stay in Rust.
-// Requested ABI v47.
+// Planning ABI v52.
 
-// v47: [47, attempt, initial_ms low/high, max_ms low/high] -> [47, delay low/high]
+// v52: [52, attempt, initial_ms low/high, max_ms low/high] -> [52, delay low/high]
 pub fn reconnect_delay(input: [u32], mut output: [u32]) -> i32 {
-    if input.len() != 6 || output.len() != 3 || input[0] != 47 { return 2 }
+    if input.len() != 6 || output.len() != 3 || input[0] != 52 { return 2 }
     let initial = input[2].to_u64() | (input[3].to_u64() << 32)
     let max = input[4].to_u64() | (input[5].to_u64() << 32)
     let delay = if initial < max { initial } else { max }
     if delay == 0 {
-        output[0] = 47
+        output[0] = 52
         output[1] = 0
         output[2] = 0
         return 0
@@ -27,7 +27,7 @@ pub fn reconnect_delay(input: [u32], mut output: [u32]) -> i32 {
         }
     }
     if delay > max { delay = max }
-    output[0] = 47
+    output[0] = 52
     output[1] = delay.to_u32()
     output[2] = (delay >> 32).to_u32()
     0
@@ -35,20 +35,20 @@ pub fn reconnect_delay(input: [u32], mut output: [u32]) -> i32 {
 
 test "backoff doubles until the cap" {
     let output = Vec.filled<u32>(3, 99)
-    let first: [u32] = [47, 0, 100, 0, 350, 0]
+    let first: [u32] = [52, 0, 100, 0, 350, 0]
     assert reconnect_delay(first, mut output) == 0
     assert output[1] == 100
-    let second: [u32] = [47, 1, 100, 0, 350, 0]
+    let second: [u32] = [52, 1, 100, 0, 350, 0]
     assert reconnect_delay(second, mut output) == 0
     assert output[1] == 200
-    let capped: [u32] = [47, 2, 100, 0, 350, 0]
+    let capped: [u32] = [52, 2, 100, 0, 350, 0]
     assert reconnect_delay(capped, mut output) == 0
     assert output[1] == 350
 }
 
 test "zero initial delay stays zero" {
     let output = Vec.filled<u32>(3, 99)
-    let frozen: [u32] = [47, 3, 0, 0, 5000, 0]
+    let frozen: [u32] = [52, 3, 0, 0, 5000, 0]
     assert reconnect_delay(frozen, mut output) == 0
     assert output[1] == 0 && output[2] == 0
 }
