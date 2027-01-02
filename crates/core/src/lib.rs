@@ -412,4 +412,67 @@ mod tests {
         assert_eq!(target.validate(), Ok(StreamServiceKind::Rtmp));
         assert!(!format!("{target:?}").contains("live_secret"));
     }
+
+    #[test]
+    fn source_kind_codec_and_url_scheme_are_frozen() {
+        for (kind, name) in [
+            (SourceKind::Display, "display"),
+            (SourceKind::Window, "window"),
+            (SourceKind::Camera, "camera"),
+            (SourceKind::AudioInput, "mic"),
+            (SourceKind::AudioOutput, "desktop_audio"),
+            (SourceKind::Image, "image"),
+            (SourceKind::Media, "media"),
+            (SourceKind::Color, "color"),
+            (SourceKind::Text, "text"),
+            (SourceKind::Browser, "browser"),
+        ] {
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(SourceKind::parse(name), Some(kind));
+        }
+        assert_eq!(SourceKind::parse("unknown"), None);
+        assert!(SourceKind::AudioInput.is_audio());
+        assert!(SourceKind::Media.is_audio());
+        assert!(!SourceKind::Camera.is_audio());
+        assert!(!EncoderKind::X264.is_hardware());
+        assert!(EncoderKind::Vaapi.is_hardware());
+        assert!(EncoderKind::Nvenc.is_hardware());
+
+        let rtmps = StreamTarget {
+            service: StreamService::Kick,
+            server_url: StreamService::Kick.default_server().to_string(),
+            credential_id: "kick-main".to_string(),
+        };
+        assert_eq!(rtmps.validate(), Ok(StreamServiceKind::Rtmps));
+        let missing = StreamTarget {
+            service: StreamService::Custom,
+            server_url: "rtmp://localhost/live".to_string(),
+            credential_id: String::new(),
+        };
+        assert_eq!(missing.validate(), Err(CoreError::MissingCredential));
+        let bad = StreamTarget {
+            service: StreamService::Custom,
+            server_url: "https://example.invalid/live".to_string(),
+            credential_id: "custom".to_string(),
+        };
+        assert_eq!(bad.validate(), Err(CoreError::InvalidUrl));
+    }
+
+    #[test]
+    fn rect_contains_fit_and_snap_edges_are_frozen() {
+        let canvas = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        assert!(canvas.contains(Point::new(0.0, 0.0)));
+        assert!(canvas.contains(Point::new(1920.0, 1080.0)));
+        assert!(!canvas.contains(Point::new(-0.1, 0.0)));
+        assert_eq!(
+            Rect::new(0.0, 0.0, 0.0, 10.0).fit_within(canvas),
+            Rect::default()
+        );
+        let right = Rect::new(1718.0, 4.0, 200.0, 100.0).snap(canvas, 5.0);
+        assert_eq!(right.x, 1720.0);
+        assert_eq!(right.y, 0.0);
+        let disjoint = Rect::new(0.0, 0.0, 10.0, 10.0)
+            .intersection(Rect::new(20.0, 20.0, 5.0, 5.0));
+        assert_eq!(disjoint, None);
+    }
 }
