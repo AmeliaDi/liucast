@@ -167,23 +167,26 @@ pub fn top_level_boxes(data: &[u8]) -> Vec<([u8; 4], usize)> {
     let mut boxes = Vec::new();
     let mut offset = 0;
     while offset + 8 <= data.len() {
-        let size = u32::from_be_bytes([
+        // Historical scanner: size 0 and size < 8 stop the walk. Keep that
+        // contract even though `mp4_box` treats outer size 0 as "to EOF".
+        let size32 = u32::from_be_bytes([
             data[offset],
             data[offset + 1],
             data[offset + 2],
             data[offset + 3],
-        ]) as usize;
-        let kind = [
-            data[offset + 4],
-            data[offset + 5],
-            data[offset + 6],
-            data[offset + 7],
-        ];
-        if size < 8 || offset + size > data.len() {
+        ]);
+        if size32 < 8 {
             break;
         }
-        boxes.push((kind, size));
-        offset += size;
+        match liucast_blood::mp4_box(&data[offset..], false) {
+            Ok(liucast_blood::Mp4Box::Complete { kind, header, size })
+                if header == 8 && size >= 8 && offset + size <= data.len() =>
+            {
+                boxes.push((kind, size));
+                offset += size;
+            }
+            _ => break,
+        }
     }
     boxes
 }
