@@ -180,6 +180,16 @@ mod live {
     }
 
     impl Layer {
+        fn solid_label() -> Self {
+            Self {
+                rgba: liucast_video::solid_frame(32, 16, PixelFormat::Rgba8, [255, 255, 255, 255]),
+                bgra: liucast_video::solid_frame(32, 16, PixelFormat::Bgra8, [255, 255, 255, 255]),
+                x: 8,
+                y: 8,
+                opacity: 255,
+            }
+        }
+
         fn transform(&mut self, shader: &[u32], masks: Option<&[Arc<Layer>]>) {
             let width = self.rgba.width as usize;
             if !shader.is_empty() {
@@ -415,7 +425,7 @@ mod live {
 
     impl OverlayWorker {
         pub(crate) fn start(
-            profile: PathBuf,
+            profile: Option<PathBuf>,
             events: Option<PathBuf>,
             graph: Graph,
             plan: &BranchPlan,
@@ -469,6 +479,10 @@ mod live {
             let [horizontal, vertical] = programs;
             let programs = [horizontal?, vertical?];
             let shader_degraded = shader_degraded.get();
+            let graph_source_ids: Vec<u64> = [4, 6]
+                .into_iter()
+                .flat_map(|output| widget_sources(&graph, plan, output).unwrap_or_default())
+                .collect();
             let slot = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
             let stop = Arc::new(AtomicBool::new(false));
             let shared = Arc::clone(&slot);
@@ -489,11 +503,11 @@ mod live {
                     let mut event_degraded = false;
                     let mut raster_degraded = false;
                     let mut animating = false;
-                    let mut has_profile = false;
+                    let mut has_profile = profile.is_none();
                     let mut reported = false;
+                    let mut dirty = profile.is_none();
                     while !cancel.load(Ordering::Acquire) {
                         let now = origin.elapsed().as_millis() as u64;
-                        let mut dirty = false;
                         if report.swap(false, Ordering::AcqRel) && !reported {
                             reported = true;
                             liucast_log::warn!(
@@ -501,30 +515,38 @@ mod live {
                                 "overlay skipped: unsupported or invalid packed frame"
                             );
                         }
-                        if let Some(result) = reload(&profile, &mut previous_profile, |text| {
-                            let parsed = Profile::parse(text).map_err(|error| error.to_string())?;
-                            validate_bindings(&graph, &parsed)?;
-                            Ok(parsed)
-                        }) {
-                            match result {
-                                Ok(profile) => {
-                                    profile_degraded = false;
-                                    state.replace(profile);
-                                    has_profile = true;
-                                    dirty = true;
-                                }
-                                Err(error) => {
-                                    profile_degraded = true;
-                                    if profile.metadata().is_err_and(|error| {
-                                        error.kind() == std::io::ErrorKind::NotFound
-                                    }) {
-                                        state = State::default();
-                                        has_profile = false;
-                                        previous_events = None;
-                                        event_degraded = false;
+                        if let Some(profile_path) = profile.as_ref() {
+                            if let Some(result) =
+                                reload(profile_path, &mut previous_profile, |text| {
+                                    let parsed =
+                                        Profile::parse(text).map_err(|error| error.to_string())?;
+                                    validate_bindings(&graph, &parsed)?;
+                                    Ok(parsed)
+                                })
+                            {
+                                match result {
+                                    Ok(loaded) => {
+                                        profile_degraded = false;
+                                        state.replace(loaded);
+                                        has_profile = true;
                                         dirty = true;
                                     }
-                                    liucast_log::warn!("app::widget", "profile rejected: {error}");
+                                    Err(error) => {
+                                        profile_degraded = true;
+                                        if profile_path.metadata().is_err_and(|error| {
+                                            error.kind() == std::io::ErrorKind::NotFound
+                                        }) {
+                                            state = State::default();
+                                            has_profile = false;
+                                            previous_events = None;
+                                            event_degraded = false;
+                                            dirty = true;
+                                        }
+                                        liucast_log::warn!(
+                                            "app::widget",
+                                            "profile rejected: {error}"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -552,9 +574,15 @@ mod live {
                         let active_animation = state.has_alert(now);
                         if dirty || animating || active_animation {
                             raster_degraded = false;
-                            match state.panels(now) {
-                                Ok(panels) => {
-                                    let sources = panels
+                            let sources = if profile.is_none() {
+                                graph_source_ids
+                                    .iter()
+                                    .copied()
+                                    .map(|id| (id, Arc::new(Layer::solid_label())))
+                                    .collect::<BTreeMap<_, _>>()
+                            } else {
+                                match state.panels(now) {
+                                    Ok(panels) => panels
                                         .filter_map(|panel| {
                                             let node = panel.definition.node;
                                             match Layer::raster(panel) {
@@ -566,33 +594,36 @@ mod live {
                                                 }
                                             }
                                         })
-                                        .collect();
-                                    let mut images = BTreeMap::new();
-                                    seq = seq.wrapping_add(1).max(1);
-                                    layers = programs.each_ref().map(|program| {
-                                        if !inspect {
-                                            return evaluate(program, &sources);
-                                        }
-                                        let (values, output) = evaluate_nodes(program, &sources);
-                                        for (id, layers) in values {
-                                            if let Some(image) = thumbnail(seq, &layers) {
-                                                images.insert(id, image);
-                                            }
-                                        }
-                                        output
-                                    });
-                                    thumbnails = Arc::new(images);
+                                        .collect(),
+                                    Err(error) => {
+                                        raster_degraded = true;
+                                        liucast_log::warn!(
+                                            "app::widget",
+                                            "widget metrics unavailable; overlays hidden: {error}"
+                                        );
+                                        layers = [Vec::new(), Vec::new()];
+                                        thumbnails = Arc::default();
+                                        dirty = false;
+                                        continue;
+                                    }
                                 }
-                                Err(error) => {
-                                    raster_degraded = true;
-                                    liucast_log::warn!(
-                                        "app::widget",
-                                        "widget metrics unavailable; overlays hidden: {error}"
-                                    );
-                                    layers = [Vec::new(), Vec::new()];
-                                    thumbnails = Arc::default();
+                            };
+                            let mut images = BTreeMap::new();
+                            seq = seq.wrapping_add(1).max(1);
+                            layers = programs.each_ref().map(|program| {
+                                if !inspect {
+                                    return evaluate(program, &sources);
                                 }
-                            }
+                                let (values, output) = evaluate_nodes(program, &sources);
+                                for (id, layers) in values {
+                                    if let Some(image) = thumbnail(seq, &layers) {
+                                        images.insert(id, image);
+                                    }
+                                }
+                                output
+                            });
+                            thumbnails = Arc::new(images);
+                            dirty = false;
                         }
                         animating = active_animation;
                         let snapshot = Arc::new(Snapshot {
@@ -801,7 +832,8 @@ mod live {
                 ),
                 None
             );
-            let mut worker = OverlayWorker::start(path.clone(), None, graph, &plan, true).unwrap();
+            let mut worker =
+                OverlayWorker::start(Some(path.clone()), None, graph, &plan, true).unwrap();
             let sample = |worker: &mut OverlayWorker| {
                 let mut frame =
                     liucast_video::solid_frame(64, 48, PixelFormat::Bgrx8, [0, 0, 0, 255]);

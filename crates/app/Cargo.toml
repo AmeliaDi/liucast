@@ -37,3 +37,8 @@ liucast-widget = { path = "../widget" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 liucast-audio = { path = "../audio" }
+
+[dev-dependencies]
+liucast-net = { path = "../net", features = ["test-support"] }
+liucast-rtmp = { path = "../rtmp" }
+liucast-encoding = { path = "../encoding" }

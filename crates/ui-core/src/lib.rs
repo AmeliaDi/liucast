@@ -3336,6 +3336,7 @@ impl UiCore {
         let subgraph = self.graph.subgraphs.first().map(|subgraph| subgraph.id);
         let id = self.graph.add_node(kind, x, y, subgraph)?;
         self.node_params.remove(&id);
+        self.wire_palette_node(id, kind);
         self.selected_nodes = vec![id];
         self.selected_node = Some(id);
         self.inspector_text_focus = false;
@@ -3345,6 +3346,82 @@ impl UiCore {
         self.sync_graph_controller();
         self.status = format!("nodo {id} {} anadido", kind.label_es());
         Ok(id)
+    }
+
+    /// Inserts a newly added LUT, chroma or Effect node onto the live video or
+    /// overlay path so PREVIEW/PROGRAM execute it without a manual rewire.
+    fn wire_palette_node(&mut self, id: u64, kind: NodeKind) {
+        match kind {
+            NodeKind::Filter(FilterKind::Lut | FilterKind::ChromaKey) => {
+                self.insert_rgb_filter(id);
+            }
+            NodeKind::Widget(WidgetNodeKind::Effect) => {
+                let _ = self.graph.set_node_param(id, "shader_language", "liucast");
+                let _ = self.graph.set_node_param(id, "shader", "invert");
+                self.insert_overlay_effect(id);
+            }
+            _ => {}
+        }
+    }
+
+    fn insert_rgb_filter(&mut self, filter: u64) {
+        let Some(capture) = self.graph.nodes.iter().find_map(|node| match node.kind {
+            NodeKind::Capture(kind) if kind != CaptureNodeKind::AlsaAudio => Some(node.id),
+            _ => None,
+        }) else {
+            return;
+        };
+        let outgoing: Vec<(u64, u8)> = self
+            .graph
+            .edges
+            .iter()
+            .filter(|edge| edge.from_node == capture && edge.from_port == 0 && !edge.is_feedback())
+            .map(|edge| (edge.to_node, edge.to_port))
+            .collect();
+        if outgoing.is_empty() {
+            return;
+        }
+        for (to_node, to_port) in outgoing {
+            self.graph.disconnect(capture, 0, to_node, to_port);
+            if self.graph.connect(capture, 0, filter, 0).is_err() {
+                let _ = self.graph.connect(capture, 0, to_node, to_port);
+                return;
+            }
+            if self.graph.connect(filter, 0, to_node, to_port).is_err() {
+                let _ = self.graph.disconnect(capture, 0, filter, 0);
+                let _ = self.graph.connect(capture, 0, to_node, to_port);
+            }
+        }
+    }
+
+    fn insert_overlay_effect(&mut self, effect: u64) {
+        let outputs: Vec<u64> = self
+            .graph
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.kind, NodeKind::Output(_)))
+            .map(|node| node.id)
+            .collect();
+        for output in outputs {
+            let incoming =
+                self.graph.edges.iter().find(|edge| {
+                    edge.to_node == output && edge.to_port == 2 && !edge.is_feedback()
+                });
+            if let Some(edge) = incoming {
+                let from_node = edge.from_node;
+                let from_port = edge.from_port;
+                self.graph.disconnect(from_node, from_port, output, 2);
+                if self.graph.connect(from_node, from_port, effect, 0).is_err()
+                    || self.graph.connect(effect, 0, output, 2).is_err()
+                {
+                    let _ = self.graph.disconnect(from_node, from_port, effect, 0);
+                    let _ = self.graph.disconnect(effect, 0, output, 2);
+                    let _ = self.graph.connect(from_node, from_port, output, 2);
+                }
+            } else if self.graph.connect(effect, 0, output, 2).is_err() {
+                continue;
+            }
+        }
     }
 
     fn refresh_node_status(&mut self, node: u64, detail: &str) {
@@ -7440,5 +7517,33 @@ mod tests {
         assert!(PaletteCategory::Filtro
             .kinds()
             .contains(&NodeKind::Filter(FilterKind::ChromaKey)));
+    }
+
+    #[test]
+    fn palette_add_wires_lut_chroma_and_effect_onto_the_live_paths() {
+        let mut core = UiCore::default();
+        let lut = core.palette_add(NodeKind::Filter(FilterKind::Lut)).unwrap();
+        let chroma = core
+            .palette_add(NodeKind::Filter(FilterKind::ChromaKey))
+            .unwrap();
+        let effect = core
+            .palette_add(NodeKind::Widget(WidgetNodeKind::Effect))
+            .unwrap();
+        let graph = core.preview_graph();
+        assert!(graph.edges.iter().any(|edge| edge.to_node == lut));
+        assert!(graph.edges.iter().any(|edge| edge.from_node == lut));
+        assert!(graph.edges.iter().any(|edge| edge.to_node == chroma));
+        assert!(graph.edges.iter().any(|edge| edge.from_node == chroma));
+        assert_eq!(graph.node_param(effect, "shader"), Some("invert"));
+        assert!(graph
+            .edges
+            .iter()
+            .any(|edge| edge.from_node == effect && edge.to_port == 2));
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        assert!(plan.active_order.contains(&lut));
+        assert!(plan.active_order.contains(&chroma));
+        assert!(plan.active_order.contains(&effect));
     }
 }

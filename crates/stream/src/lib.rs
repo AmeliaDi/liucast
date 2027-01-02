@@ -572,34 +572,73 @@ impl MultiStream {
         }
         let mut handles = Vec::new();
         for (config, sink) in outputs {
-            if config.queue_capacity == 0 {
-                return Err(StreamError::InvalidConfig(
-                    "output queue capacity must be non-zero".into(),
-                ));
-            }
-            let external = config.transport != TransportKind::File;
-            if external
-                && config.video_codec == Codec::Video(liucast_codec::VideoCodec::RawRgba)
-                && !config.allow_synthetic
-            {
-                return Err(StreamError::InvalidConfig(format!(
+            handles.push(spawn_output(config, sink)?);
+        }
+        Ok(Self { outputs: handles })
+    }
+
+    /// Adds one live output to an already running stream. Used when `[EMITIR]`
+    /// starts while a local recording is already publishing packets.
+    pub fn add_output(
+        &mut self,
+        config: OutputConfig,
+        sink: Box<dyn PacketSink>,
+    ) -> Result<(), StreamError> {
+        if self.outputs.iter().any(|output| output.id == config.id) {
+            return Err(StreamError::InvalidConfig(format!(
+                "output {} is already active",
+                config.id
+            )));
+        }
+        self.outputs.push(spawn_output(config, sink)?);
+        Ok(())
+    }
+
+    /// Stops one output without tearing down the rest of the stream.
+    pub fn stop_output(&mut self, id: u64) -> Result<OutputStats, StreamError> {
+        let index = self
+            .outputs
+            .iter()
+            .position(|output| output.id == id)
+            .ok_or(StreamError::UnknownOutput(id))?;
+        let mut output = self.outputs.remove(index);
+        output.shutdown();
+        Ok(output.stats.snapshot(id, output.queued()))
+    }
+}
+
+fn spawn_output(
+    config: OutputConfig,
+    sink: Box<dyn PacketSink>,
+) -> Result<OutputHandle, StreamError> {
+    if config.queue_capacity == 0 {
+        return Err(StreamError::InvalidConfig(
+            "output queue capacity must be non-zero".into(),
+        ));
+    }
+    let external = config.transport != TransportKind::File;
+    if external
+        && config.video_codec == Codec::Video(liucast_codec::VideoCodec::RawRgba)
+        && !config.allow_synthetic
+    {
+        return Err(StreamError::InvalidConfig(format!(
                     "output {} would send RAW/synthetic video to an external destination; pass --allow-synthetic only for tests",
                     config.id
                 )));
-            }
-            let queue = Arc::new(OutputQueue::new(config.queue_capacity));
-            let stats = Arc::new(SharedStats::new());
-            let worker_queue = Arc::clone(&queue);
-            let worker_stats = Arc::clone(&stats);
-            let output_id = config.id;
-            let policy = config.reconnect.clone();
-            let output_name = config.name.clone();
-            let transport = config.transport;
-            let drop_policy = config.drop_policy;
-            let queue_capacity = config.queue_capacity;
-            let video_codec = config.video_codec;
-            let audio_codec = config.audio_codec;
-            liucast_log::info!(
+    }
+    let queue = Arc::new(OutputQueue::new(config.queue_capacity));
+    let stats = Arc::new(SharedStats::new());
+    let worker_queue = Arc::clone(&queue);
+    let worker_stats = Arc::clone(&stats);
+    let output_id = config.id;
+    let policy = config.reconnect.clone();
+    let output_name = config.name.clone();
+    let transport = config.transport;
+    let drop_policy = config.drop_policy;
+    let queue_capacity = config.queue_capacity;
+    let video_codec = config.video_codec;
+    let audio_codec = config.audio_codec;
+    liucast_log::info!(
                 "stream",
                 "spawning output worker id={} name={:?} transport={:?} canvas={}x{}@{} video_codec={:?} audio_codec={:?} queue_capacity={} drop_policy={:?} external={} reconnect(max_attempts={}, initial_ms={}, max_ms={})",
                 output_id,
@@ -617,7 +656,7 @@ impl MultiStream {
                 policy.initial_delay.as_millis(),
                 policy.max_delay.as_millis()
             );
-            let worker = thread::Builder::new()
+    let worker = thread::Builder::new()
                 .name(format!("liucast-stream-{output_id}"))
                 .spawn(move || {
                 let _closer = CloseOnDrop(Arc::clone(&worker_queue));
@@ -789,19 +828,18 @@ impl MultiStream {
             .map_err(|error| {
                 StreamError::InvalidConfig(format!("cannot spawn output worker: {error}"))
             })?;
-            handles.push(OutputHandle {
-                id: output_id,
-                drop_policy: config.drop_policy,
-                external,
-                allow_synthetic: config.allow_synthetic,
-                queue: Some(queue),
-                stats,
-                worker: Some(worker),
-            });
-        }
-        Ok(Self { outputs: handles })
-    }
+    Ok(OutputHandle {
+        id: output_id,
+        drop_policy: config.drop_policy,
+        external,
+        allow_synthetic: config.allow_synthetic,
+        queue: Some(queue),
+        stats,
+        worker: Some(worker),
+    })
+}
 
+impl MultiStream {
     // TODO(opt-hw): each output receives a cloned packet. Replace the clone-per-
     // output fanout with shared Arc payloads and lock-free bounded ring buffers.
     pub fn broadcast(&mut self, packet: &EncodedPacket) -> Vec<OutputSendResult> {
@@ -1016,6 +1054,40 @@ mod tests {
         assert_eq!(portrait.pts, source.pts);
         let fit = scale_rgba(&source, 1080, 1920, ScaleMode::Fit).unwrap();
         assert_eq!((fit.width, fit.height), (1080, 1920));
+    }
+
+    #[test]
+    fn add_and_stop_output_keeps_the_original_sink_receiving() {
+        let first = Arc::new(Mutex::new(Vec::new()));
+        let second = Arc::new(Mutex::new(Vec::new()));
+        let mut stream = MultiStream::start(vec![(
+            OutputConfig::new(1, "file", Canvas::landscape_1080p60()),
+            Box::new(CollectSink {
+                packets: Arc::clone(&first),
+            }),
+        )])
+        .unwrap();
+        let mut extra = OutputConfig::new(2, "rtmps", Canvas::landscape_1080p60());
+        extra.transport = TransportKind::Rtmps;
+        extra.drop_policy = DropPolicy::DropOldest;
+        stream
+            .add_output(
+                extra,
+                Box::new(CollectSink {
+                    packets: Arc::clone(&second),
+                }),
+            )
+            .unwrap();
+        stream.broadcast(&frame(1, 0, true));
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(first.lock().unwrap().len(), 1);
+        assert_eq!(second.lock().unwrap().len(), 1);
+        stream.stop_output(2).unwrap();
+        stream.broadcast(&frame(1, 33, false));
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(first.lock().unwrap().len(), 2);
+        assert_eq!(second.lock().unwrap().len(), 1);
+        stream.stop();
     }
 
     #[test]

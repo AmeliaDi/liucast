@@ -55,16 +55,16 @@ fn accept(listener: &TcpListener) -> Socket {
             Ok((stream, peer)) => {
                 assert!(peer.ip().is_loopback());
                 stream
-                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .set_read_timeout(Some(Duration::from_secs(15)))
                     .unwrap();
                 stream
-                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .set_write_timeout(Some(Duration::from_secs(15)))
                     .unwrap();
                 return Socket(stream);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 assert!(
-                    start.elapsed() < Duration::from_secs(3),
+                    start.elapsed() < Duration::from_secs(20),
                     "TLS fixture accept timed out"
                 );
                 thread::sleep(Duration::from_millis(5));

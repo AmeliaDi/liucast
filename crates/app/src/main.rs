@@ -36,12 +36,19 @@ use liucast_platform::{
     PlatformRegistry,
 };
 use liucast_replay::{PacketRingBuffer, ReplayConfig};
-use liucast_secrets::{SecretStore, SystemSecretStore};
+#[cfg(any(target_os = "linux", test))]
+use liucast_secrets::SecretStore;
+use liucast_secrets::SystemSecretStore;
+#[cfg(any(target_os = "linux", test))]
 use liucast_stream::OutputConfig;
 use liucast_ui::{NativeBackend, NativeBackendKind, UiBackend, UiEvent, UiSnapshot};
 #[cfg(target_os = "linux")]
 use liucast_ui_core::AudioChannel;
-use liucast_ui_core::{OutputDraft, UiCore, UiCoreCommand, UiCoreEvent, UiModuleKind};
+#[cfg(any(target_os = "linux", test))]
+use liucast_ui_core::OutputDraft;
+#[cfg(any(target_os = "linux", test))]
+use liucast_ui_core::UiModuleKind;
+use liucast_ui_core::{UiCore, UiCoreCommand, UiCoreEvent};
 use liucast_widget::{
     Anchor, CanvasSpec, EventSource, EventTopic, MockConnector, NormalizedRect, Widget,
     WidgetCanvas, WidgetConfig, WidgetKind, WidgetLayout, WidgetPlacement,
@@ -484,7 +491,8 @@ Usage:\n\
                                  PREVIEW/PROGRAM, CUT, nodes and local recording.
                                  Headless does not open capture or network.
                                  F1 setup, F2 OAuth (registered public client),
-                                 F3 key details, F4 LUT; emit stays disabled.
+                                 F3 key details, F4 LUT; emit uses the local
+                                 RTMPS pipeline when a Live output is ready.
                                  Tab catalog, +/- zoom, h/l pan, b bypass,
                                  Ctrl+Z/Y history, Ctrl+S save, Esc close
   liucast --version             Print version\n\
@@ -2779,6 +2787,7 @@ struct UiRecording {
     retiring_previews: Vec<record_live::LivePreviewHandle>,
     program_cut: Option<record_live::ProgramCut>,
     preparing_cut: Option<PreparingCut>,
+    emit_owns_pipeline: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -3495,6 +3504,7 @@ fn load_demo_layout(core: &mut UiCore) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn platform_kind_for_module(kind: UiModuleKind) -> Option<PlatformKind> {
     match kind {
         UiModuleKind::Twitch => Some(PlatformKind::Twitch),
@@ -3508,6 +3518,7 @@ fn platform_kind_for_module(kind: UiModuleKind) -> Option<PlatformKind> {
 /// Builds the `OutputConfig` for every enabled external output in the UI,
 /// reading stream keys from the secret store. Pure config work: no network,
 /// so it is safe to call from tests.
+#[cfg(any(target_os = "linux", test))]
 fn prepare_ui_outputs(
     core: &UiCore,
     store: &impl SecretStore,
@@ -3576,85 +3587,129 @@ fn prepare_ui_outputs(
     Ok(prepared)
 }
 
-/// Removes every external output owned by the UI so a new `[EMITIR]` starts
-/// from a clean profile instead of reconnecting stale outputs.
-fn clear_ui_outputs(core: &mut UiCore) {
-    let ids: Vec<u64> = core
-        .controller()
-        .profile()
-        .outputs
-        .iter()
-        .map(|output| output.id)
-        .collect();
-    for id in ids {
-        let _ = core.controller_mut().remove_output(id);
-    }
+#[cfg(target_os = "linux")]
+fn emit_destinations_from_ui(
+    core: &UiCore,
+    store: &impl SecretStore,
+) -> Result<Vec<record_live::EmitDestination>, String> {
+    let outputs = prepare_ui_outputs(core, store)?;
+    Ok(outputs
+        .into_iter()
+        .enumerate()
+        .map(|(index, (output, key))| record_live::EmitDestination {
+            id: 20 + index as u64,
+            name: output.name,
+            url: output.destination,
+            key,
+        })
+        .collect())
 }
 
-fn start_ui_stream(core: &mut UiCore) {
-    let store = SystemSecretStore::new(preflight::DEFAULT_KEYRING_SERVICE);
-    let outputs = match prepare_ui_outputs(core, &store) {
-        Ok(outputs) => outputs,
-        Err(message) => {
-            liucast_log::warn!("app::ui", "emit request rejected: {message}");
-            core.report_stream_result(Err(message));
+fn start_ui_stream(core: &mut UiCore, recording: &mut UiRecording) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = recording;
+        core.report_stream_result(Err(
+            "emision audiovisual RTMPS solo esta disponible en Linux en esta version".into(),
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let store = SystemSecretStore::new(preflight::DEFAULT_KEYRING_SERVICE);
+        let destinations = match emit_destinations_from_ui(core, &store) {
+            Ok(destinations) => destinations,
+            Err(message) => {
+                liucast_log::warn!("app::ui", "emit request rejected: {message}");
+                core.report_stream_result(Err(message));
+                return;
+            }
+        };
+        if ui_preview_source(&core.snapshot().workspace.program_graph).is_none()
+            && recording.handle.is_none()
+        {
+            core.report_stream_result(Err(
+                "PROGRAM sin fuente de captura real activa; conecta y pulsa CUT".into(),
+            ));
             return;
         }
-    };
-    clear_ui_outputs(core);
-    let mut added: Vec<u64> = Vec::new();
-    let mut last_id = 0u64;
-    for (mut output, key) in outputs {
-        last_id += 1;
-        output.id = last_id;
-        let id = output.id;
-        if let Err(error) = core.controller_mut().add_output(output) {
-            liucast_log::error!("app::ui", "add output {id} failed: {error}");
-            core.report_stream_result(Err(error.to_string()));
-            for added_id in added {
-                let _ = core.controller_mut().remove_output(added_id);
+        if let Some(handle) = recording.handle.as_mut() {
+            match handle.attach_emit(&destinations) {
+                Ok(()) => {
+                    recording.emit_owns_pipeline = false;
+                    liucast_log::info!(
+                        "app::ui",
+                        "emit: attached {} RTMPS output(s) to the active recording",
+                        destinations.len()
+                    );
+                    core.report_stream_result(Ok(()));
+                    core.set_status("emitiendo: paquetes H.264/AAC reenviados por RTMPS");
+                }
+                Err(error) => {
+                    liucast_log::error!("app::ui", "attach emit failed: {error}");
+                    core.report_stream_result(Err(error));
+                }
             }
             return;
         }
-        core.controller_mut().set_stream_key(id, key);
-        added.push(id);
-    }
-    match core.controller_mut().start_outputs() {
-        Ok(()) => {
-            liucast_log::info!(
-                "app::ui",
-                "emit: {} output(s) connected ({:?})",
-                added.len(),
-                added
-            );
-            core.report_stream_result(Ok(()));
-            core.set_status(
-                "emitiendo: ingest RTMP conectado; aun no se reenvian cuadros de video desde la UI",
-            );
-        }
-        Err(error) => {
-            liucast_log::error!("app::ui", "start_outputs failed: {error}");
-            for added_id in added {
-                let _ = core.controller_mut().remove_output(added_id);
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let output = ui_recordings_dir().join(format!("liucast-emit-{secs}.mkv"));
+        let arguments = vec![
+            "--output".to_string(),
+            output.display().to_string(),
+            "--duration-ms".to_string(),
+            "86400000".to_string(),
+            "--fps".to_string(),
+            "30".to_string(),
+            "--bitrate".to_string(),
+            "6000".to_string(),
+            "--video-source".to_string(),
+            "auto".to_string(),
+        ];
+        match record_live::RecordLiveHandle::start_program_with_emit(
+            &arguments,
+            core.snapshot().workspace.program_graph,
+            UiRecording::audio_mix(core),
+            destinations,
+        ) {
+            Ok(handle) => {
+                recording.preview = Some(handle.preview());
+                recording.handle = Some(handle);
+                recording.started = Some(Instant::now());
+                recording.last_tick = Some(Instant::now());
+                recording.cancel_requested = false;
+                recording.emit_owns_pipeline = true;
+                core.report_stream_result(Ok(()));
+                core.set_status(
+                    "emitiendo: captura, filtros y paquetes H.264/AAC hacia RTMPS; MKV local en paralelo",
+                );
             }
-            core.report_stream_result(Err(error.to_string()));
+            Err(error) => {
+                liucast_log::error!("app::ui", "emit pipeline failed: {error}");
+                core.report_stream_result(Err(error));
+            }
         }
     }
 }
 
-fn stop_ui_stream(core: &mut UiCore) {
-    match core.controller_mut().stop_outputs() {
-        Ok(_) => {
-            liucast_log::info!("app::ui", "emit: outputs stopped");
-            core.report_stream_stopped();
-        }
-        Err(error) => {
-            liucast_log::warn!("app::ui", "stop_outputs: {error}");
-            core.report_stream_stopped();
-            core.set_status(format!("emision detenida ({error})"));
+fn stop_ui_stream(core: &mut UiCore, recording: &mut UiRecording) {
+    #[cfg(target_os = "linux")]
+    {
+        if recording.emit_owns_pipeline {
+            recording.request_stop(core);
+            recording.emit_owns_pipeline = false;
+        } else if let Some(handle) = recording.handle.as_mut() {
+            handle.detach_emit();
         }
     }
-    clear_ui_outputs(core);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = recording;
+    }
+    liucast_log::info!("app::ui", "emit: outputs stopped");
+    core.report_stream_stopped();
 }
 
 fn apply_ui_event(
@@ -3774,12 +3829,12 @@ fn apply_ui_event(
         ),
         UiEvent::SaveLayout => save_ui_layout(core, layout_path),
         UiEvent::Emit => match core.apply(UiCoreEvent::Emit) {
-            Ok(Some(UiCoreCommand::BeginStreaming)) => start_ui_stream(core),
+            Ok(Some(UiCoreCommand::BeginStreaming)) => start_ui_stream(core, recording),
             Ok(_) => {}
             Err(error) => core.set_status(error.to_string()),
         },
         UiEvent::StopEmit => match core.apply(UiCoreEvent::StopEmit) {
-            Ok(Some(UiCoreCommand::StopStreaming)) => stop_ui_stream(core),
+            Ok(Some(UiCoreCommand::StopStreaming)) => stop_ui_stream(core, recording),
             Ok(_) => {}
             Err(error) => core.set_status(error.to_string()),
         },
@@ -4613,7 +4668,11 @@ mod tests {
         assert_eq!(restored.preview_graph().to_json().unwrap(), draft);
         assert_eq!(restored.snapshot().workspace.program_graph, program);
         assert!(!restored.snapshot().workspace.can_undo);
-        assert!(restored.studio_cut().is_err());
+        restored.studio_cut().unwrap();
+        assert_eq!(
+            restored.snapshot().workspace.program_graph,
+            *restored.preview_graph()
+        );
         restored.select_node(lut).unwrap();
         assert_eq!(
             restored

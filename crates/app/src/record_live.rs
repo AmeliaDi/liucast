@@ -117,6 +117,12 @@ struct RecordLiveOptions {
     graph: Option<PathBuf>,
     /// Owned PROGRAM graph supplied by the UI, without an intermediate file.
     program_graph: Option<Graph>,
+    /// Extra RTMPS destinations supplied by `[EMITIR]`, independent of `--simulcast`.
+    emit_destinations: Vec<EmitDestination>,
+    /// Isolated loopback TLS roots for the local emit proof. Production stays
+    /// on system trust and never reads this field.
+    #[cfg(test)]
+    loopback_tls: Option<(u16, Vec<Vec<u8>>)>,
     widget_profile: Option<PathBuf>,
     widget_events: Option<PathBuf>,
     // --- Video filters (LUT / chroma-luma key / color-dither-noise) -------
@@ -192,6 +198,9 @@ impl Default for RecordLiveOptions {
             solo_nodes: Vec::new(),
             graph: None,
             program_graph: None,
+            emit_destinations: Vec::new(),
+            #[cfg(test)]
+            loopback_tls: None,
             widget_profile: None,
             widget_events: None,
             lut: None,
@@ -3561,7 +3570,7 @@ fn start_overlay(
         .clone()
         .or_else(|| path("widget_events"));
     match (active, profile) {
-        (true, Some(profile)) => {
+        (true, profile) => {
             match OverlayWorker::start(profile, events, graph.clone(), plan, inspect) {
                 Ok(worker) => Some(worker),
                 Err(error) => {
@@ -3571,12 +3580,12 @@ fn start_overlay(
                 }
             }
         }
-        (_, profile) => {
+        (false, profile) => {
             if profile.is_some() || events.is_some() {
                 preview.widgets_degraded.store(true, Ordering::Relaxed);
                 liucast_log::warn!(
                     "app::widget",
-                    "overlay requires a profile and an active widget output cable"
+                    "overlay requires an active widget output cable"
                 );
             }
             None
@@ -3594,6 +3603,8 @@ pub(crate) struct RecordLiveHandle {
     preview: Arc<PreviewSink>,
     program_ready: mpsc::Receiver<ProgramCut>,
     join: Option<JoinHandle<Result<String, String>>>,
+    publish: PipelinePublish,
+    emit_ids: Vec<u64>,
 }
 
 pub(crate) struct ProgramCut {
@@ -3692,9 +3703,25 @@ impl RecordLiveHandle {
         graph: Graph,
         audio_mix: (f32, f32),
     ) -> Result<Self, String> {
+        Self::start_program_with_emit(arguments, graph, audio_mix, Vec::new())
+    }
+
+    pub(crate) fn start_program_with_emit(
+        arguments: &[String],
+        graph: Graph,
+        audio_mix: (f32, f32),
+        destinations: Vec<EmitDestination>,
+    ) -> Result<Self, String> {
+        let ids: Vec<u64> = destinations
+            .iter()
+            .map(|destination| destination.id)
+            .collect();
         let mut options = parse_record_live_options(arguments)?;
         options.program_graph = Some(graph);
-        Self::start_options(options, audio_mix)
+        options.emit_destinations = destinations;
+        let mut handle = Self::start_options(options, audio_mix)?;
+        handle.emit_ids = ids;
+        Ok(handle)
     }
 
     fn start_options(options: RecordLiveOptions, audio_mix: (f32, f32)) -> Result<Self, String> {
@@ -3706,6 +3733,8 @@ impl RecordLiveHandle {
         let thread_output = output.clone();
         let thread_preview = Arc::clone(&preview);
         let (program_tx, program_ready) = mpsc::channel();
+        let publish = PipelinePublish::default();
+        let thread_publish = publish.clone();
         let join = thread::Builder::new()
             .name("liucast-record-live".into())
             .spawn(move || {
@@ -3720,6 +3749,7 @@ impl RecordLiveHandle {
                     &thread_cancel,
                     thread_preview,
                     Some(program_tx),
+                    Some(&thread_publish),
                 );
                 match result {
                     Err(error) if thread_cancel.load(Ordering::Acquire) => {
@@ -3773,7 +3803,79 @@ impl RecordLiveHandle {
             preview,
             program_ready,
             join: Some(join),
+            publish,
+            emit_ids: Vec::new(),
         })
+    }
+
+    pub(crate) fn attach_emit(&mut self, destinations: &[EmitDestination]) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (stream, codecs) = loop {
+            let stream = self
+                .publish
+                .stream
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            let codecs = self
+                .publish
+                .codecs
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let (Some(stream), Some(codecs)) = (stream, codecs) {
+                break (stream, codecs);
+            }
+            if Instant::now() >= deadline {
+                return Err("el pipeline de emision aun no esta listo".into());
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let mut guard = stream
+            .lock()
+            .map_err(|_| "stream mutex poisoned".to_string())?;
+        for destination in destinations {
+            let mut config = OutputConfig::new(
+                destination.id,
+                destination.name.clone(),
+                Canvas::new(1920, 1080, 30),
+            );
+            config.destination = destination.url.clone();
+            config.transport = TransportKind::Rtmps;
+            config.drop_policy = DropPolicy::DropOldest;
+            config.queue_capacity = config.queue_capacity.min(64);
+            let sink =
+                liucast_transport::RtmpsSink::with_system_tls(liucast_transport::RtmpSinkConfig {
+                    server_url: destination.url.clone(),
+                    stream_key: destination.key.clone(),
+                    timeout: Duration::from_secs(3),
+                    video: Some(codecs.0.clone()),
+                    audio: Some(codecs.1.clone()),
+                });
+            guard
+                .add_output(config, Box::new(sink))
+                .map_err(|error| error.to_string())?;
+            self.emit_ids.push(destination.id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn detach_emit(&mut self) {
+        let stream = self
+            .publish
+            .stream
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(stream) = stream {
+            if let Ok(mut guard) = stream.lock() {
+                for id in self.emit_ids.drain(..) {
+                    let _ = guard.stop_output(id);
+                }
+                return;
+            }
+        }
+        self.emit_ids.clear();
     }
 
     pub(crate) fn take_program_cut(&self) -> Option<ProgramCut> {
@@ -3960,7 +4062,14 @@ fn run_pipeline(
     output: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
-    run_pipeline_with_preview(options, output, cancel, Arc::new(PreviewSink::new()), None)
+    run_pipeline_with_preview(
+        options,
+        output,
+        cancel,
+        Arc::new(PreviewSink::new()),
+        None,
+        None,
+    )
 }
 
 fn ensure_simulcast_delivery(stats: &[OutputStats]) -> Result<(), String> {
@@ -3986,9 +4095,23 @@ fn ensure_simulcast_delivery(stats: &[OutputStats]) -> Result<(), String> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct EmitDestination {
+    pub id: u64,
+    pub name: String,
+    pub url: String,
+    pub key: String,
+}
+
+#[derive(Clone, Default)]
+struct PipelinePublish {
+    stream: Arc<Mutex<Option<Arc<Mutex<MultiStream>>>>>,
+    codecs: Arc<Mutex<Option<(CodecConfig, CodecConfig)>>>,
+}
+
 fn simulcast_destinations(
     store: &impl liucast_secrets::SecretStore,
-) -> Result<Vec<(u64, liucast_platform::PlatformKind, &'static str, String)>, String> {
+) -> Result<Vec<EmitDestination>, String> {
     use liucast_platform::PlatformKind::{Twitch, YouTube};
     [
         (
@@ -4004,10 +4127,41 @@ fn simulcast_destinations(
     ]
     .into_iter()
     .map(|(id, platform, url)| {
-        crate::preflight::load_platform_credential(store, platform)
-            .map(|key| (id, platform, url, key))
+        crate::preflight::load_platform_credential(store, platform).map(|key| EmitDestination {
+            id,
+            name: platform.name().into(),
+            url: url.into(),
+            key,
+        })
     })
     .collect()
+}
+
+fn rtmps_sink(
+    options: &RecordLiveOptions,
+    destination: &EmitDestination,
+    video: CodecConfig,
+    audio: CodecConfig,
+) -> liucast_transport::RtmpsSink {
+    let config = liucast_transport::RtmpSinkConfig {
+        server_url: destination.url.clone(),
+        stream_key: destination.key.clone(),
+        timeout: Duration::from_secs(3),
+        video: Some(video),
+        audio: Some(audio),
+    };
+    #[cfg(test)]
+    if let Some((port, roots)) = &options.loopback_tls {
+        return liucast_transport::RtmpsSink::new(
+            config,
+            Box::new(liucast_net::tls::test_support::LoopbackTlsConnector::new(
+                *port,
+                roots.clone(),
+            )),
+        );
+    }
+    let _ = options;
+    liucast_transport::RtmpsSink::with_system_tls(config)
 }
 
 fn run_pipeline_with_preview(
@@ -4016,15 +4170,15 @@ fn run_pipeline_with_preview(
     cancel: &Arc<AtomicBool>,
     preview: Arc<PreviewSink>,
     program: Option<mpsc::Sender<ProgramCut>>,
+    publish: Option<&PipelinePublish>,
 ) -> Result<String, String> {
     let started = Instant::now();
-    let destinations = if options.simulcast {
-        simulcast_destinations(&liucast_secrets::SystemSecretStore::new(
-            crate::preflight::DEFAULT_KEYRING_SERVICE,
-        ))?
-    } else {
-        Vec::new()
-    };
+    let mut destinations = options.emit_destinations.clone();
+    if options.simulcast {
+        destinations.extend(simulcast_destinations(
+            &liucast_secrets::SystemSecretStore::new(crate::preflight::DEFAULT_KEYRING_SERVICE),
+        )?);
+    }
     let expected_output = output.to_path_buf();
     let graph_gate = pipeline_graph_gate(options)?;
     if !graph_gate.record_active {
@@ -4570,22 +4724,24 @@ fn run_pipeline_with_preview(
             metrics: Arc::clone(&metrics),
         }),
     )];
-    for (id, platform, url, key) in destinations {
+    for destination in &destinations {
         let mut config = output_config.clone();
-        config.id = id;
-        config.name = platform.name().into();
-        config.destination = url.into();
+        config.id = destination.id;
+        config.name = destination.name.clone();
+        config.destination = destination.url.clone();
         config.transport = TransportKind::Rtmps;
         config.drop_policy = DropPolicy::DropOldest;
         config.queue_capacity = config.queue_capacity.min(64);
-        let sink =
-            liucast_transport::RtmpsSink::with_system_tls(liucast_transport::RtmpSinkConfig {
-                server_url: config.destination.clone(),
-                stream_key: key,
-                timeout: Duration::from_secs(3),
-                video: Some(video_config.clone()),
-                audio: Some(audio_config.clone()),
-            });
+        #[cfg(test)]
+        if options.loopback_tls.is_some() {
+            config.reconnect.max_attempts = 0;
+        }
+        let sink = rtmps_sink(
+            options,
+            destination,
+            video_config.clone(),
+            audio_config.clone(),
+        );
         outputs.push((config, Box::new(sink)));
     }
     let stream = MultiStream::start(outputs).map_err(|error| {
@@ -4593,6 +4749,14 @@ fn run_pipeline_with_preview(
         format!("start liucast-stream: {error}")
     })?;
     let stream = Arc::new(Mutex::new(stream));
+    if let Some(publish) = publish {
+        if let Ok(mut slot) = publish.stream.lock() {
+            *slot = Some(Arc::clone(&stream));
+        }
+        if let Ok(mut codecs) = publish.codecs.lock() {
+            *codecs = Some((video_config.clone(), audio_config.clone()));
+        }
+    }
     if let Ok(mut guard) = metrics.lock() {
         guard.register(1, first_video_pts_ns, first_instant);
     }
@@ -4892,17 +5056,22 @@ fn run_pipeline_with_preview(
         }
     }
 
+    if let Some(publish) = publish {
+        if let Ok(mut slot) = publish.stream.lock() {
+            *slot = None;
+        }
+    }
     let stream = Arc::try_unwrap(stream)
         .map_err(|_| "liucast-stream still has worker references".to_string())?
         .into_inner()
         .map_err(|_| "liucast-stream mutex poisoned".to_string())?;
     let stats = stream.stop();
     for stats in stats.iter().filter(|stats| stats.id != 1) {
-        let platform = if stats.id == SIMULCAST_TWITCH_ID {
-            "twitch"
-        } else {
-            "youtube"
-        };
+        let platform = destinations
+            .iter()
+            .find(|destination| destination.id == stats.id)
+            .map(|destination| destination.name.as_str())
+            .unwrap_or("rtmps");
         outln!(
             "simulcast {platform}: sent={} audio={} video={} dropped={} resyncs={} reconnects={} error_seen={}",
             stats.packets_sent,
@@ -5930,11 +6099,11 @@ mod tests {
         let destinations = simulcast_destinations(&store).unwrap();
         assert!(destinations
             .iter()
-            .all(|(_, _, url, _)| url.starts_with("rtmps://")));
+            .all(|destination| destination.url.starts_with("rtmps://")));
         assert_eq!(
             destinations
                 .iter()
-                .map(|(_, _, _, key)| key.as_str())
+                .map(|destination| destination.key.as_str())
                 .collect::<Vec<_>>(),
             ["test-twitch", "test-youtube"]
         );
@@ -7371,5 +7540,344 @@ mod tests {
         let error = ensure_primary_recording_complete(slow.id, &slow).unwrap_err();
         assert!(error.contains("queue_full=4"), "{error}");
         assert!(error.contains("awaiting_keyframe=2"), "{error}");
+    }
+
+    #[test]
+    fn wired_lut_and_chroma_from_the_program_route_change_preview_pixels() {
+        let lut_file = temporary_cube(&channel_swap_cube_3d());
+        let mut graph = Graph::preset_local_mkv_1min();
+        let lut = graph
+            .add_node(NodeKind::Filter(FilterKind::Lut), 0, 0, None)
+            .unwrap();
+        let key = graph
+            .add_node(NodeKind::Filter(FilterKind::ChromaKey), 0, 0, None)
+            .unwrap();
+        graph
+            .set_node_param(lut, "lut_file", lut_file.to_str().unwrap())
+            .unwrap();
+        graph.set_node_param(key, "key_color", "#FF0000").unwrap();
+        assert!(graph.disconnect(1, 0, 3, 0));
+        graph.connect(1, 0, key, 0).unwrap();
+        graph.connect(key, 0, lut, 0).unwrap();
+        graph.connect(lut, 0, 3, 0).unwrap();
+        let options = RecordLiveOptions {
+            program_graph: Some(graph.clone()),
+            ..Default::default()
+        };
+        let gate = pipeline_graph_gate(&options).unwrap();
+        let route = program_video_route(&gate, false).unwrap();
+        let mut chain =
+            FilterChain::build_with_order(&options, &graph, &route[1..], true, true).unwrap();
+        let mut red = preview_frame(2, 2, PixelFormat::Rgba8, [255, 0, 0, 255]);
+        chain.apply(&mut red).unwrap();
+        chain.flatten_keyed(&mut red).unwrap();
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        let bindings = preview_overlay_bindings(&graph, &plan).unwrap();
+        let mut preview = prepare_preview_chain(&graph, &options, 1, &bindings).unwrap();
+        let mut preview_red = preview_frame(2, 2, PixelFormat::Rgba8, [255, 0, 0, 255]);
+        preview.apply(&mut preview_red).unwrap();
+        preview.flatten_keyed(&mut preview_red).unwrap();
+        std::fs::remove_file(lut_file).unwrap();
+        assert_eq!(&red.data[..4], &[0, 0, 0, 255]);
+        assert_eq!(&preview_red.data[..4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn wired_effect_shader_inverts_overlay_pixels() {
+        let program = crate::widget_shader::compile("liucast", "invert").unwrap();
+        let mut pixels = [[10_u8, 20, 30, 255]];
+        liucast_blood::shade_rgba(&program, &mut pixels).unwrap();
+        assert_eq!(pixels[0], [245, 235, 225, 255]);
+        let mut graph = Graph::preset_local_mkv_1min();
+        let effect = graph
+            .add_node(
+                NodeKind::Widget(liucast_graph::WidgetNodeKind::Effect),
+                0,
+                0,
+                None,
+            )
+            .unwrap();
+        graph.set_node_param(effect, "shader", "invert").unwrap();
+        graph
+            .set_node_param(effect, "shader_language", "liucast")
+            .unwrap();
+        assert!(graph.disconnect(5, 0, 4, 2));
+        graph.connect(5, 0, effect, 0).unwrap();
+        graph.connect(effect, 0, 4, 2).unwrap();
+        let plan = graph
+            .compile_with_availability(|_| NodeAvailability::Live)
+            .unwrap();
+        crate::widget_runtime::validate_shaders(&graph, &plan).unwrap();
+        assert!(plan.active_order.contains(&effect));
+    }
+
+    #[test]
+    fn local_rtmps_emit_receives_encoded_h264_and_aac_from_the_live_pipeline() {
+        use liucast_net::tls::test_support::{accept_tls, loopback_identity, Fault};
+        use liucast_net::Transport;
+        use liucast_rtmp::amf::{decode_amf, encode_amf};
+        use liucast_rtmp::{
+            AmfValue, RtmpChunkDecoder, RtmpChunkWriter, RtmpMessage, MSG_AUDIO, MSG_COMMAND_AMF0,
+            MSG_VIDEO,
+        };
+        use std::net::TcpListener;
+
+        fn read_exact<T: Transport>(transport: &mut T, mut buffer: &mut [u8]) {
+            while !buffer.is_empty() {
+                let count = transport.read(buffer).unwrap();
+                assert!(count > 0);
+                buffer = &mut buffer[count..];
+            }
+        }
+        fn respond<T: Transport>(transport: &mut T, stream_id: u32, values: &[AmfValue]) {
+            let mut payload = liucast_encoding::ByteWriter::new();
+            encode_amf(values, &mut payload).unwrap();
+            let bytes = RtmpChunkWriter::new(128)
+                .encode_message(
+                    3,
+                    &RtmpMessage {
+                        type_id: MSG_COMMAND_AMF0,
+                        stream_id,
+                        timestamp: 0,
+                        payload: payload.into_vec(),
+                    },
+                )
+                .unwrap();
+            transport.write_all(&bytes).unwrap();
+        }
+
+        let identity = loopback_identity(21);
+        let roots = vec![identity.root.clone()];
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut transport = accept_tls(listener, identity, Fault::None).unwrap();
+            let mut c0c1 = [0; 1537];
+            read_exact(&mut transport, &mut c0c1);
+            let mut s1 = [0; 1536];
+            s1[0..4].copy_from_slice(&7_u32.to_be_bytes());
+            transport.write_all(&[3]).unwrap();
+            transport.write_all(&s1).unwrap();
+            transport.write_all(&c0c1[1..]).unwrap();
+            let mut c2 = [0; 1536];
+            read_exact(&mut transport, &mut c2);
+            let mut decoder = RtmpChunkDecoder::new();
+            let _connect = decoder.read_message(&mut transport).unwrap();
+            respond(
+                &mut transport,
+                0,
+                &[
+                    AmfValue::String("_result".into()),
+                    AmfValue::Number(1.0),
+                    AmfValue::Null,
+                    AmfValue::Object(vec![(
+                        "code".into(),
+                        AmfValue::String("NetConnection.Connect.Success".into()),
+                    )]),
+                ],
+            );
+            let _create = decoder.read_message(&mut transport).unwrap();
+            respond(
+                &mut transport,
+                0,
+                &[
+                    AmfValue::String("_result".into()),
+                    AmfValue::Number(2.0),
+                    AmfValue::Null,
+                    AmfValue::Number(7.0),
+                ],
+            );
+            let publish = decoder.read_message(&mut transport).unwrap();
+            let publish_values = decode_amf(&publish.payload).unwrap();
+            assert_eq!(publish_values[0], AmfValue::String("publish".into()));
+            respond(
+                &mut transport,
+                7,
+                &[
+                    AmfValue::String("onStatus".into()),
+                    AmfValue::Number(0.0),
+                    AmfValue::Null,
+                    AmfValue::Object(vec![(
+                        "code".into(),
+                        AmfValue::String("NetStream.Publish.Start".into()),
+                    )]),
+                ],
+            );
+            let chunk_size = decoder.read_message(&mut transport).unwrap();
+            assert_eq!(chunk_size.type_id, liucast_rtmp::MSG_SET_CHUNK_SIZE);
+            decoder.set_chunk_size(4096);
+            let mut video = 0;
+            let mut audio = 0;
+            loop {
+                match decoder.read_message(&mut transport) {
+                    Ok(message) if message.type_id == MSG_VIDEO => video += 1,
+                    Ok(message) if message.type_id == MSG_AUDIO => audio += 1,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            (video, audio)
+        });
+
+        let output = temporary_output_path();
+        let mut options = parse_record_live_options(&[
+            "--output".into(),
+            output.display().to_string(),
+            "--duration-ms".into(),
+            "4000".into(),
+            "--fps".into(),
+            "30".into(),
+            "--width".into(),
+            "320".into(),
+            "--height".into(),
+            "180".into(),
+            "--video-source".into(),
+            "synthetic".into(),
+            "--audio-capture".into(),
+            "synthetic".into(),
+            "--audio-codec".into(),
+            "aac-lc".into(),
+        ])
+        .unwrap();
+        options.loopback_tls = Some((address.port(), roots));
+        options.emit_destinations = vec![EmitDestination {
+            id: 20,
+            name: "loopback".into(),
+            url: format!("rtmps://{address}/live"),
+            key: "fixture-local-only".into(),
+        }];
+        let result = run_pipeline_with_preview(
+            &options,
+            &output,
+            &Arc::new(AtomicBool::new(false)),
+            Arc::new(PreviewSink::new()),
+            None,
+            None,
+        );
+        let (video, audio) = server.join().expect("loopback ingest");
+        let _ = std::fs::remove_file(&output);
+        result.expect("emit pipeline");
+        assert!(video >= 2, "video messages={video}");
+        assert!(audio >= 2, "audio messages={audio}");
+    }
+
+    fn write_graph(graph: &Graph) -> PathBuf {
+        let path = temporary_output_path().with_extension("lcg");
+        std::fs::write(&path, graph.to_lcg().unwrap()).unwrap();
+        path
+    }
+
+    fn run_graph_preview(graph: &Graph, output: &Path) -> (Vec<u32>, Vec<u8>) {
+        let graph_path = write_graph(graph);
+        let options = parse_record_live_options(&[
+            "--output".into(),
+            output.display().to_string(),
+            "--graph".into(),
+            graph_path.display().to_string(),
+            "--duration-ms".into(),
+            "1500".into(),
+            "--fps".into(),
+            "30".into(),
+            "--width".into(),
+            "320".into(),
+            "--height".into(),
+            "180".into(),
+            "--video-source".into(),
+            "synthetic".into(),
+            "--audio-capture".into(),
+            "synthetic".into(),
+        ])
+        .unwrap();
+        let preview = Arc::new(PreviewSink::new());
+        let worker_preview = Arc::clone(&preview);
+        let worker_output = output.to_path_buf();
+        let worker = thread::spawn(move || {
+            run_pipeline_with_preview(
+                &options,
+                &worker_output,
+                &Arc::new(AtomicBool::new(false)),
+                worker_preview,
+                None,
+                None,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut pixels = None;
+        while Instant::now() < deadline {
+            let update = preview.take_latest();
+            if let Some((_, _, _, _, frame)) = update
+                .frames
+                .into_iter()
+                .find(|(canvas, _, _, _, frame)| *canvas == CANVAS_LANDSCAPE && !frame.is_empty())
+            {
+                pixels = Some(frame);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        worker.join().unwrap().expect("graph preview pipeline");
+        let recorded = std::fs::read(output).unwrap();
+        let _ = std::fs::remove_file(&graph_path);
+        (pixels.expect("preview frame"), recorded)
+    }
+
+    #[test]
+    fn wired_lut_changes_preview_and_recording_pixels_from_the_program_graph() {
+        let lut_file = temporary_cube(&channel_swap_cube_3d());
+        let mut graph = Graph::preset_local_mkv_1min();
+        let lut = graph
+            .add_node(NodeKind::Filter(FilterKind::Lut), 0, 0, None)
+            .unwrap();
+        let key = graph
+            .add_node(NodeKind::Filter(FilterKind::ChromaKey), 0, 0, None)
+            .unwrap();
+        graph
+            .set_node_param(lut, "lut_file", lut_file.to_str().unwrap())
+            .unwrap();
+        graph.set_node_param(key, "key_color", "#00FF00").unwrap();
+        assert!(graph.disconnect(1, 0, 3, 0));
+        graph.connect(1, 0, lut, 0).unwrap();
+        graph.connect(lut, 0, key, 0).unwrap();
+        graph.connect(key, 0, 3, 0).unwrap();
+        let baseline_output = temporary_output_path();
+        let filtered_output = temporary_output_path();
+        let (baseline_pixels, _) =
+            run_graph_preview(&Graph::preset_local_mkv_1min(), &baseline_output);
+        let (filtered_pixels, recorded) = run_graph_preview(&graph, &filtered_output);
+        std::fs::remove_file(lut_file).unwrap();
+        let _ = std::fs::remove_file(&baseline_output);
+        let _ = std::fs::remove_file(&filtered_output);
+        assert_ne!(baseline_pixels, filtered_pixels);
+        assert!(parse_mkv(&recorded).unwrap().blocks.len() >= 2);
+    }
+
+    #[test]
+    fn wired_effect_shader_changes_preview_pixels_from_the_program_graph() {
+        let mut graph = Graph::preset_local_mkv_1min();
+        let effect = graph
+            .add_node(
+                NodeKind::Widget(liucast_graph::WidgetNodeKind::Effect),
+                0,
+                0,
+                None,
+            )
+            .unwrap();
+        graph.set_node_param(effect, "shader", "invert").unwrap();
+        graph
+            .set_node_param(effect, "shader_language", "liucast")
+            .unwrap();
+        assert!(graph.disconnect(5, 0, 4, 2));
+        graph.connect(5, 0, effect, 0).unwrap();
+        graph.connect(effect, 0, 4, 2).unwrap();
+        let baseline_output = temporary_output_path();
+        let shaded_output = temporary_output_path();
+        let (baseline_pixels, _) =
+            run_graph_preview(&Graph::preset_local_mkv_1min(), &baseline_output);
+        let (shaded_pixels, _) = run_graph_preview(&graph, &shaded_output);
+        let _ = std::fs::remove_file(&baseline_output);
+        let _ = std::fs::remove_file(&shaded_output);
+        assert_ne!(baseline_pixels, shaded_pixels);
     }
 }

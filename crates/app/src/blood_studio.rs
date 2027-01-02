@@ -38,12 +38,11 @@ pub(super) fn apply(
         } else {
             UiEvent::StartRecording
         }),
-        4 => {
-            return Err(
-                "EMITIR deshabilitado: falta validar puente audiovisual RTMPS exclusivamente local"
-                    .into(),
-            )
-        }
+        4 => Some(if snapshot.telemetry.streaming {
+            UiEvent::StopEmit
+        } else {
+            UiEvent::Emit
+        }),
         10..=15 => Some(UiEvent::SelectNode(
             snapshot
                 .graph
@@ -303,17 +302,21 @@ mod tests {
         .unwrap();
         assert_eq!(core.snapshot().workspace.program_graph, program);
         assert!(core.snapshot().status.contains("FADE NO DISPONIBLE"));
-        assert!(apply(
+        apply(
             &mut core,
             &mut recording,
             &path,
             &mut state,
             4,
             [0, 0],
-            [1280, 720]
+            [1280, 720],
         )
-        .is_err());
+        .unwrap();
         assert!(!core.snapshot().telemetry.streaming);
+        assert!(core
+            .snapshot()
+            .status
+            .contains("sin salidas listas activadas"));
     }
 
     #[test]
