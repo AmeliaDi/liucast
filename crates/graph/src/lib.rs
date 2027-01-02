@@ -757,14 +757,30 @@ pub enum FilterKind {
     AudioMix,
     Lut,
     ChromaKey,
+    LumaKey,
+    Transform,
+    Gain,
+    NoiseGate,
+    Limiter,
+    EncoderH264,
+    EncoderHevc,
+    EncoderAac,
 }
 
 impl FilterKind {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 12] = [
         Self::ColorDitherNoise,
         Self::AudioMix,
         Self::Lut,
         Self::ChromaKey,
+        Self::LumaKey,
+        Self::Transform,
+        Self::Gain,
+        Self::NoiseGate,
+        Self::Limiter,
+        Self::EncoderH264,
+        Self::EncoderHevc,
+        Self::EncoderAac,
     ];
 
     pub const fn label_es(self) -> &'static str {
@@ -773,6 +789,14 @@ impl FilterKind {
             Self::AudioMix => "MEZCLA AUDIO",
             Self::Lut => "LUT",
             Self::ChromaKey => "CHROMA KEY",
+            Self::LumaKey => "LUMA KEY",
+            Self::Transform => "TRANSFORMAR",
+            Self::Gain => "GANANCIA",
+            Self::NoiseGate => "PUERTA RUIDO",
+            Self::Limiter => "LIMITADOR",
+            Self::EncoderH264 => "ENC H.264",
+            Self::EncoderHevc => "ENC HEVC",
+            Self::EncoderAac => "ENC AAC",
         }
     }
 
@@ -782,7 +806,35 @@ impl FilterKind {
             Self::AudioMix => "audio-mix",
             Self::Lut => "lut",
             Self::ChromaKey => "chroma-key",
+            Self::LumaKey => "luma-key",
+            Self::Transform => "transform",
+            Self::Gain => "gain",
+            Self::NoiseGate => "noise-gate",
+            Self::Limiter => "limiter",
+            Self::EncoderH264 => "encoder-h264",
+            Self::EncoderHevc => "encoder-hevc",
+            Self::EncoderAac => "encoder-aac",
         }
+    }
+
+    pub const fn is_video(self) -> bool {
+        matches!(
+            self,
+            Self::ColorDitherNoise
+                | Self::Lut
+                | Self::ChromaKey
+                | Self::LumaKey
+                | Self::Transform
+                | Self::EncoderH264
+                | Self::EncoderHevc
+        )
+    }
+
+    pub const fn is_audio(self) -> bool {
+        matches!(
+            self,
+            Self::AudioMix | Self::Gain | Self::NoiseGate | Self::Limiter | Self::EncoderAac
+        )
     }
 }
 
@@ -938,10 +990,9 @@ impl NodeKind {
             Self::Capture(CaptureNodeKind::AlsaAudio) => (NO_PORTS, AUDIO_PCM_OUT),
             Self::Capture(CaptureNodeKind::SyntheticVideo) => (NO_PORTS, VIDEO_RGBA_OUT),
             Self::Capture(_) => (NO_PORTS, VIDEO_BGRA_OUT),
-            Self::Filter(FilterKind::ColorDitherNoise)
-            | Self::Filter(FilterKind::Lut)
-            | Self::Filter(FilterKind::ChromaKey) => (VIDEO_IN, VIDEO_BGRA_OUT),
-            Self::Filter(FilterKind::AudioMix) => (AUDIO_MIX_IN, AUDIO_MIX_OUT),
+            Self::Filter(kind) if kind.is_video() => (VIDEO_IN, VIDEO_BGRA_OUT),
+            Self::Filter(kind) if kind.is_audio() => (AUDIO_MIX_IN, AUDIO_MIX_OUT),
+            Self::Filter(_) => (NO_PORTS, NO_PORTS),
             Self::Widget(WidgetNodeKind::Stack) => (OVERLAY_STACK_IN, OVERLAY_OUT),
             Self::Widget(WidgetNodeKind::Effect) => (OVERLAY_EFFECT_IN, OVERLAY_OUT),
             Self::Widget(_) => (WIDGET_IN, WIDGET_OUT),
@@ -1076,6 +1127,7 @@ fn capture_availability(kind: CaptureNodeKind) -> NodeAvailability {
 pub fn node_availability(kind: NodeKind) -> NodeAvailability {
     match kind {
         NodeKind::Capture(kind) => capture_availability(kind),
+        NodeKind::Filter(FilterKind::EncoderHevc) => NodeAvailability::Contract,
         NodeKind::Filter(_) | NodeKind::Widget(_) => NodeAvailability::Live,
         NodeKind::Output(kind) => output_availability(kind),
     }
@@ -1092,6 +1144,7 @@ pub fn node_availability(kind: NodeKind) -> NodeAvailability {
 /// node. Production code must keep using [`node_availability`].
 pub fn nominal_availability(kind: NodeKind) -> NodeAvailability {
     match kind {
+        NodeKind::Filter(FilterKind::EncoderHevc) => NodeAvailability::Contract,
         NodeKind::Capture(_) | NodeKind::Filter(_) | NodeKind::Widget(_) => NodeAvailability::Live,
         NodeKind::Output(OutputNodeKind::Mkv | OutputNodeKind::Fmp4) => NodeAvailability::Live,
         NodeKind::Output(OutputNodeKind::Rtmp) => NodeAvailability::Live,
@@ -1122,6 +1175,14 @@ fn parse_node_kind(type_name: &str, kind: &str) -> Option<NodeKind> {
         ("filter", "audio-mix") => Some(NodeKind::Filter(FilterKind::AudioMix)),
         ("filter", "lut") => Some(NodeKind::Filter(FilterKind::Lut)),
         ("filter", "chroma-key") => Some(NodeKind::Filter(FilterKind::ChromaKey)),
+        ("filter", "luma-key") => Some(NodeKind::Filter(FilterKind::LumaKey)),
+        ("filter", "transform") => Some(NodeKind::Filter(FilterKind::Transform)),
+        ("filter", "gain") => Some(NodeKind::Filter(FilterKind::Gain)),
+        ("filter", "noise-gate") => Some(NodeKind::Filter(FilterKind::NoiseGate)),
+        ("filter", "limiter") => Some(NodeKind::Filter(FilterKind::Limiter)),
+        ("filter", "encoder-h264") => Some(NodeKind::Filter(FilterKind::EncoderH264)),
+        ("filter", "encoder-hevc") => Some(NodeKind::Filter(FilterKind::EncoderHevc)),
+        ("filter", "encoder-aac") => Some(NodeKind::Filter(FilterKind::EncoderAac)),
         ("widget", "camera") => Some(NodeKind::Widget(WidgetNodeKind::Camera)),
         ("widget", "text") => Some(NodeKind::Widget(WidgetNodeKind::Text)),
         ("widget", "image") => Some(NodeKind::Widget(WidgetNodeKind::Image)),
@@ -1822,11 +1883,11 @@ impl Graph {
 
     /// Returns a built-in preset by name (see [`PRESETS`]) after validating it.
     pub fn preset(name: &str) -> Result<Self, GraphError> {
-        let graph = match name {
-            "16:9-twitch" => Self::preset_16_9_twitch(),
-            "dual-16x9-9x16" => Self::preset_dual_16x9_9x16(),
-            "local-mkv-1min" => Self::preset_local_mkv_1min(),
-            other => return Err(GraphError::UnknownPreset(other.to_string())),
+        let graph = match preset_id(name) {
+            Some(0) => Self::preset_16_9_twitch(),
+            Some(1) => Self::preset_dual_16x9_9x16(),
+            Some(2) => Self::preset_local_mkv_1min(),
+            _ => return Err(GraphError::UnknownPreset(name.to_string())),
         };
         graph.validate()?;
         Ok(graph)
@@ -1913,10 +1974,10 @@ impl Graph {
     /// empty keys, over-long keys/values and unknown nodes are rejected without
     /// touching the graph, so callers can apply it inside a hot-swap edit.
     pub fn set_node_param(&mut self, id: u64, key: &str, value: &str) -> Result<(), GraphError> {
-        if key.is_empty() || key.len() > MAX_PARAM_KEY_LEN {
-            return Err(GraphError::Json(format!("param invalido: clave {key:?}")));
-        }
-        if value.len() > MAX_PARAM_VALUE_LEN {
+        if !param_key_value_ok(key, value) {
+            if key.is_empty() || key.len() > MAX_PARAM_KEY_LEN {
+                return Err(GraphError::Json(format!("param invalido: clave {key:?}")));
+            }
             return Err(GraphError::Json(format!(
                 "param invalido: valor de {key} demasiado largo"
             )));
@@ -5422,7 +5483,20 @@ mod tests {
     #[test]
     fn lut_and_chroma_key_filters_round_trip_json_and_lcg() {
         // Filter kinds are exhaustive and stable in the wire format.
-        assert_eq!(FilterKind::ALL.len(), 4);
+        assert_eq!(FilterKind::ALL.len(), 12);
+        assert_eq!(FilterKind::LumaKey.name(), "luma-key");
+        assert_eq!(FilterKind::Transform.label_es(), "TRANSFORMAR");
+        assert_eq!(FilterKind::EncoderHevc.name(), "encoder-hevc");
+        assert!(FilterKind::LumaKey.is_video());
+        assert!(FilterKind::Gain.is_audio());
+        assert_eq!(
+            node_availability(NodeKind::Filter(FilterKind::EncoderHevc)),
+            NodeAvailability::Contract
+        );
+        assert_eq!(
+            nominal_availability(NodeKind::Filter(FilterKind::EncoderHevc)),
+            NodeAvailability::Contract
+        );
         assert_eq!(FilterKind::Lut.name(), "lut");
         assert_eq!(FilterKind::ChromaKey.name(), "chroma-key");
         assert_eq!(FilterKind::Lut.label_es(), "LUT");
@@ -5505,4 +5579,247 @@ mod tests {
             assert_eq!(parse_payload_key(key), Some(payload));
         }
     }
+
+    /// Freeze the conversion table, codec gate and identity rule before any
+    /// Blood port of `declared_conversion` / `resolve_conversion`.
+    #[test]
+    fn conversion_table_and_codec_gate_are_frozen() {
+        let payloads = [
+            PortPayload::VideoFrame(VideoLayout::Rgba8),
+            PortPayload::VideoFrame(VideoLayout::Bgra8),
+            PortPayload::VideoFrame(VideoLayout::Bgrx8),
+            PortPayload::VideoFrame(VideoLayout::Rgbx8),
+            PortPayload::VideoFrame(VideoLayout::Nv12),
+            PortPayload::VideoFrame(VideoLayout::Yuv420p),
+            PortPayload::VideoFrame(VideoLayout::P010),
+            PortPayload::AudioPcm(PcmLayout::S16Le),
+            PortPayload::AudioPcm(PcmLayout::F32Le),
+            PortPayload::AudioPcm(PcmLayout::MixBus),
+            PortPayload::WidgetOverlay,
+            PortPayload::ControlSignal,
+        ];
+        let mut declared = 0usize;
+        for from in payloads {
+            for to in payloads {
+                match declared_conversion(from, to) {
+                    Some(Conversion::Identity) => assert_eq!(from, to),
+                    Some(_) => {
+                        declared += 1;
+                        assert_ne!(from, to);
+                    }
+                    None => assert_ne!(from, to),
+                }
+            }
+        }
+        assert_eq!(declared, DECLARED_CONVERSIONS.len());
+        assert_eq!(DECLARED_CONVERSIONS.len(), 14);
+
+        let bgra = PortSpec::new(
+            "video",
+            PortPayload::VideoFrame(VideoLayout::Bgra8),
+            PortCodec::Any,
+            true,
+            None,
+        );
+        let nv12_h264 = PortSpec::new(
+            "video",
+            PortPayload::VideoFrame(VideoLayout::Nv12),
+            PortCodec::Video(VideoCodec::H264),
+            true,
+            None,
+        );
+        let nv12_h265 = PortSpec::new(
+            "video",
+            PortPayload::VideoFrame(VideoLayout::Nv12),
+            PortCodec::Video(VideoCodec::H265),
+            true,
+            None,
+        );
+        assert_eq!(
+            resolve_conversion(&bgra, &nv12_h264),
+            Ok(Conversion::BgraToNv12)
+        );
+        assert_eq!(
+            resolve_conversion(&nv12_h264, &nv12_h265),
+            Err(PortCompatError::Codec)
+        );
+        let audio = PortSpec::new(
+            "audio",
+            PortPayload::AudioPcm(PcmLayout::MixBus),
+            PortCodec::Any,
+            true,
+            None,
+        );
+        assert!(matches!(
+            resolve_conversion(&bgra, &audio),
+            Err(PortCompatError::Kind { .. })
+        ));
+    }
+
+    /// Freeze node-kind parsing, port signatures, availability and canvas
+    /// geometry that Blood must reproduce exactly.
+    #[test]
+    fn node_catalog_ports_availability_and_geometry_are_frozen() {
+        let kinds = [
+            NodeKind::Capture(CaptureNodeKind::WaylandPortal),
+            NodeKind::Capture(CaptureNodeKind::PipeWire),
+            NodeKind::Capture(CaptureNodeKind::DrmKms),
+            NodeKind::Capture(CaptureNodeKind::SyntheticVideo),
+            NodeKind::Capture(CaptureNodeKind::AlsaAudio),
+            NodeKind::Filter(FilterKind::ColorDitherNoise),
+            NodeKind::Filter(FilterKind::AudioMix),
+            NodeKind::Filter(FilterKind::Lut),
+            NodeKind::Filter(FilterKind::ChromaKey),
+            NodeKind::Filter(FilterKind::LumaKey),
+            NodeKind::Filter(FilterKind::Transform),
+            NodeKind::Filter(FilterKind::Gain),
+            NodeKind::Filter(FilterKind::NoiseGate),
+            NodeKind::Filter(FilterKind::Limiter),
+            NodeKind::Filter(FilterKind::EncoderH264),
+            NodeKind::Filter(FilterKind::EncoderHevc),
+            NodeKind::Filter(FilterKind::EncoderAac),
+            NodeKind::Widget(WidgetNodeKind::Camera),
+            NodeKind::Widget(WidgetNodeKind::Text),
+            NodeKind::Widget(WidgetNodeKind::Image),
+            NodeKind::Widget(WidgetNodeKind::Chat),
+            NodeKind::Widget(WidgetNodeKind::Alert),
+            NodeKind::Widget(WidgetNodeKind::Donation),
+            NodeKind::Widget(WidgetNodeKind::Metrics),
+            NodeKind::Widget(WidgetNodeKind::Stack),
+            NodeKind::Widget(WidgetNodeKind::Effect),
+            NodeKind::Output(OutputNodeKind::Mkv),
+            NodeKind::Output(OutputNodeKind::Fmp4),
+            NodeKind::Output(OutputNodeKind::Twitch),
+            NodeKind::Output(OutputNodeKind::YouTube),
+            NodeKind::Output(OutputNodeKind::TikTok),
+            NodeKind::Output(OutputNodeKind::Rtmp),
+            NodeKind::Output(OutputNodeKind::Rtmps),
+            NodeKind::Output(OutputNodeKind::Srt),
+            NodeKind::Output(OutputNodeKind::Whip),
+        ];
+        assert_eq!(kinds.len(), 35);
+        for kind in kinds {
+            assert_eq!(parse_node_kind(kind.type_name(), kind.name()), Some(kind));
+            let (inputs, outputs) = kind.ports();
+            assert!(inputs.len() <= 4);
+            assert!(outputs.len() <= 2);
+        }
+        assert_eq!(parse_node_kind("filter", "unknown"), None);
+        assert_eq!(parse_node_kind("widget", "lut"), None);
+
+        assert_eq!(
+            NodeKind::Capture(CaptureNodeKind::SyntheticVideo)
+                .ports()
+                .1[0]
+                .payload,
+            PortPayload::VideoFrame(VideoLayout::Rgba8)
+        );
+        assert_eq!(
+            NodeKind::Capture(CaptureNodeKind::AlsaAudio).ports().1[0].payload,
+            PortPayload::AudioPcm(PcmLayout::S16Le)
+        );
+        assert_eq!(
+            NodeKind::Filter(FilterKind::AudioMix).ports().0[0].payload,
+            PortPayload::AudioPcm(PcmLayout::MixBus)
+        );
+        assert!(NodeKind::Filter(FilterKind::AudioMix).ports().0[0].required);
+        assert!(!NodeKind::Filter(FilterKind::AudioMix).ports().0[1].required);
+        assert_eq!(NodeKind::Output(OutputNodeKind::Mkv).ports().0.len(), 4);
+        assert!(GraphNode::new(1, NodeKind::Widget(WidgetNodeKind::Text), 0, 0, None).is_source());
+        assert!(!NodeKind::Filter(FilterKind::Lut).ports().0.is_empty());
+        assert!(!GraphNode::new(1, NodeKind::Filter(FilterKind::Lut), 0, 0, None).is_source());
+
+        assert_eq!(
+            nominal_availability(NodeKind::Output(OutputNodeKind::TikTok)),
+            NodeAvailability::Contract
+        );
+        assert_eq!(
+            nominal_availability(NodeKind::Output(OutputNodeKind::Srt)),
+            NodeAvailability::Contract
+        );
+        assert_eq!(
+            nominal_availability(NodeKind::Output(OutputNodeKind::Whip)),
+            NodeAvailability::Contract
+        );
+        assert_eq!(
+            nominal_availability(NodeKind::Output(OutputNodeKind::Rtmps)),
+            if cfg!(target_os = "linux") {
+                NodeAvailability::Live
+            } else {
+                NodeAvailability::Unavailable
+            }
+        );
+
+        let node = GraphNode::new(
+            1,
+            NodeKind::Output(OutputNodeKind::Mkv),
+            -12,
+            9_999,
+            None,
+        );
+        assert_eq!((node.x, node.y), (0, GRAPH_MAX_Y));
+        assert_eq!(node.input_port_xy(0), Some((1, GRAPH_MAX_Y + 6)));
+        assert_eq!(node.input_port_xy(3), Some((1, GRAPH_MAX_Y + 24)));
+        assert_eq!(node.output_port_xy(0), None);
+        let source = GraphNode::new(
+            2,
+            NodeKind::Capture(CaptureNodeKind::SyntheticVideo),
+            10,
+            20,
+            None,
+        );
+        assert_eq!(source.output_port_xy(0), Some((10 + NODE_WIDTH - 3, 26)));
+        assert_eq!(source.input_port_xy(0), None);
+
+        assert!(param_key_value_ok("codec", "h264"));
+        assert!(!param_key_value_ok("", "h264"));
+        assert!(!param_key_value_ok(&"k".repeat(MAX_PARAM_KEY_LEN + 1), "v"));
+        assert!(!param_key_value_ok(
+            "codec",
+            &"v".repeat(MAX_PARAM_VALUE_LEN + 1)
+        ));
+        assert_eq!(preset_id("16:9-twitch"), Some(0));
+        assert_eq!(preset_id("dual-16x9-9x16"), Some(1));
+        assert_eq!(preset_id("local-mkv-1min"), Some(2));
+        assert_eq!(preset_id("nope"), None);
+    }
+
+    #[test]
+    fn conversion_and_preset_lookup_match_frozen_codes() {
+        // Same payload pairs the Blood table uses: rgba=1, bgra=2, nv12=5.
+        assert_eq!(
+            declared_conversion(
+                PortPayload::VideoFrame(VideoLayout::Bgra8),
+                PortPayload::VideoFrame(VideoLayout::Nv12)
+            ),
+            Some(Conversion::BgraToNv12)
+        );
+        assert_eq!(preset_id("local-mkv-1min"), Some(2));
+        let start = std::time::Instant::now();
+        let mut hits = 0u32;
+        for _ in 0..200_000 {
+            let from = std::hint::black_box(PortPayload::VideoFrame(VideoLayout::Bgra8));
+            let to = std::hint::black_box(PortPayload::VideoFrame(VideoLayout::Nv12));
+            if declared_conversion(from, to) == Some(Conversion::BgraToNv12) {
+                hits += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(hits, 200_000);
+        eprintln!(
+            "rust declared_conversion 200000 lookups in {:?} ({:.1} ns/op)",
+            elapsed,
+            elapsed.as_nanos() as f64 / 200_000.0
+        );
+    }
+}
+
+/// Shared with Blood once the coordinator wires the planning ABI: empty or
+/// over-long keys/values are rejected without touching the graph.
+fn param_key_value_ok(key: &str, value: &str) -> bool {
+    !key.is_empty() && key.len() <= MAX_PARAM_KEY_LEN && value.len() <= MAX_PARAM_VALUE_LEN
+}
+
+fn preset_id(name: &str) -> Option<usize> {
+    PRESETS.iter().position(|preset| *preset == name)
 }
