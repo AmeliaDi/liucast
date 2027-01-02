@@ -282,34 +282,12 @@ fn draw_top(p: &mut Paint, snapshot: &UiSnapshot, w: i32) {
     let cut_x = place(&mut right, cut_w);
     let emit_x = place(&mut right, emit_w);
     let record_x = place(&mut right, record_w);
-    let mut show_redo = true;
-    let mut show_undo = true;
-    let mut show_save = true;
-    let min_left = 116;
-    if right - redo_w < min_left + 96 {
-        show_redo = false;
-    }
-    let redo_x = if show_redo {
-        place(&mut right, redo_w)
-    } else {
-        0
-    };
-    if right - undo_w < min_left + 96 {
-        show_undo = false;
-    }
-    let undo_x = if show_undo {
-        place(&mut right, undo_w)
-    } else {
-        0
-    };
-    if right - save_w < min_left + 96 {
-        show_save = false;
-    }
-    let save_x = if show_save {
-        place(&mut right, save_w)
-    } else {
-        0
-    };
+    let show_redo = true;
+    let show_undo = true;
+    let show_save = true;
+    let redo_x = place(&mut right, redo_w);
+    let undo_x = place(&mut right, undo_w);
+    let save_x = place(&mut right, save_w);
     if show_save {
         p.button(
             Area(save_x, 4, save_w, 24),
@@ -483,12 +461,39 @@ fn draw_library(
     if tab == LibraryTab::Escenas && !searching {
         for scene in &snapshot.scenes {
             let area = Area(panel.0 + 8, y, panel.2 - 16, 22);
-            p.button(area, &scene.name, Some(UiHit::Scene(scene.id)), false);
-            if scene.id == snapshot.active_scene {
-                p.fill(Area(area.0, area.1, 2, area.3), p.theme.preview);
-            }
-            y += 24;
+            p.button(
+            Area(area.0, area.1, area.2 - 72, area.3),
+            &scene.name,
+            Some(UiHit::Scene(scene.id)),
+            false,
+        );
+        p.button(
+            Area(area.right() - 70, area.1, 22, 22),
+            "D",
+            Some(UiHit::SceneDup(scene.id)),
+            false,
+        );
+        p.button(
+            Area(area.right() - 46, area.1, 22, 22),
+            "N",
+            Some(UiHit::SceneRename(scene.id)),
+            false,
+        );
+        if scene.id == snapshot.active_scene {
+            p.fill(Area(area.0, area.1, 2, area.3), p.theme.preview);
         }
+        y += 24;
+        if y + 24 > panel.bottom() - 36 {
+            break;
+        }
+    }
+    p.text(
+        Area(panel.0 + 8, panel.bottom() - 52, panel.2 - 16, 14),
+        p.theme.muted,
+        "Reordenar: el motor no expone ReorderScene.",
+        font::PX_META,
+        false,
+    );
         p.button(
             Area(panel.0 + 8, panel.bottom() - 30, 28, 22),
             "+",
@@ -598,6 +603,13 @@ fn draw_viewers(
         Area(viewers.right() - 92, viewers.1 + 6, 84, 20),
         if single { "Dual" } else { "Un visor" },
         Some(UiHit::SingleViewer),
+        false,
+    );
+    p.text(
+        Area(viewers.0 + 8, viewers.bottom() - 16, viewers.2 - 16, 12),
+        p.theme.muted,
+        "100% y pantalla completa: usa el estudio casual; fullscreen no esta en el backend.",
+        font::PX_META,
         false,
     );
     Ok(())

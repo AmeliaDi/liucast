@@ -13,17 +13,17 @@ priv fn bound(v: u32, low: u32, high: u32) -> u32 {
 }
 
 priv fn dark_on(flags: u32) -> u32 { flags & 1 }
-priv fn bg(dark: u32) -> u32 { if dark != 0 { 0x2b2b2b } else { 0xf3ebdd } }
-priv fn panel_fill(dark: u32) -> u32 { if dark != 0 { 0x363636 } else { 0xfff8ee } }
-priv fn card(dark: u32) -> u32 { if dark != 0 { 0x404040 } else { 0xffffff } }
-priv fn ink(dark: u32) -> u32 { if dark != 0 { 0xf3ebdd } else { 0x2a241c } }
-priv fn muted(dark: u32) -> u32 { if dark != 0 { 0xc8bfb2 } else { 0x6b6258 } }
-priv fn line(dark: u32) -> u32 { if dark != 0 { 0xf3ebdd } else { 0x2a241c } }
-priv fn shadow(dark: u32) -> u32 { if dark != 0 { 0x1a1a1a } else { 0xd9cdb8 } }
-priv fn coral() -> u32 { 0xff5a45 }
+priv fn bg(dark: u32) -> u32 { if dark != 0 { 0x1a1b1e } else { 0xf4efe6 } }
+priv fn panel_fill(dark: u32) -> u32 { if dark != 0 { 0x24262b } else { 0xfff9f1 } }
+priv fn card(dark: u32) -> u32 { if dark != 0 { 0x2c2f36 } else { 0xffffff } }
+priv fn ink(dark: u32) -> u32 { if dark != 0 { 0xf3ede4 } else { 0x1c1915 } }
+priv fn muted(dark: u32) -> u32 { if dark != 0 { 0xb7afa4 } else { 0x5e574e } }
+priv fn line(dark: u32) -> u32 { if dark != 0 { 0xf3ede4 } else { 0x1c1915 } }
+priv fn shadow(dark: u32) -> u32 { if dark != 0 { 0x121316 } else { 0xe7dfd2 } }
+priv fn coral() -> u32 { 0xd63b2f }
 priv fn cobalt() -> u32 { 0x1f4fd6 }
-priv fn yellow() -> u32 { 0xf0c400 }
-priv fn mint() -> u32 { 0x2fcb8f }
+priv fn yellow() -> u32 { 0xe0b000 }
+priv fn mint() -> u32 { 0x1f9d6a }
 priv fn video_black() -> u32 { 0x000000 }
 
 // Commands are eight words followed by ASCII text; kind 4 blocks background input.
@@ -194,6 +194,7 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     if action == 27 { state[6] = if state[6] >= 40 { state[6] - 40 } else { 0 } }
     if action == 28 { state[6] = state[6] + 40 }
     if action == 40 { state[7] = state[7] ^ 1 }
+    if action == 39 || action == 53 { state[4] = 0 }
     if action == 50 { state[0] = input[12] }
     if action == 51 { state[1] = if input[12] < width { width - input[12] } else { 180 } }
     if action == 52 { state[2] = input[13] }
@@ -220,13 +221,15 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     let gw = width - state[0] - state[1] - 24
     let rx = width - state[1]
     box(mut out, 0, 0, width, height, bg(dark), 0)
-    text(mut out, 16, 18, 160, cobalt(), "LiuCast")
+    text(mut out, 16, 18, 120, cobalt(), "LiuCast")
     let live_now = live && input[16] & 1 != 0
-    panel(mut out, 180, 10, 148, 36, if live_now { coral() } else { card(dark) }, 0)
-    text(mut out, 196, 20, 124, if live_now { 0xffffff } else { ink(dark) }, if live_now { "EN VIVO" } else { "EN ESPERA" })
-    control(mut out, width - 456, 10, 108, card(dark), if dark != 0 { "Tema claro" } else { "Tema oscuro" }, 40, ink(dark))
-    control(mut out, width - 340, 10, 100, card(dark), "Entrar", 20, ink(dark))
-    control(mut out, width - 232, 10, 108, card(dark), "Claves", 21, ink(dark))
+    panel(mut out, 140, 10, 120, 36, if live_now { coral() } else { card(dark) }, 0)
+    text(mut out, 152, 20, 100, if live_now { 0xffffff } else { ink(dark) }, if live_now { "EN VIVO" } else { "EN ESPERA" })
+    control(mut out, width - 640, 10, 88, card(dark), "Buscar", 39, ink(dark))
+    control(mut out, width - 544, 10, 88, card(dark), "Ajustes", 53, ink(dark))
+    control(mut out, width - 448, 10, 108, card(dark), if dark != 0 { "Tema claro" } else { "Tema oscuro" }, 40, ink(dark))
+    control(mut out, width - 332, 10, 100, card(dark), "Entrar", 20, ink(dark))
+    control(mut out, width - 224, 10, 100, card(dark), "Claves", 21, ink(dark))
     control(mut out, width - 116, 10, 100, cobalt(), "Ayuda", 23, 0xffffff)
     let cut_w: u32 = 128
     let mw = (width - cut_w - 40) / 2
@@ -242,34 +245,38 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
         } else { text(mut out, x + 20, 110, mw - 40, 0xffffff, "Sin senal. Elige una fuente.") }
     }
     let cut_x = 12 + mw + 8
-    control(mut out, cut_x, 96, cut_w, cobalt(), if live && input[16] & 2 != 0 { "Cortar" } else { "Cortar" }, if live && input[16] & 2 == 0 { 0 } else { 1 }, 0xffffff)
+    control(mut out, cut_x, 96, cut_w, cobalt(), "Cortar", if live && input[16] & 2 == 0 { 0 } else { 1 }, 0xffffff)
     control(mut out, cut_x, 140, cut_w, card(dark), "Fundido", 2, ink(dark))
+    text(mut out, cut_x, 180, cut_w, muted(dark), "Sin blend")
     box(mut out, 12, top + 4, state[0] - 16, bottom - top - 8, shadow(dark), 0)
     panel(mut out, 8, top, state[0] - 16, bottom - top - 8, panel_fill(dark), 0)
     text(mut out, 20, top + 12, state[0] - 36, cobalt(), "Escenas")
     if live {
+        control(mut out, 16, top + 36, 56, cobalt(), "Nueva", 32, 0xffffff)
+        control(mut out, 76, top + 36, 64, card(dark), "Duplicar", 34, ink(dark))
+        control(mut out, 144, top + 36, 72, card(dark), "Renombrar", 33, ink(dark))
         control(mut out, state[0] - 96, top + 6, 36, card(dark), "<", if input[16] & 1024 != 0 { 93 } else { 0 }, ink(dark))
         control(mut out, state[0] - 56, top + 6, 36, card(dark), ">", if input[16] & 512 != 0 { 92 } else { 0 }, ink(dark))
+    } else {
+        control(mut out, 16, top + 36, 56, cobalt(), "Nueva", 32, 0xffffff)
     }
     if live {
-        for i in 0..input[18] { live_control(mut out, input, labels[i], 16, top + 40 + i * 42, state[0] - 32, if input[20] == i + 1 { cobalt() } else { card(dark) }, 29 + i, if input[20] == i + 1 { 0xffffff } else { ink(dark) }) }
+        for i in 0..input[18] { live_control(mut out, input, labels[i], 16, top + 80 + i * 42, state[0] - 32, if input[20] == i + 1 { cobalt() } else { card(dark) }, 29 + i, if input[20] == i + 1 { 0xffffff } else { ink(dark) }) }
     } else {
-        control(mut out, 16, top + 40, state[0] - 32, if state[7] & 4 == 0 { cobalt() } else { card(dark) }, "Estudio", 29, if state[7] & 4 == 0 { 0xffffff } else { ink(dark) })
-        control(mut out, 16, top + 82, state[0] - 32, if state[7] & 4 != 0 { cobalt() } else { card(dark) }, "Entrevista", 30, if state[7] & 4 != 0 { 0xffffff } else { ink(dark) })
+        text(mut out, 20, top + 84, state[0] - 40, muted(dark), "Sin motor: abre la app para ver escenas.")
     }
-    text(mut out, 20, top + 132, state[0] - 36, mint(), "Fuentes")
+    text(mut out, 20, top + 168, state[0] - 36, mint(), "Fuentes")
     if live {
         for i in 0..input[17] {
-            let row_y = top + 156 + i * 40
+            let row_y = top + 192 + i * 40
             if row_y + 36 < bottom - 52 {
                 live_control(mut out, input, labels[i + 2], 16, row_y, state[0] - 32, card(dark), 10 + i, ink(dark))
             }
         }
     } else {
-        control(mut out, 16, top + 156, state[0] - 32, yellow(), "Pantalla", 10, 0x2a241c)
-        control(mut out, 16, top + 198, state[0] - 32, mint(), "Microfono", 16, 0x2a241c)
+        text(mut out, 20, top + 196, state[0] - 40, muted(dark), "Sin motor: las fuentes llegan con la app.")
     }
-    control(mut out, 16, bottom - 48, state[0] - 32, yellow(), "Anadir fuente", 31, 0x2a241c)
+    control(mut out, 16, bottom - 48, state[0] - 32, yellow(), "Anadir fuente", 31, 0x1c1915)
     box(mut out, gx + 4, top + 4, gw, bottom - top - 8, shadow(dark), 0)
     panel(mut out, gx, top, gw, bottom - top - 8, panel_fill(dark), 0)
     text(mut out, gx + 12, top + 12, gw - 24, cobalt(), "Nodos")
@@ -330,7 +337,7 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
                 box(mut out, x, y + 42, 8, 8, if i == 4 { yellow() } else { mint() }, 0)
                 box(mut out, x + nw - 8, y + 42, 8, 8, if i == 3 { yellow() } else { mint() }, 0)
             }
-            text(mut out, x + 10, y + 50, nw - 20, muted(dark), if live { "Nodo listo" } else { "Sin motor" })
+            text(mut out, x + 10, y + 50, nw - 20, muted(dark), if live { "Listo para editar" } else { "Sin motor" })
         }
     }
     panel(mut out, gx + gw - 120, bottom - 78, 108, 58, card(dark), 28)
@@ -343,9 +350,8 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     text(mut out, rx + 16, top + 12, state[1] - 36, cobalt(), "Inspector")
     if live && state[3] != 0 { live_text(mut out, input, labels[state[3] + 1], rx + 16, top + 40, state[1] - 36, ink(dark)) }
     else { text(mut out, rx + 16, top + 40, state[1] - 36, ink(dark), if state[3] == 0 { "Elige un nodo" } else if state[3] == 1 { "Pantalla" } else if state[3] == 2 { "Escala" } else if state[3] == 3 { "LUT de color" } else if state[3] == 4 { "Texto" } else if state[3] == 5 { "Mezcla" } else if state[3] == 6 { "Salida" } else { "Microfono" }) }
-    control(mut out, rx + 12, top + 68, state[1] - 32, mint(), if live { if input[16] & 2048 != 0 { "Abrir LUT" } else { "Elige un nodo LUT" } } else { "Abrir LUT" }, if live && input[16] & 2048 == 0 { 0 } else { 22 }, 0x2a241c)
-    control(mut out, rx + 12, top + 112, state[1] - 32, card(dark), if live { "Saltar nodo" } else { "Saltar nodo" }, if live { if state[3] != 0 { 68 } else { 0 } } else { 65 }, ink(dark))
-    text(mut out, rx + 16, top + 160, state[1] - 36, muted(dark), "Lo avanzado aparece al pedirlo.")
+    control(mut out, rx + 12, top + 68, state[1] - 32, mint(), if live { if input[16] & 2048 != 0 { "Abrir LUT" } else { "Elige un nodo LUT" } } else { "Abrir LUT" }, if live && input[16] & 2048 == 0 { 0 } else { 22 }, 0x1c1915)
+    control(mut out, rx + 12, top + 112, state[1] - 32, card(dark), "Saltar nodo", if live { if state[3] != 0 { 68 } else { 0 } } else { 65 }, ink(dark))
     panel(mut out, 8, bottom, width - 16, 80, panel_fill(dark), 0)
     text(mut out, 20, bottom + 10, 220, cobalt(), "Mezclador")
     for i in 0..3 {
@@ -364,10 +370,10 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
         text(mut out, 20, bottom + 36, 420, muted(dark), "Micro     Sistema     Master")
     }
     control(mut out, width - 280, bottom + 20, 124, coral(), if live && input[16] & 1 != 0 { "Detener" } else { "Grabar" }, if live && input[16] & 33 == 0 { 0 } else { 3 }, 0xffffff)
-    control(mut out, width - 144, bottom + 20, 124, coral(), "Emitir", 4, 0xffffff)
+    control(mut out, width - 144, bottom + 20, 124, card(dark), "Emitir", 4, muted(dark))
     if live {
-        live_text(mut out, input, labels[8], 500, bottom + 36, width - 800, coral())
-        live_text(mut out, input, labels[9], 16, height - 20, width - 32, ink(dark))
+        live_text(mut out, input, labels[8], 16, height - 20, width / 2, coral())
+        live_text(mut out, input, labels[9], width / 2, height - 20, width / 2 - 16, ink(dark))
     } else { text(mut out, 16, height - 20, width - 32, ink(dark), "EN ESPERA | Tiempo -- | FPS -- | Disco --") }
     box(mut out, state[0] - 4, top, 8, bottom - top, cobalt(), 50)
     box(mut out, rx - 4, top, 8, bottom - top, cobalt(), 51)
@@ -389,8 +395,8 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
         panel(mut out, px, py, 500, if state[4] == 1 { 292 } else { 250 }, panel_fill(dark), 0)
         text(mut out, px + 20, py + 12, 460, cobalt(), if state[4] == 1 { "Entrar a tus cuentas" } else if state[4] == 2 { "Claves de emision" } else if state[4] == 3 { "LUT" } else if state[4] == 4 { "Primer uso" } else if state[4] == 6 { "Anadir nodo" } else { "No se pudo hacer" })
         if live && state[4] == 1 { live_text(mut out, input, labels[8], px + 20, py + 36, 460, ink(dark)) }
-        else { text(mut out, px + 20, py + 36, 460, ink(dark), if state[4] == 4 { "1 Fuente  2 Preview  3 Cortar  4 Grabar" } else if live && state[4] == 6 { "Anadir cambia solo PREVIEW." } else if state[4] == 2 { "Pulsa Claves otra vez si el campo no abre." } else if live { "Este control aun no esta listo." } else { "Puedes recorrer la pantalla. El motor llega al abrir la app." }) }
-        text(mut out, px + 20, py + 58, 460, coral(), if state[4] == 5 { "Como resolverlo: cierra esto y usa Cortar, Grabar o Anadir." } else if live && state[4] == 1 { "Usa el ID publico. Nunca pegues el secreto." } else if state[4] == 4 { "Cuando PREVIEW se vea bien, pulsa Cortar y luego Grabar." } else { "Esc cierra esta ventana." })
+        else { text(mut out, px + 20, py + 36, 460, ink(dark), if state[4] == 4 { "Primer uso: fuente, preview, cortar, grabar." } else if live && state[4] == 6 { "Anadir cambia solo PREVIEW." } else if state[4] == 2 { "Pulsa Claves otra vez si el campo no abre." } else if live { "Este control aun no esta listo." } else { "Puedes recorrer la pantalla. El motor llega al abrir la app." }) }
+        text(mut out, px + 20, py + 58, 460, coral(), if state[4] == 5 { "Como resolverlo: cierra esto y usa Cortar, Grabar o Anadir." } else if live && state[4] == 1 { "Usa el ID publico. Nunca pegues el secreto." } else if state[4] == 4 { "Sigue los pasos. Fundido no esta disponible: usa Cortar." } else { "Esc cierra esta ventana." })
         if state[4] == 1 {
             let twitch = !live || input[16] & 40960 == 8192
             let youtube = !live || input[16] & 49152 == 16384
@@ -406,7 +412,7 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
         }
         if state[4] == 6 {
             for i in 0..6 {
-                modal_control(mut out, px + 20 + (i % 2).to_u32() * 230, py + 86 + (i / 2).to_u32() * 34, 220, if i == 0 || i == 3 { yellow() } else { mint() }, if i == 0 { "Pantalla" } else if i == 1 { "Escala" } else if i == 2 { "LUT" } else if i == 3 { "Texto" } else if i == 4 { "Mezcla" } else { "Salida" }, if live && i == 1 { 0 } else { i.to_u32() + if live { 70 } else { 10 } }, 0x2a241c)
+                modal_control(mut out, px + 20 + (i % 2).to_u32() * 230, py + 86 + (i / 2).to_u32() * 34, 220, if i == 0 || i == 3 { yellow() } else { mint() }, if i == 0 { "Pantalla" } else if i == 1 { "Escala" } else if i == 2 { "LUT" } else if i == 3 { "Texto" } else if i == 4 { "Mezcla" } else { "Salida" }, if live && i == 1 { 0 } else { i.to_u32() + if live { 70 } else { 10 } }, 0x1c1915)
             }
         }
         modal_control(mut out, px + 20, py + if state[4] == 1 { 246 } else if state[4] == 6 { 196 } else { 196 }, 460, cobalt(), "Volver", 24, 0xffffff)
@@ -505,5 +511,5 @@ test "light studio uses cream background and cobalt selection" {
     input[0] = 2; input[1] = 1280; input[2] = 720
     input[4] = 220; input[5] = 250; input[6] = 210
     assert render(input, mut output) == 0
-    assert output[10] == 1 && output[15] == 0xf3ebdd
+    assert output[10] == 1 && output[15] == 0xf4efe6
 }
