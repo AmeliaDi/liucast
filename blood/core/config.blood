@@ -30,9 +30,21 @@ pub fn encoder_hardware(kind: u32) -> bool {
 // `credential_len` is the reference length, never the secret itself.
 pub fn stream_scheme(url: str, credential_len: u32) -> u32 {
     if credential_len == 0 { return 0 }
-    if url.starts_with("rtmp://") { return 1 }
-    if url.starts_with("rtmps://") { return 2 }
+    if url.starts_with("rtmp://") {
+        if url_has_host(url, 7) { return 1 }
+        return 3
+    }
+    if url.starts_with("rtmps://") {
+        if url_has_host(url, 8) { return 2 }
+        return 3
+    }
     3
+}
+
+priv fn url_has_host(url: str, prefix_len: u64) -> bool {
+    if url.len() <= prefix_len { return false }
+    let first = url.byte(prefix_len)
+    first != 47 && first != 58
 }
 
 pub fn rect_contains(x: f64, y: f64, width: f64, height: f64, px: f64, py: f64) -> bool {
@@ -120,7 +132,8 @@ priv fn snap_edge(origin: f64, extent: f64, canvas_origin: f64, canvas_extent: f
 }
 
 priv fn clamp_f64(value: f64, low: f64, high: f64) -> f64 {
-    if value < low { low } else if value > high { high } else { value }
+    let finite = if value == value { value } else { low }
+    if finite < low { low } else if finite > high { high } else { finite }
 }
 
 priv fn abs_f64(value: f64) -> f64 {
@@ -135,6 +148,7 @@ test "source kinds and stream schemes match the frozen core rules" {
     assert stream_scheme("rtmps://fa723fc1b171.global-contribute.live-video.net/app", 4) == 2
     assert stream_scheme("rtmp://localhost/live", 0) == 0
     assert stream_scheme("https://example.invalid/live", 4) == 3
+    assert stream_scheme("rtmp://", 4) == 3
 }
 
 pub fn bench_rect_snap(mut b: std.perf.Bencher) -> u64 {
