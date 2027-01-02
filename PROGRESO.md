@@ -1,9 +1,24 @@
 # LiuCast: diagnóstico y avance del estudio
 
-Fecha de corte: 2027-01-01. Estado: **Fase 0 terminada; Fases 1–3 parcialmente implementadas**.
+Fecha de corte: 2027-01-01. Estado: **corte mínimo sano listo para revisión; Fases 1–3 parcialmente implementadas**.
 
 ## Estado actual y siguientes pasos
 
+- **Corte de liberación (2027-01-01):** el árbol activo es
+  `liucast/` en `hygiene/blood-030-conflicts` (`357bd21`). Se conserva el
+  motor y las invariantes: `DropOldest` + resync por keyframe, VA-API
+  H.264/H.265, Wayland/PipeWire, ALSA, `record-live`, mux `avcC` H.264,
+  bloqueo RAW, TLS 1.3 fail-closed y `try_lock` en RT. Studio Lite presenta
+  1:1 sobre fondo oscuro. Blood posee snap, paleta, diagnóstico v13 y
+  catálogo de presets v14; v5/v11/v12 siguen en el ABI. La sonda continua
+  es `liucast diagnose`. El pin de toolchain de este corte sano es Blood
+  0.0.30 `#b47e811c`; bajar a 0.0.23 abriría un frente de build y no entra
+  en esta purga.
+- Fuera de este corte, sin implementar aquí: 50 % Blood, EMITIR a
+  proveedores reales, mux HEVC en vivo, SRT/WHIP, macOS y runtime Windows.
+  La regresión de tema claro, el modal «Primer uso» y los textos truncados
+  no forman parte del árbol activo. `origin/main` (`ec4f7b2`) diverge 49
+  commits; no se empuja a `main` desde esta purga.
 - [Motor DAG](docs/phase1-dag-obs.md): planificación, dependencias, rutas y
   expansión acotada de macros en Blood (hasta ABI v43). Falta edición de macros
   tipadas en Studio y reconexión incremental del DAG durante grabación real;
@@ -21,8 +36,10 @@ Fecha de corte: 2027-01-01. Estado: **Fase 0 terminada; Fases 1–3 parcialmente
 - **50 % en Blood: pendiente.** `xtask loc --require-half` no cumple:
   2.426 de 77.040 líneas léxicas de producción (3,149 %).
 - Corte UI 1:1 + ABI Blood v5/v11/v12 (2027-01-01): Studio Lite presenta a
-  resolución física, sin reescalado ni bilineal. Blood posee snap de grafo y
-  el catálogo de paleta. `probe-win` sigue sin `liucast_host_emit`.
+  resolución física, sin reescalado en chrome. Los monitores PREVIEW/PROGRAM
+  usan box-average 640x360 y bilineal en el upscale de visualización.
+  Blood posee snap de grafo y el catálogo de paleta. `probe-win` sigue sin
+  `liucast_host_emit`.
 - Corte diagnóstico v13/v14 (2027-01-01): Blood clasifica el ciclo de
   periféricos, aplica mocks deterministas y posee el catálogo de presets.
   `liucast diagnose` sondea portal/PipeWire/DRM/ALSA/GPU/VA-API sin abrir
@@ -53,10 +70,11 @@ Fecha de corte: 2027-01-01. Estado: **Fase 0 terminada; Fases 1–3 parcialmente
   compila y no se ejecuta aquí. macOS permanece `Pending` y no es prioridad;
   la alternativa es Linux o Windows.
 - `CLAUDE.md` sigue ausente en el proyecto y en la carpeta padre.
-- En este corte: `cargo test --workspace` (app 115 passed, 1 ignored),
-  `xtask verify` y `xtask matrix` 4/4 pasaron. Matrix compiló staticlib
-  Blood Linux ARM64 y DLL Blood Windows x64/ARM64. `blood check/test/lint`
-  pasó en core, probe, probe-win y engine (61 tests, 0 lint).
+- En este corte: `cargo test --workspace` (app 116 passed, 1 ignored;
+  graph 49 passed), `xtask verify` y `xtask matrix` 4/4 pasaron. Matrix
+  compiló staticlib Blood Linux ARM64 y DLL Blood Windows x64/ARM64.
+  `blood check/test/lint` pasó en core, probe, probe-win y engine
+  (61 tests, 0 lint).
 
 Las secciones numeradas conservan el historial, no el estado vigente.
 

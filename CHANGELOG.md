@@ -99,11 +99,13 @@ Todos los cambios relevantes de LiuCast. El workspace sigue una sola versión
   de `paint_monitor` (el marco ya no borra el preview) separando
   `paint_canvas_safe_area` de `paint_canvas_frame`.
 - **Preview real desde el pipeline:** `record_live::PreviewSink` publica
-  frames 160x90 / 90x160 (`downscale_frame_to_rgb` para
-  `Rgba8`/`Bgra8`/`Nv12`/`Yuv420p`, throttle 500 ms, swap de buffers) y
+  frames 640x360 / 360x640 (`downscale_frame_to_rgb` box-average para
+  `Rgba8`/`Bgra8`/`Nv12`/`Yuv420p`/`P010`, throttle 100 ms, swap de buffers) y
   barras de audio en el nodo 2; `RecordLiveHandle::preview()` los expone y
   `UiRecording::poll` drena cada ~100 ms hacia `UiCore::set_preview_frame`.
   `run_pipeline` conserva su firma vía `run_pipeline_with_preview`.
+  `Paint::bitmap` en el renderer nodal interpola bilinealmente al escalar
+  el preview al rectángulo del monitor.
 - **Thumbnails cacheados por nodo:** `liucast-graph::NodeThumbnail` (máx.
   12x10), `GraphRunner::{record_thumbnail, thumbnail, thumbnails}` (el
   hot-swap conserva los nodos supervivientes), `StudioController::{record_node_thumbnail,
@@ -116,6 +118,9 @@ Todos los cambios relevantes de LiuCast. El workspace sigue una sola versión
   `resize_keeps_hitmap_coherent` (`liucast-ui`),
   `preview_sink_downscales_all_pixel_formats_and_swaps_buffers` y
   `preview_sink_publishes_audio_bars_for_the_microphone_node` (`liucast-app`).
+- **Tests de combinaciones de nodos:** `all_capture_filter_widget_output_combinations_validate`
+  y `all_node_kinds_have_labels_ports_and_names` (`liucast-graph`) ejercitan
+  todas las rutas Capture×Filter×Widget×Output con validación completa.
 - **Panel izquierdo modular (ESCENAS / CAPAS / AGREGAR):** `liucast-ui-core`
   gana CRUD de escenas (`create_scene`, `duplicate_scene`, `begin_rename_scene`,
   `scene_rename_char`/`backspace`/`commit`), vínculo capa↔nodo

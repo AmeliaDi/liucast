@@ -5432,8 +5432,195 @@ mod tests {
     }
 
     #[test]
+    fn all_capture_filter_widget_output_combinations_validate() {
+        use CaptureNodeKind::*;
+        use FilterKind::*;
+        use OutputNodeKind::*;
+        use WidgetNodeKind::*;
+
+        let video_captures = [WaylandPortal, PipeWire, DrmKms, SyntheticVideo];
+        let audio_capture = AlsaAudio;
+        let video_filters = [ColorDitherNoise, Lut, ChromaKey];
+        let audio_filter = AudioMix;
+        let widgets_all = [
+            Camera, Text, Image, Chat, Alert, Donation, Metrics, Stack, Effect,
+        ];
+        let outputs_all = [Mkv, Fmp4, Twitch, YouTube, TikTok, Rtmp, Rtmps, Srt, Whip];
+
+        // --- Capture(video) -> video-Filter -> Output(video+audio) ---
+        for &cap in &video_captures {
+            for &filt in &video_filters {
+                for &out in &outputs_all {
+                    let mut g = Graph::new();
+                    let src = g.add_node(NodeKind::Capture(cap), 0, 0, None).unwrap();
+                    let flt = g.add_node(NodeKind::Filter(filt), 120, 0, None).unwrap();
+                    let mic = g
+                        .add_node(NodeKind::Capture(audio_capture), 0, 40, None)
+                        .unwrap();
+                    let mix = g
+                        .add_node(NodeKind::Filter(audio_filter), 120, 40, None)
+                        .unwrap();
+                    let output = g.add_node(NodeKind::Output(out), 360, 0, None).unwrap();
+                    g.connect(src, 0, flt, 0).unwrap();
+                    g.connect(flt, 0, output, 0).unwrap();
+                    g.connect(mic, 0, mix, 0).unwrap();
+                    g.connect(mic, 0, mix, 1).unwrap();
+                    g.connect(mix, 0, output, 1).unwrap();
+                    assert!(
+                        g.validate().is_ok(),
+                        "{} -> {} -> {} failed",
+                        cap.name(),
+                        filt.name(),
+                        out.name()
+                    );
+                }
+            }
+        }
+
+        // --- Capture -> Widget -> Output(widget port) ---
+        for &wid in &widgets_all {
+            for &out in &outputs_all {
+                let mut g = Graph::new();
+                let src = g
+                    .add_node(NodeKind::Capture(SyntheticVideo), 0, 0, None)
+                    .unwrap();
+                let mic = g
+                    .add_node(NodeKind::Capture(audio_capture), 0, 40, None)
+                    .unwrap();
+                let output = g.add_node(NodeKind::Output(out), 360, 0, None).unwrap();
+                g.connect(src, 0, output, 0).unwrap();
+                g.connect(mic, 0, output, 1).unwrap();
+                let widget = g.add_node(NodeKind::Widget(wid), 120, 80, None).unwrap();
+                // Stack and Effect have overlay inputs, not control-only
+                if wid == Stack {
+                    // Stack takes two overlay inputs, produces one overlay
+                    let w2 = g.add_node(NodeKind::Widget(Text), 60, 80, None).unwrap();
+                    g.connect(w2, 0, widget, 0).unwrap();
+                } else if wid == Effect {
+                    let w2 = g.add_node(NodeKind::Widget(Image), 60, 80, None).unwrap();
+                    g.connect(w2, 0, widget, 0).unwrap();
+                }
+                // Connect widget output to optional output port 2 (widget)
+                if wid != Stack && wid != Effect {
+                    g.connect(widget, 0, output, 2).unwrap();
+                } else {
+                    g.connect(widget, 0, output, 2).unwrap();
+                }
+                assert!(
+                    g.validate().is_ok(),
+                    "Widget {} -> Output {} failed",
+                    wid.name(),
+                    out.name()
+                );
+            }
+        }
+
+        // --- Direct capture without filter: video -> output ---
+        for &cap in &video_captures {
+            for &out in &outputs_all {
+                let mut g = Graph::new();
+                let src = g.add_node(NodeKind::Capture(cap), 0, 0, None).unwrap();
+                let mic = g
+                    .add_node(NodeKind::Capture(audio_capture), 0, 40, None)
+                    .unwrap();
+                let output = g.add_node(NodeKind::Output(out), 240, 0, None).unwrap();
+                g.connect(src, 0, output, 0).unwrap();
+                g.connect(mic, 0, output, 1).unwrap();
+                assert!(
+                    g.validate().is_ok(),
+                    "Capture {} direct -> Output {} failed",
+                    cap.name(),
+                    out.name()
+                );
+            }
+        }
+
+        // --- Filter chains: multiple video filters in series ---
+        for chain in [
+            vec![ColorDitherNoise, Lut],
+            vec![ChromaKey, ColorDitherNoise],
+            vec![Lut, ChromaKey, ColorDitherNoise],
+        ] {
+            for &out in &outputs_all {
+                let mut g = Graph::new();
+                let src = g
+                    .add_node(NodeKind::Capture(SyntheticVideo), 0, 0, None)
+                    .unwrap();
+                let mic = g
+                    .add_node(NodeKind::Capture(audio_capture), 0, 40, None)
+                    .unwrap();
+                let output = g.add_node(NodeKind::Output(out), 400, 0, None).unwrap();
+                let mut prev = src;
+                for (i, &filt) in chain.iter().enumerate() {
+                    let flt = g
+                        .add_node(NodeKind::Filter(filt), 120 * (i as i32 + 1), 0, None)
+                        .unwrap();
+                    g.connect(prev, 0, flt, 0).unwrap();
+                    prev = flt;
+                }
+                g.connect(prev, 0, output, 0).unwrap();
+                g.connect(mic, 0, output, 1).unwrap();
+                assert!(
+                    g.validate().is_ok(),
+                    "Chain {:?} -> Output {} failed",
+                    chain.iter().map(|f| f.name()).collect::<Vec<_>>(),
+                    out.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_node_kinds_have_labels_ports_and_names() {
+        use CaptureNodeKind::*;
+        use FilterKind::*;
+        use OutputNodeKind::*;
+        use WidgetNodeKind::*;
+
+        let captures = [WaylandPortal, PipeWire, DrmKms, SyntheticVideo, AlsaAudio];
+        for &cap in &captures {
+            let kind = NodeKind::Capture(cap);
+            assert!(!kind.label_es().is_empty(), "capture {cap:?} has no label");
+            assert!(!kind.name().is_empty(), "capture {cap:?} has no name");
+            let (inputs, outputs) = kind.ports();
+            assert!(!outputs.is_empty(), "capture {cap:?} has no output ports");
+            let _ = inputs; // captures have no required inputs
+        }
+
+        let filters = [ColorDitherNoise, AudioMix, Lut, ChromaKey];
+        for &filt in &filters {
+            let kind = NodeKind::Filter(filt);
+            assert!(!kind.label_es().is_empty(), "filter {filt:?} has no label");
+            assert!(!kind.name().is_empty(), "filter {filt:?} has no name");
+            let (inputs, outputs) = kind.ports();
+            assert!(!inputs.is_empty(), "filter {filt:?} has no input ports");
+            assert!(!outputs.is_empty(), "filter {filt:?} has no output ports");
+        }
+
+        let widgets = [
+            Camera, Text, Image, Chat, Alert, Donation, Metrics, Stack, Effect,
+        ];
+        for &wid in &widgets {
+            let kind = NodeKind::Widget(wid);
+            assert!(!kind.label_es().is_empty(), "widget {wid:?} has no label");
+            assert!(!kind.name().is_empty(), "widget {wid:?} has no name");
+            let (_inputs, outputs) = kind.ports();
+            assert!(!outputs.is_empty(), "widget {wid:?} has no output ports");
+        }
+
+        let outputs = [Mkv, Fmp4, Twitch, YouTube, TikTok, Rtmp, Rtmps, Srt, Whip];
+        for &out in &outputs {
+            let kind = NodeKind::Output(out);
+            assert!(!kind.label_es().is_empty(), "output {out:?} has no label");
+            assert!(!kind.name().is_empty(), "output {out:?} has no name");
+            let (inputs, _outputs) = kind.ports();
+            assert!(!inputs.is_empty(), "output {out:?} has no input ports");
+            assert!(kind.is_output());
+        }
+    }
+
+    #[test]
     fn lut_and_chroma_key_filters_round_trip_json_and_lcg() {
-        // Filter kinds are exhaustive and stable in the wire format.
         assert_eq!(FilterKind::ALL.len(), 4);
         assert_eq!(FilterKind::Lut.name(), "lut");
         assert_eq!(FilterKind::ChromaKey.name(), "chroma-key");
@@ -5455,7 +5642,6 @@ mod tests {
             nominal_availability(NodeKind::Filter(FilterKind::ChromaKey)),
             NodeAvailability::Live
         );
-
         let mut graph = Graph::new();
         let synthetic = graph
             .add_node(
@@ -5474,8 +5660,6 @@ mod tests {
         graph.connect(synthetic, 0, lut, 0).unwrap();
         graph.connect(lut, 0, key, 0).unwrap();
         graph.validate().unwrap();
-        // Both filters keep the BGRA<->RGBA swizzle contract declared by the
-        // graph: they expose the same typed ports as COLOR/TRAMA.
         assert_eq!(
             NodeKind::Filter(FilterKind::Lut).ports(),
             NodeKind::Filter(FilterKind::ColorDitherNoise).ports()
@@ -5484,8 +5668,6 @@ mod tests {
             NodeKind::Filter(FilterKind::ChromaKey).ports(),
             NodeKind::Filter(FilterKind::ColorDitherNoise).ports()
         );
-
-        // Params survive JSON and `.lcg` without changing legacy shape.
         graph
             .set_node_param(lut, "lut_file", "studio.cube")
             .unwrap();
@@ -5506,8 +5688,6 @@ mod tests {
             from_lcg.node(key).map(|node| node.kind),
             Some(NodeKind::Filter(FilterKind::ChromaKey))
         );
-
-        // Payload keys are stable for the new video layouts.
         for (payload, key) in [
             (PortPayload::VideoFrame(VideoLayout::Bgrx8), "video:bgrx8"),
             (PortPayload::VideoFrame(VideoLayout::Rgbx8), "video:rgbx8"),

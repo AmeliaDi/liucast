@@ -1,8 +1,12 @@
 # LiuCast — Bitácora completa de prompts y cambios
 
-**Corte 2027-01-01:** se consolida el motor DAG en Blood, Studio Lite, la
-maqueta funcional separada, widgets reactivos y validación de RTMPS local.
-El [estado vigente](PROGRESO.md#estado-actual-y-siguientes-pasos) deja
+**Corte 2027-01-01 (liberación):** el árbol activo queda en
+`hygiene/blood-030-conflicts` con el motor intacto, Studio Lite 1:1 oscuro,
+ABI Blood v5/v11/v12/v13/v14 y `liucast diagnose`. Se purgó el ruido local
+(builds, `qa-evidence`, clon sucio con tema claro/«Primer uso» y worktree
+de rescate). El respaldo previo está en `/tmp/liucast-purge-backup.tar.gz`.
+No se implementó deuda diferida ni se tocó el motor. El
+[estado vigente](PROGRESO.md#estado-actual-y-siguientes-pasos) deja
 pendiente el rediseño desde cero, sin pixel art ni estética retro. Las
 instrucciones visuales anteriores son históricas.
 
@@ -27,7 +31,7 @@ instrucciones visuales anteriores son históricas.
 | Dato | Valor verificado |
 |---|---|
 | Workspace | `liucast/` (30 crates internos; antes 25) |
-| Stack | Blood 0.0.23 + Rust 2021 + contratos de ensamblador/`TODO(opt-hw)`; sin C/GTK/GStreamer ni dependencias externas en `Cargo.lock` |
+| Stack | Blood 0.0.30 `#b47e811c` en el corte sano + Rust 2021 + contratos de ensamblador/`TODO(opt-hw)`; sin C/GTK/GStreamer ni dependencias externas en `Cargo.lock` |
 | Versión de workspace | `0.2.0` (`Cargo.toml`); tags publicados en git: `v0.1.0`, `v0.1.1`, `v0.2.0` |
 | Archivos Rust | 122 `.rs`; 619 atributos `#[test]` en `crates/` (conteo tras la fase 45; en la auditoría original eran 541) |
 | Blood | 3 paquetes: `blood/core`, `blood/probe`, `blood/probe-win` |
@@ -35,9 +39,9 @@ instrucciones visuales anteriores son históricas.
 | Documentación | `CHANGELOG.md`, `README.md`, `HANDOFF_OPT.md`, `PROJECT_CONTEXT_AND_PROMPTS.md`, `BITACORA_PROMPTS_Y_CAMBIOS.md`, `docs/ARCHITECTURE_SPEC.md` (848 líneas) y `docs/blood-rust-boundary.md`, todos en la raíz de `liucast/` |
 | Web | `liucast/web/` (tracked en el repo; `vercel.json` con `outputDirectory: "web"`, dominio `liucast.lol`) |
 | Verificación de esta sesión | **Fase 45 (2026-12-29):** `cargo run -q -p xtask -- verify` → `verify: all checks passed` (self-test `2 tracks, 8 blocks, 20844 bytes`; Blood `check/test/lint` OK); `cargo run -q -p xtask -- matrix` → 4/4 targets PASS (`-D warnings`); CI simulada `cargo test --workspace -- --test-threads=1` → 603 passed, 0 failed, 12 ignored; `bun test` en `web/` → 30 pass, 0 fail (fase 40) |
-| Git | Rama `main`; `HEAD` = `origin/main` = `31e1a57`; fases 42–45 están en el árbol de trabajo hasta el commit de cierre de la fase 45 |
+| Git | Árbol activo: `hygiene/blood-030-conflicts` @ `357bd21`. `origin/main` = `ec4f7b2` (diverge). `main` local sigue en `2c2dc05`. Sin push en esta purga |
 | Releases | `v0.1.0`, `v0.1.1` y `v0.2.0` publicados; `v0.2.0` lo genera `.github/workflows/release.yml` al empujar el tag (verify + matrix + package + `gh release create`) con los 4 paquetes y `SHA256SUMS.txt` |
-| QA visual | `qa-evidence/` en la raíz con 12 archivos (capturas y `ui-qa.log`) |
+| QA visual | `qa-evidence/` se purgó del workspace tras el respaldo; las capturas tracked siguen en `docs/capturas/` |
 | UI en Linux | Ejecutada en esta sesión: backend `X11`, ventana mapeada, VA-API H.264 real en AMD Radeon RX 6600M (`renderD128`), módulos `twitch/youtube/rtmp=Live`, `tiktok/srt=Contract` |
 | Herramienta Bun | Bun 1.5.0 disponible en el host; `bun test` de `web/` ejecutado (30 tests, 30 pass tras actualizar la regex de enlace a `v0.2.0`) |
 
@@ -370,9 +374,10 @@ esta sesión; la cobertura es la suite automática (`wide_layout_1280x720_*`,
    cargo run -q -p xtask -- matrix
    ```
 
-4. El árbol de trabajo debe estar limpio en `main` (`git status --short`
-   vacío). Si hay cambios nuevos, revisar `git diff`, pasar `xtask verify`,
-   `xtask matrix` y `bun test`, y crear un commit o tag solo con aprobación.
+4. El árbol de trabajo activo es `hygiene/blood-030-conflicts`. Tras el
+   commit de docs de esta purga, `git status --short` debe quedar vacío.
+   Si hay cambios nuevos, revisar `git diff`, pasar `xtask verify` y
+   `cargo test --workspace`, y crear un commit o tag solo con aprobación.
 5. Para probar la UI en Linux local:
 
    ```sh

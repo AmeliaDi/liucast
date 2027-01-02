@@ -23,6 +23,7 @@ pub(crate) enum Key {
     F4,
     F5,
     F6,
+    F7,
     Tab,
     Digit1,
     Digit2,
@@ -43,6 +44,7 @@ impl Key {
             0xffc1 => Some(Self::F4),
             0xffc2 => Some(Self::F5),
             0xffc3 => Some(Self::F6),
+            0xffc4 => Some(Self::F7),
             0xff09 => Some(Self::Tab),
             0xff08 => Some(Self::Backspace),
             0xff0d => Some(Self::Enter),
@@ -64,6 +66,7 @@ impl Key {
             0x73 => Some(Self::F4),
             0x74 => Some(Self::F5),
             0x75 => Some(Self::F6),
+            0x76 => Some(Self::F7),
             0x09 => Some(Self::Tab),
             0x08 => Some(Self::Backspace),
             0x0d => Some(Self::Enter),
@@ -129,6 +132,8 @@ pub(crate) struct Interaction {
     inspector_text_focus: bool,
     scene_renaming: bool,
     view_mode: ViewMode,
+    monitor_stage: super::nodal::MonitorStage,
+    monitor_override: Option<i32>,
     redraw: bool,
 }
 
@@ -149,8 +154,23 @@ impl Interaction {
             inspector_text_focus: false,
             scene_renaming: false,
             view_mode: ViewMode::Rapido,
+            monitor_stage: super::nodal::MonitorStage::Dual,
+            monitor_override: None,
             redraw: true,
         }
+    }
+
+    pub(crate) fn monitor_stage(&self) -> super::nodal::MonitorStage {
+        self.monitor_stage
+    }
+
+    pub(crate) fn monitor_override(&self) -> Option<i32> {
+        self.monitor_override
+    }
+
+    fn cycle_monitor_stage(&mut self) {
+        self.monitor_stage = self.monitor_stage.cycle();
+        self.redraw = true;
     }
 
     pub(crate) fn take_redraw(&mut self) -> bool {
@@ -392,6 +412,7 @@ impl Interaction {
                 }
             }
             UiHit::GraphSubgraph(id) => out.push_back(UiEvent::ToggleSubgraph(id)),
+            UiHit::CycleMonitorStage => self.cycle_monitor_stage(),
             UiHit::GraphSnap => out.push_back(UiEvent::ToggleSnapGrid),
             UiHit::GraphSearch => out.push_back(UiEvent::TogglePalette),
             UiHit::GraphPaletteCategory(category) => {
@@ -518,6 +539,13 @@ impl Interaction {
             } else {
                 (hitmap.window.0, x)
             };
+            if *axis == 2 {
+                let max = (hitmap.window.1 / 2).max(100) as u16;
+                let size = (y as u16).clamp(100, max);
+                self.monitor_override = Some(i32::from(size));
+                self.redraw = true;
+                return;
+            }
             match liucast_blood::studio_panel_resize(*axis, extent as u32, cursor as u32) {
                 Ok(size) => {
                     let mut sizes = [*left, *right, *monitors];
@@ -885,6 +913,7 @@ impl Interaction {
             Key::Digit1 => out.push_back(UiEvent::SelectCanvas(1)),
             Key::Digit2 => out.push_back(UiEvent::SelectCanvas(2)),
             Key::F6 => out.push_back(UiEvent::StudioCut),
+            Key::F7 => self.cycle_monitor_stage(),
             Key::Tab => out.push_back(UiEvent::TogglePalette),
             Key::Char('z') => out.push_back(UiEvent::UndoGraph),
             Key::Char('y') => out.push_back(UiEvent::RedoGraph),
@@ -1204,6 +1233,13 @@ mod tests {
         interaction.key(Key::F6, &mut events);
         assert_eq!(events.pop_front(), Some(UiEvent::StudioCut));
         assert!(events.is_empty());
+        assert_eq!(Key::from_x11_keysym(0xffc4), Some(Key::F7));
+        interaction.key(Key::F7, &mut events);
+        assert!(events.is_empty());
+        assert_eq!(
+            interaction.monitor_stage(),
+            super::super::nodal::MonitorStage::SinglePreview
+        );
     }
 
     #[test]

@@ -1,6 +1,12 @@
 # LiuCast — contexto real, verificación y prompts de continuidad
 
 **Estado vigente (2027-01-01):** consultar [avance y pendientes](PROGRESO.md#estado-actual-y-siguientes-pasos).
+Corte mínimo sano: `liucast/` en `hygiene/blood-030-conflicts`, motor
+intacto, Studio Lite 1:1 oscuro, ABI Blood v5/v11/v12/v13/v14 y
+`liucast diagnose`. Toolchain del corte: Blood 0.0.30. Fuera de este
+corte: 50 % Blood, EMITIR a proveedores, mux HEVC en vivo, SRT/WHIP,
+macOS y runtime Windows. La UI clara y el modal «Primer uso» no forman
+parte del árbol activo.
 Para continuar el diseño, partir de cero: la UI definitiva no debe heredar
 pixel art, tipografía pixelada ni estética retro. Los prompts antiguos que
 piden ese estilo se conservan solo como historial.

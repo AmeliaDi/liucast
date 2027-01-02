@@ -1,14 +1,21 @@
 ## Estado vigente (2027-01-01)
 
 Usar [PROGRESO.md](PROGRESO.md#estado-actual-y-siguientes-pasos) como punto de
-partida. El shell operativo es Studio Lite; `--blood-design` es una maqueta
-funcional separada. El **rediseño definitivo** queda pendiente: desde cero,
-sin pixel art, tipografía pixelada ni estética retro. Corte vigente: UI 1:1,
-ABI Blood v5/v11–v16, Blood al 3,149 %, toolchain 0.0.30 `#b47e811c`,
-`probe-win` sin `liucast_host_emit`. Sonda continua: `liucast diagnose`.
-EMITIR local RTMPS, nodos LUT/chroma/shader y runtime Blood cruzado quedan
-en el estado vigente de PROGRESO. DRM master, Windows ARM64 y macOS siguen
-como límites externos documentados.
+partida. El árbol activo es `liucast/` en `hygiene/blood-030-conflicts`.
+El shell operativo es Studio Lite 1:1 oscuro; `--blood-design` es una
+maqueta funcional separada. Corte mínimo: motor intacto (`DropOldest` +
+resync keyframe, VA-API H.264/H.265, Wayland/PipeWire, ALSA, `record-live`,
+mux `avcC` H.264, bloqueo RAW, TLS 1.3 fail-closed, `try_lock` en RT),
+ABI Blood v5/v11/v12/v13/v14 y `liucast diagnose`. Toolchain del corte
+sano: 0.0.30 `#b47e811c`. Blood al 3,149 %; `probe-win` sin
+`liucast_host_emit`. El **rediseño definitivo** queda pendiente: desde
+cero, sin pixel art, tipografía pixelada ni estética retro.
+Fuera de este corte: 50 % Blood, EMITIR a proveedores, mux HEVC en vivo,
+SRT/WHIP, macOS y runtime Windows. La regresión de tema claro y el modal
+«Primer uso» no están en el árbol activo. EMITIR local RTMPS, nodos
+LUT/chroma/shader y runtime Blood cruzado quedan en el estado vigente de
+PROGRESO. DRM master, Windows ARM64 y macOS siguen como límites externos
+documentados.
 Los datos, rutas y mediciones de las secciones siguientes corresponden a
 fases históricas.
 

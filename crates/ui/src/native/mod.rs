@@ -211,6 +211,7 @@ pub(crate) enum UiHit {
     GraphSubgraph(u32),
     GraphSnap,
     GraphSearch,
+    CycleMonitorStage,
     GraphPaletteCategory(PaletteCategory),
     GraphPaletteAdd(NodeKind),
     /// Extended inspector row widget (`-`/`+`, toggle, cycle, focus, trigger).

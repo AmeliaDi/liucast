@@ -765,13 +765,13 @@ fn record_error(
     stop.store(true, Ordering::Release);
 }
 
-/// Resolution of the downscaled frames published to the UI monitors. Kept
-/// small so the snapshot stays cheap; the renderer scales them
-/// nearest-neighbour into the monitor rectangle.
-const PREVIEW_LANDSCAPE_WIDTH: u32 = 160;
-const PREVIEW_LANDSCAPE_HEIGHT: u32 = 90;
-const PREVIEW_PORTRAIT_WIDTH: u32 = 90;
-const PREVIEW_PORTRAIT_HEIGHT: u32 = 160;
+/// Resolution of the downscaled frames published to the UI monitors. Uses
+/// area-averaging (box filter) for high-quality downscale; the renderer
+/// upscales with bilinear interpolation into the monitor rectangle.
+const PREVIEW_LANDSCAPE_WIDTH: u32 = 640;
+const PREVIEW_LANDSCAPE_HEIGHT: u32 = 360;
+const PREVIEW_PORTRAIT_WIDTH: u32 = 360;
+const PREVIEW_PORTRAIT_HEIGHT: u32 = 640;
 /// Minimum interval between two preview frames per canvas (100 ms / 10 Hz).
 const PREVIEW_INTERVAL_NS: u64 = 100_000_000;
 /// Graph nodes of the `local-mkv-1min` preset whose thumbnails follow the
@@ -867,10 +867,9 @@ pub(crate) struct PreviewUpdate {
 /// Live-preview bridge between the recording pipeline and the UI. The video
 /// and audio workers publish throttled frames here and the UI thread drains
 /// them without touching locks the recording path depends on.
-// TODO(opt-hw): the downscale reads the CPU frame through a scalar
-// nearest-neighbour loop and converts NV12/YUV420p per pixel; replace with a
-// SIMD downscale/color kernel or a DMA-BUF/VA-API surface import so the
-// capture thread never touches preview pixels.
+// TODO(opt-hw): the box-averaging downscale is scalar; replace with a SIMD
+// reduction kernel or a DMA-BUF/VA-API surface import so the capture thread
+// never touches preview pixels on the CPU.
 pub(crate) struct PreviewSink {
     preview_saturated: AtomicBool,
     preview_stalled: AtomicBool,
@@ -1127,9 +1126,10 @@ impl PreviewSink {
     }
 }
 
-/// Nearest-neighbour downscale into `0x00RRGGBB` pixels. Returns false and
-/// leaves `out` untouched when the frame is malformed or its layout is
-/// unsupported.
+/// Area-average (box filter) downscale into `0x00RRGGBB` pixels. For each
+/// destination pixel the source coverage rectangle is averaged, yielding sharp
+/// results without the aliasing of nearest-neighbour. Returns false and leaves
+/// `out` untouched when the frame is malformed or its layout is unsupported.
 fn downscale_frame_to_rgb(
     frame: &RawVideoFrame,
     target_width: u32,
@@ -1165,26 +1165,34 @@ fn downscale_frame_to_rgb(
             out.clear();
             out.resize(dst_w * dst_h, 0);
             for dy in 0..dst_h {
-                let sy = dy * src_h / dst_h;
-                let row = sy * stride;
+                let sy0 = dy * src_h / dst_h;
+                let sy1 = ((dy + 1) * src_h / dst_h).max(sy0 + 1).min(src_h);
                 for dx in 0..dst_w {
-                    let sx = dx * src_w / dst_w;
-                    let offset = row + sx * 4;
-                    let (red, green, blue) = if bgra {
-                        (
-                            frame.data[offset + 2],
-                            frame.data[offset + 1],
-                            frame.data[offset],
-                        )
-                    } else {
-                        (
-                            frame.data[offset],
-                            frame.data[offset + 1],
-                            frame.data[offset + 2],
-                        )
-                    };
+                    let sx0 = dx * src_w / dst_w;
+                    let sx1 = ((dx + 1) * src_w / dst_w).max(sx0 + 1).min(src_w);
+                    let mut r_sum: u64 = 0;
+                    let mut g_sum: u64 = 0;
+                    let mut b_sum: u64 = 0;
+                    let mut count: u64 = 0;
+                    for sy in sy0..sy1 {
+                        let row = sy * stride;
+                        for sx in sx0..sx1 {
+                            let offset = row + sx * 4;
+                            if bgra {
+                                b_sum += u64::from(frame.data[offset]);
+                                g_sum += u64::from(frame.data[offset + 1]);
+                                r_sum += u64::from(frame.data[offset + 2]);
+                            } else {
+                                r_sum += u64::from(frame.data[offset]);
+                                g_sum += u64::from(frame.data[offset + 1]);
+                                b_sum += u64::from(frame.data[offset + 2]);
+                            }
+                            count += 1;
+                        }
+                    }
+                    let inv = if count > 0 { count } else { 1 };
                     out[dy * dst_w + dx] =
-                        (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue);
+                        (((r_sum / inv) << 16) | ((g_sum / inv) << 8) | (b_sum / inv)) as u32;
                 }
             }
         }
@@ -1215,23 +1223,36 @@ fn downscale_frame_to_rgb(
             out.clear();
             out.resize(dst_w * dst_h, 0);
             for dy in 0..dst_h {
-                let sy = dy * src_h / dst_h;
-                let y_row = sy * stride;
-                let uv_row = y_plane + (sy / 2) * stride;
+                let sy0 = dy * src_h / dst_h;
+                let sy1 = ((dy + 1) * src_h / dst_h).max(sy0 + 1).min(src_h);
                 for dx in 0..dst_w {
-                    let sx = dx * src_w / dst_w;
-                    let luma = frame.data[y_row + sx];
-                    let uv = uv_row + (sx / 2) * 2;
-                    let [red, green, blue] =
-                        coefficients.yuv_to_rgb(luma, frame.data[uv], frame.data[uv + 1]);
+                    let sx0 = dx * src_w / dst_w;
+                    let sx1 = ((dx + 1) * src_w / dst_w).max(sx0 + 1).min(src_w);
+                    let mut r_sum: u64 = 0;
+                    let mut g_sum: u64 = 0;
+                    let mut b_sum: u64 = 0;
+                    let mut count: u64 = 0;
+                    for sy in sy0..sy1 {
+                        let y_row = sy * stride;
+                        let uv_row = y_plane + (sy / 2) * stride;
+                        for sx in sx0..sx1 {
+                            let luma = frame.data[y_row + sx];
+                            let uv = uv_row + (sx / 2) * 2;
+                            let [red, green, blue] =
+                                coefficients.yuv_to_rgb(luma, frame.data[uv], frame.data[uv + 1]);
+                            r_sum += u64::from(red);
+                            g_sum += u64::from(green);
+                            b_sum += u64::from(blue);
+                            count += 1;
+                        }
+                    }
+                    let inv = if count > 0 { count } else { 1 };
                     out[dy * dst_w + dx] =
-                        (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue);
+                        (((r_sum / inv) << 16) | ((g_sum / inv) << 8) | (b_sum / inv)) as u32;
                 }
             }
         }
         PixelFormat::Yuv420p => {
-            // Canonical compact layout: Y plane `stride * h` followed by U and
-            // V planes of `stride / 2` rows.
             if stride < src_w
                 || src_w < 2
                 || src_h < 2
@@ -1267,28 +1288,39 @@ fn downscale_frame_to_rgb(
             out.clear();
             out.resize(dst_w * dst_h, 0);
             for dy in 0..dst_h {
-                let sy = dy * src_h / dst_h;
-                let y_row = sy * stride;
-                let chroma_row = (sy / 2) * chroma_stride;
+                let sy0 = dy * src_h / dst_h;
+                let sy1 = ((dy + 1) * src_h / dst_h).max(sy0 + 1).min(src_h);
                 for dx in 0..dst_w {
-                    let sx = dx * src_w / dst_w;
-                    let luma = frame.data[y_row + sx];
-                    let chroma_x = sx / 2;
-                    let [red, green, blue] = coefficients.yuv_to_rgb(
-                        luma,
-                        frame.data[u_plane + chroma_row + chroma_x],
-                        frame.data[v_plane + chroma_row + chroma_x],
-                    );
+                    let sx0 = dx * src_w / dst_w;
+                    let sx1 = ((dx + 1) * src_w / dst_w).max(sx0 + 1).min(src_w);
+                    let mut r_sum: u64 = 0;
+                    let mut g_sum: u64 = 0;
+                    let mut b_sum: u64 = 0;
+                    let mut count: u64 = 0;
+                    for sy in sy0..sy1 {
+                        let y_row = sy * stride;
+                        let chroma_row = (sy / 2) * chroma_stride;
+                        for sx in sx0..sx1 {
+                            let luma = frame.data[y_row + sx];
+                            let chroma_x = sx / 2;
+                            let [red, green, blue] = coefficients.yuv_to_rgb(
+                                luma,
+                                frame.data[u_plane + chroma_row + chroma_x],
+                                frame.data[v_plane + chroma_row + chroma_x],
+                            );
+                            r_sum += u64::from(red);
+                            g_sum += u64::from(green);
+                            b_sum += u64::from(blue);
+                            count += 1;
+                        }
+                    }
+                    let inv = if count > 0 { count } else { 1 };
                     out[dy * dst_w + dx] =
-                        (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue);
+                        (((r_sum / inv) << 16) | ((g_sum / inv) << 8) | (b_sum / inv)) as u32;
                 }
             }
         }
         PixelFormat::P010 => {
-            // 10-bit semi-planar preview: u16 LE samples, top 10 bits are the
-            // value. The preview path keeps the top 8 bits (`v16 >> 8`), which
-            // is a plain truncation to 8-bit; the real 10-bit conversion is
-            // `liucast_video::pixel::p010_to_nv12`.
             let Some(row_bytes) = src_w.checked_mul(2) else {
                 return false;
             };
@@ -1313,18 +1345,36 @@ fn downscale_frame_to_rgb(
             out.clear();
             out.resize(dst_w * dst_h, 0);
             for dy in 0..dst_h {
-                let sy = dy * src_h / dst_h;
-                let y_row = sy * stride;
-                let uv_row = y_plane + (sy / 2) * stride;
+                let sy0 = dy * src_h / dst_h;
+                let sy1 = ((dy + 1) * src_h / dst_h).max(sy0 + 1).min(src_h);
                 for dx in 0..dst_w {
-                    let sx = dx * src_w / dst_w;
-                    let luma_offset = y_row + sx * 2;
-                    let luma = frame.data[luma_offset + 1];
-                    let uv = uv_row + (sx / 2) * 4;
-                    let [red, green, blue] =
-                        coefficients.yuv_to_rgb(luma, frame.data[uv + 1], frame.data[uv + 3]);
+                    let sx0 = dx * src_w / dst_w;
+                    let sx1 = ((dx + 1) * src_w / dst_w).max(sx0 + 1).min(src_w);
+                    let mut r_sum: u64 = 0;
+                    let mut g_sum: u64 = 0;
+                    let mut b_sum: u64 = 0;
+                    let mut count: u64 = 0;
+                    for sy in sy0..sy1 {
+                        let y_row = sy * stride;
+                        let uv_row = y_plane + (sy / 2) * stride;
+                        for sx in sx0..sx1 {
+                            let luma_offset = y_row + sx * 2;
+                            let luma = frame.data[luma_offset + 1];
+                            let uv = uv_row + (sx / 2) * 4;
+                            let [red, green, blue] = coefficients.yuv_to_rgb(
+                                luma,
+                                frame.data[uv + 1],
+                                frame.data[uv + 3],
+                            );
+                            r_sum += u64::from(red);
+                            g_sum += u64::from(green);
+                            b_sum += u64::from(blue);
+                            count += 1;
+                        }
+                    }
+                    let inv = if count > 0 { count } else { 1 };
                     out[dy * dst_w + dx] =
-                        (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue);
+                        (((r_sum / inv) << 16) | ((g_sum / inv) << 8) | (b_sum / inv)) as u32;
                 }
             }
         }
@@ -6476,7 +6526,7 @@ mod tests {
     #[test]
     fn preview_sink_downscales_all_pixel_formats_and_swaps_buffers() {
         let sink = PreviewSink::new();
-        // RGBA red -> 0x00ff0000 after nearest downscale.
+        // RGBA red -> 0x00ff0000 after box-average downscale of a solid frame.
         let rgba = preview_frame(4, 4, PixelFormat::Rgba8, [255, 0, 0, 255]);
         sink.publish_frame(CANVAS_LANDSCAPE, &rgba, 1);
         let update = sink.take_latest();

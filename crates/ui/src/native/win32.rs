@@ -494,6 +494,10 @@ impl Win32Backend {
             snapshot.design_state.is_some(),
             [self.width as u32, self.height as u32],
         );
+        super::nodal::publish_monitor_layout(
+            self.interaction.monitor_stage(),
+            self.interaction.monitor_override(),
+        );
         let rendered = try_render_ui_sized(snapshot, self.width, self.height)?;
         if !PRESENT_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             liucast_log::info!(

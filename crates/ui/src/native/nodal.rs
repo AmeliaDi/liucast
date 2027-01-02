@@ -1,10 +1,101 @@
 //! Native node workspace. This renderer consumes snapshots, never media workers.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use liucast_ui_core::{ConfigState, ConfigTarget, StudioControl, StudioMonitor};
 
 use super::*;
+
+/// Native-only monitor stage. Dual keeps PREVIEW and PROGRAM side by side.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum MonitorStage {
+    #[default]
+    Dual,
+    SinglePreview,
+    SingleProgram,
+    GraphHidden,
+}
+
+impl MonitorStage {
+    pub(super) fn cycle(self) -> Self {
+        match self {
+            Self::Dual => Self::SinglePreview,
+            Self::SinglePreview => Self::SingleProgram,
+            Self::SingleProgram => Self::GraphHidden,
+            Self::GraphHidden => Self::Dual,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dual => "DUAL F7",
+            Self::SinglePreview => "PREVIEW F7",
+            Self::SingleProgram => "PROGRAM F7",
+            Self::GraphHidden => "VISORES F7",
+        }
+    }
+}
+
+thread_local! {
+    static MONITOR_STAGE: Cell<MonitorStage> = const { Cell::new(MonitorStage::Dual) };
+    static MONITOR_OVERRIDE: Cell<Option<i32>> = const { Cell::new(None) };
+}
+
+pub(super) fn publish_monitor_layout(stage: MonitorStage, monitors: Option<i32>) {
+    MONITOR_STAGE.with(|cell| cell.set(stage));
+    MONITOR_OVERRIDE.with(|cell| cell.set(monitors));
+}
+
+fn monitor_stage() -> MonitorStage {
+    MONITOR_STAGE.with(Cell::get)
+}
+
+fn monitor_override() -> Option<i32> {
+    MONITOR_OVERRIDE.with(Cell::get)
+}
+
+fn useful_height(height: i32) -> i32 {
+    (height - 42 - 24).max(1)
+}
+
+fn default_monitor_height(height: i32) -> i32 {
+    let useful = useful_height(height);
+    let graph_min = 34 + 140;
+    let target = (useful * 48) / 100;
+    target
+        .min(useful - 3 - graph_min)
+        .clamp(100, (height / 2).max(100))
+}
+
+fn apply_native_layout(
+    mut geometry: liucast_blood::StudioLiteGeometry,
+) -> liucast_blood::StudioLiteGeometry {
+    let height = geometry.logical[1] as i32;
+    let stage = monitor_stage();
+    let monitors = if stage == MonitorStage::GraphHidden {
+        (useful_height(height) - 30).clamp(100, height / 2)
+    } else {
+        monitor_override()
+            .unwrap_or_else(|| default_monitor_height(height))
+            .clamp(100, height / 2)
+    };
+    let graph_floor = if stage == MonitorStage::GraphHidden {
+        0
+    } else {
+        140
+    };
+    let monitors = monitors.min(height - 103 - graph_floor).max(100);
+    geometry.panels[2] = monitors;
+    let [x, _, canvas_w, _] = geometry.canvas;
+    let canvas_h = if stage == MonitorStage::GraphHidden {
+        0
+    } else {
+        (height - 103 - monitors).max(0)
+    };
+    geometry.canvas = [x, monitors + 79, canvas_w, canvas_h];
+    geometry
+}
 
 const BG: u32 = 0x001a_1c1f;
 const PANEL: u32 = 0x0022_2528;
@@ -116,21 +207,44 @@ impl Paint {
         if width == 0 || height == 0 || width as usize * height as usize != pixels.len() {
             return;
         }
+        let sw = width as usize;
+        let sh = height as usize;
+        // Bilinear interpolation: smooth upscale (eliminates blocky artefacts).
         for row in y..y + h {
-            let src_y = if area.3 == height as i32 {
-                (row - area.1) as usize
+            let fy = if area.3 == height as i32 {
+                (row - area.1) as f64
             } else {
-                (row - area.1) as usize * height as usize / area.3 as usize
+                (row - area.1) as f64 * sh as f64 / area.3 as f64
             };
-            let src = src_y * width as usize;
+            let y0 = fy as usize; // truncation = floor for non-negative
+            let y1 = (y0 + 1).min(sh - 1);
+            let wy = ((fy - y0 as f64) * 256.0).clamp(0.0, 255.0) as u32;
+            let iwy = 256 - wy;
             let dst = row as usize * self.size.0;
             for col in x..x + w {
-                let src_x = if area.2 == width as i32 {
-                    (col - area.0) as usize
+                let fx = if area.2 == width as i32 {
+                    (col - area.0) as f64
                 } else {
-                    (col - area.0) as usize * width as usize / area.2 as usize
+                    (col - area.0) as f64 * sw as f64 / area.2 as f64
                 };
-                self.out.pixels[dst + col as usize] = pixels[src + src_x];
+                let x0 = fx as usize;
+                let x1 = (x0 + 1).min(sw - 1);
+                let wx = ((fx - x0 as f64) * 256.0).clamp(0.0, 255.0) as u32;
+                let iwx = 256 - wx;
+                // Blend four taps: (x0,y0), (x1,y0), (x0,y1), (x1,y1)
+                let p00 = pixels[y0 * sw + x0.min(sw - 1)];
+                let p10 = pixels[y0 * sw + x1];
+                let p01 = pixels[y1 * sw + x0.min(sw - 1)];
+                let p11 = pixels[y1 * sw + x1];
+                let blend = |shift: u32| -> u32 {
+                    let a = (p00 >> shift) & 0xFF;
+                    let b = (p10 >> shift) & 0xFF;
+                    let c = (p01 >> shift) & 0xFF;
+                    let d = (p11 >> shift) & 0xFF;
+                    (a * iwx * iwy + b * wx * iwy + c * iwx * wy + d * wx * wy + 32_768) >> 16
+                };
+                self.out.pixels[dst + col as usize] =
+                    (blend(16) << 16) | (blend(8) << 8) | blend(0);
             }
         }
     }
@@ -158,6 +272,7 @@ pub(super) fn render(
     let mut physical = geometry;
     physical.logical = physical.physical;
     physical.scale = 100;
+    let physical = apply_native_layout(physical);
     let mut rendered = render_logical(snapshot, physical)?;
     rendered.hitmap.presentation_percent = 100;
     Ok(rendered)
@@ -243,12 +358,17 @@ fn render_logical(
     }
 
     let middle = canvas.2;
-    let pane_w = (middle - 4) / 2;
+    let stage = monitor_stage();
+    let single = matches!(
+        stage,
+        MonitorStage::SinglePreview | MonitorStage::SingleProgram
+    );
+    let pane_w = if single { middle } else { (middle - 4) / 2 };
     let (preview, program) = (
         snapshot.preview.slot(snapshot.active_canvas),
         workspace.program_preview.slot(snapshot.active_canvas),
     );
-    for (x, label, frame, color, health) in [
+    let panes = [
         (
             canvas.0,
             if workspace.preview_dirty {
@@ -259,24 +379,32 @@ fn render_logical(
             preview_image(snapshot, preview),
             ACCENT,
             workspace.preview_health,
+            false,
         ),
         (
-            canvas.0 + pane_w + 4,
+            if single {
+                canvas.0
+            } else {
+                canvas.0 + pane_w + 4
+            },
             "PROGRAM",
             slot_image(program),
             TEXT,
             workspace.program_health,
+            true,
         ),
-    ] {
+    ];
+    for (x, label, frame, color, health, is_program) in panes {
+        if stage == MonitorStage::SinglePreview && is_program {
+            continue;
+        }
+        if stage == MonitorStage::SingleProgram && !is_program {
+            continue;
+        }
         p.fill(Area(x, 42, pane_w, monitors), PANEL);
-        p.text(Area(x + 8, 49, pane_w - 16, 10), color, label, 1);
-        let is_program = x != canvas.0;
-        let body = Area(
-            x + 8,
-            83,
-            pane_w - 16,
-            monitors - 49 - if is_program { 18 } else { 0 },
-        );
+        p.text(Area(x + 4, 47, pane_w - 8, 10), color, label, 1);
+        let scope_h = if is_program { 15 } else { 0 };
+        let body = Area(x + 2, 78, pane_w - 4, (42 + monitors - 2) - 78 - scope_h);
         p.fill(body, BG);
         if let Some((width, height, pixels)) = frame {
             let fit =
@@ -294,7 +422,7 @@ fn render_logical(
                     );
                 }
             }
-            if x == canvas.0 && workspace.monitor != StudioMonitor::Final {
+            if !is_program && workspace.monitor != StudioMonitor::Final {
                 outline(&mut p, image, ACCENT);
             }
         } else {
@@ -315,7 +443,7 @@ fn render_logical(
                 1,
             );
         }
-        if x == canvas.0 {
+        if !is_program {
             for (i, (mode, label)) in [
                 (StudioMonitor::Final, "FINAL"),
                 (StudioMonitor::Widget, "WIDGET"),
@@ -324,7 +452,7 @@ fn render_logical(
             .into_iter()
             .enumerate()
             {
-                let button = Area(x + 8 + i as i32 * 47, 62, 44, 17);
+                let button = Area(x + 4 + i as i32 * 47, 60, 44, 16);
                 p.button(
                     button,
                     label,
@@ -336,7 +464,7 @@ fn render_logical(
             }
         } else {
             p.button(
-                Area(x + 8, 62, 80, 17),
+                Area(x + 4, 60, 80, 16),
                 if workspace.guides {
                     "GUIAS SI"
                 } else {
@@ -346,12 +474,12 @@ fn render_logical(
             );
             for (i, (id, label)) in [(1, "16:9"), (2, "9:16")].into_iter().enumerate() {
                 p.button(
-                    Area(x + 92 + i as i32 * 43, 62, 40, 17),
+                    Area(x + 88 + i as i32 * 43, 60, 40, 16),
                     label,
                     Some(UiHit::Canvas(id)),
                 );
             }
-            draw_luma_scope(&mut p, Area(body.0, body.bottom() + 3, body.2, 15), frame);
+            draw_luma_scope(&mut p, Area(body.0, body.bottom() + 1, body.2, 15), frame);
         }
         let mut badge_y = body.1 + 22;
         for (active, label) in [
@@ -391,6 +519,11 @@ fn render_logical(
         (snapshot.selected_nodes.len() >= 2).then_some(UiHit::GraphGroup),
     );
     p.button(
+        Area(canvas.0 + 227, y + 5, 92, 20),
+        stage.label(),
+        Some(UiHit::CycleMonitorStage),
+    );
+    p.button(
         Area(canvas.right() - 152, y + 5, 68, 20),
         &format!("{}%", workspace.graph_zoom_percent),
         Some(UiHit::Viewport {
@@ -406,7 +539,9 @@ fn render_logical(
         1,
     );
 
-    draw_canvas(&mut p, snapshot, canvas);
+    if canvas.3 > 0 {
+        draw_canvas(&mut p, snapshot, canvas);
+    }
     let side = Area(0, 42, left, h - 66);
     p.fill(side, PANEL);
     p.text(Area(10, 51, left - 16, 14), TEXT, "BIBLIOTECA", 1);
@@ -1068,14 +1203,18 @@ mod tests {
 
     #[test]
     fn scope_uses_program_not_preview_and_clears_with_program() {
+        publish_monitor_layout(MonitorStage::Dual, None);
         let mut core = UiCore::offline();
         core.set_preview_frame(1, 1, 1, 1, vec![0]).unwrap();
         let geometry = liucast_blood::studio_lite_geometry(960, 540, 100, [180, 220, 160]).unwrap();
         let [x, _, cw, _] = geometry.canvas;
         let pane = (cw - 4) / 2;
-        let bar = (pane - 16 - 42) / 16;
-        let first = x + pane + 4 + 8 + 38;
-        let row = 28 + geometry.panels[2];
+        let body_w = pane - 4;
+        let bar = (body_w - 42) / 16;
+        let first = x + pane + 4 + 2 + 38;
+        let monitors = geometry.panels[2];
+        let body_h = (42 + monitors - 2) - 78 - 15;
+        let row = 78 + body_h + 1 + 15 - 2;
         let at = |x: i32| (row * 960 + x) as usize;
         let draw = |core: &UiCore| render_logical(&UiSnapshot::from_core(core), geometry).unwrap();
         assert_ne!(draw(&core).pixels[at(first + 15 * bar)], ACCENT);
@@ -1344,5 +1483,56 @@ mod tests {
         let [gx, gy] = map.to_graph(x, y).unwrap();
         let [nx, ny] = next.to_graph(x, y).unwrap();
         assert!((gx - nx).abs() <= 1 && (gy - ny).abs() <= 1);
+    }
+
+    #[test]
+    fn preview_and_program_use_almost_half_the_useful_height() {
+        publish_monitor_layout(MonitorStage::Dual, None);
+        let core = UiCore::default();
+        let rendered = render(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT).unwrap();
+        let useful = WIDE_HEIGHT as i32 - 42 - 24;
+        let monitors = rendered.hitmap.graph_panel.y as i32 - 79;
+        assert!(
+            monitors * 100 >= useful * 45 && monitors * 100 <= useful * 50,
+            "monitor row {monitors} should be 45-50% of useful height {useful}"
+        );
+        assert!(
+            rendered.hitmap.graph_panel.height >= 140.0,
+            "graph canvas stays readable"
+        );
+        assert!(rendered
+            .hitmap
+            .regions
+            .iter()
+            .any(|region| region.hit == UiHit::CycleMonitorStage));
+    }
+
+    #[test]
+    fn f7_cycles_dual_single_and_collapsed_graph_without_engine_events() {
+        publish_monitor_layout(MonitorStage::Dual, None);
+        let mut input = Interaction::new();
+        let mut events = VecDeque::new();
+        input.key(Key::F7, &mut events);
+        assert!(events.is_empty());
+        assert_eq!(input.monitor_stage(), MonitorStage::SinglePreview);
+        publish_monitor_layout(input.monitor_stage(), input.monitor_override());
+        let core = UiCore::default();
+        let single = render(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT).unwrap();
+        let preview_buttons = single
+            .hitmap
+            .regions
+            .iter()
+            .filter(|region| {
+                region.hit == UiHit::StudioControl(StudioControl::Monitor(StudioMonitor::Final))
+            })
+            .count();
+        assert_eq!(preview_buttons, 1);
+        input.key(Key::F7, &mut events);
+        input.key(Key::F7, &mut events);
+        assert_eq!(input.monitor_stage(), MonitorStage::GraphHidden);
+        publish_monitor_layout(input.monitor_stage(), input.monitor_override());
+        let hidden = render(&UiSnapshot::from_core(&core), WIDE_WIDTH, WIDE_HEIGHT).unwrap();
+        assert_eq!(hidden.hitmap.graph_panel.height, 0.0);
+        publish_monitor_layout(MonitorStage::Dual, None);
     }
 }
