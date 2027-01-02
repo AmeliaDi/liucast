@@ -55,7 +55,7 @@ liucast/
 `legacy/` sigue fuera del workspace. No se añadieron dependencias externas de
 Rust ni C/C++/GTK/GStreamer al workspace. Los únicos binarios/herramientas
 externas son las APIs del sistema operativo y las herramientas de build
-(`rustc/cargo`, Blood 0.0.23 y `cargo-xwin` para Windows cruzado). No hay
+(`rustc/cargo`, Blood 0.0.30 y `cargo-xwin` para Windows cruzado). No hay
 Assembly nuevo todavía: las candidatas están priorizadas en la sección 3.
 
 `liucast capture` en Windows expone los backends DXGI Desktop Duplication y

@@ -25,6 +25,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(blood_stub)");
     println!("cargo:rustc-check-cfg=cfg(blood_skip_build)");
     println!("cargo:rerun-if-env-changed=BLOOD");
+    println!("cargo:rerun-if-env-changed=PROFILE");
     println!("cargo:rerun-if-env-changed=LIOCAST_BLOOD_SKIP_BUILD");
     println!("cargo:rerun-if-env-changed=LIB");
     println!("cargo:rerun-if-env-changed=XWIN_CACHE_DIR");
@@ -117,6 +118,11 @@ fn main() {
         .arg(emit)
         .arg("--emit-header")
         .arg(out_dir.join("liucast_blood_probe.h"));
+    // Match the Blood staticlib/DLL optimization to the Cargo profile so
+    // release callers are not measured against an unoptimized Blood image.
+    if env::var("PROFILE").ok().as_deref() == Some("release") {
+        command.arg("--release");
+    }
 
     if windows {
         // `blood build --target windows-*` drives lld-link, which resolves the

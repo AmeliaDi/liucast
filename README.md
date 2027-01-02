@@ -1,6 +1,6 @@
 ![LiuCast — Blood + Rust](docs/banner.svg)
 
-![Blood 0.0.23 + Rust + ASM · Cero dependencias · Matriz 4/4 PASS · GPL-3.0](docs/badges.svg)
+![Blood 0.0.30 + Rust + ASM · Cero dependencias · Matriz 4/4 PASS · GPL-3.0](docs/badges.svg)
 
 # LiuCast
 

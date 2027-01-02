@@ -5,7 +5,7 @@ Worktree: `/home/marcy/Desktop/liucast test/wt-qa-modulos`
 Estas pruebas no forman parte del workspace de producción. Ejecutar desde la raíz:
 
 ```bash
-export BLOOD_TOOLCHAIN=0.0.23
+export BLOOD_TOOLCHAIN=0.0.30
 cargo test --offline --manifest-path qa/Cargo.toml --tests --no-fail-fast -- --test-threads=1
 cargo run --offline --manifest-path qa/Cargo.toml --bin qa-probe
 ```

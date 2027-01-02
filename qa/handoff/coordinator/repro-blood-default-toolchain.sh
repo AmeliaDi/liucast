@@ -4,8 +4,7 @@
 # Reproduction (from worktree root, default Blood on this host is 0.0.30):
 #   unset BLOOD_TOOLCHAIN
 #   cargo check --workspace --all-targets --locked
-# Expected: workspace pin 0.0.23 builds, matching the recorded baseline.
-# Actual: blood rejects the pin because the default checkout minimum is 0.0.30.
+# Expected: workspace pin 0.0.30 builds with the default host compiler.
 set -eu
 cd "$(dirname "$0")/../../.."
 unset BLOOD_TOOLCHAIN || true
