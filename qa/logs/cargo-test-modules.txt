@@ -1,0 +1,668 @@
+   Compiling liucast-log v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/log)
+   Compiling liucast-codec v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/codec)
+   Compiling liucast-encoding v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/encoding)
+   Compiling liucast-core v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/core)
+   Compiling liucast-hal v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/hal)
+   Compiling liucast-secrets v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/secrets)
+   Compiling liucast-sys v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/sys)
+   Compiling liucast-blood v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/blood)
+   Compiling liucast-net v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/net)
+   Compiling liucast-video v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/video)
+   Compiling liucast-capture v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/capture)
+   Compiling liucast-audio v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/audio)
+   Compiling liucast-mkv v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/mkv)
+   Compiling liucast-widget v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/widget)
+   Compiling liucast-container v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/container)
+   Compiling liucast-stream v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/stream)
+   Compiling liucast-encoder v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/encoder)
+   Compiling liucast-rtmp v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/rtmp)
+   Compiling liucast-auth v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/auth)
+   Compiling liucast-media v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/media)
+   Compiling liucast-transport v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/transport)
+   Compiling liucast-platform v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/platform)
+   Compiling liucast-replay v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/replay)
+   Compiling liucast-hw-probe v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/hw-probe)
+   Compiling liucast-graph v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/graph)
+   Compiling liucast-control v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/control)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.16s
+     Running unittests src/lib.rs (target/debug/build/liucast-audio/1b51a99838827ccd/out/liucast_audio-1b51a99838827ccd)
+
+running 25 tests
+test dsp::tests::conversions_roundtrip_without_allocation_growth ... ok
+test dsp::tests::dsp_chain_preserves_sine_shape_below_knee ... ok
+test dsp::tests::gain_scales_per_channel_and_ramps ... ok
+test dsp::tests::noise_gate_opens_and_closes_with_hysteresis ... ok
+test dsp::tests::sidechain_ducker_reduces_target_while_key_is_active ... ok
+test dsp::tests::soft_limiter_never_exceeds_ceiling_and_is_transparent_below_knee ... ok
+test mixer::tests::hot_path_reuses_buffers_after_warmup ... ok
+test mixer::tests::merges_sources_with_volume_mute_and_hard_clip ... ok
+test mixer::tests::ring_overflow_drops_oldest_and_is_counted ... ok
+test mixer::tests::sidechain_ducks_other_sources_when_key_is_loud ... ok
+test mixer::tests::validates_channel_alignment_and_unknown_sources ... ok
+test pipeline::tests::clock_tracker_recovers_capture_ratio ... ok
+test pipeline::tests::clock_tracker_rejects_synthetic_jump ... ok
+test pipeline::tests::empty_sources_produce_silence_and_count_underruns ... ok
+test pipeline::tests::mixes_resamples_and_stamps_pts_without_reallocation ... ok
+test pipeline::tests::sixty_minute_drift_is_absorbed_with_stable_signal ... ok
+test pipeline::tests::slow_capture_clock_is_also_absorbed ... ok
+test resample::tests::adapter_handles_slow_capture_clock_without_underrun_after_lock ... ok
+test resample::tests::adapter_tracks_capture_drift_over_sixty_minutes ... ok
+test resample::tests::step_above_one_consumes_more_input_than_output ... ok
+test resample::tests::underrun_pads_silence_and_is_counted ... ok
+test resample::tests::unity_step_resampler_is_bit_accurate ... ok
+test ring::tests::ring_accepts_s16le_bytes ... ok
+test ring::tests::ring_drops_oldest_when_full_and_never_grows ... ok
+test ring::tests::ring_wraps_and_reads_random_access_without_allocating ... ok
+
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 44.87s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-capture/81d67b3fa4b6c3fd/out/liucast_capture-81d67b3fa4b6c3fd)
+
+running 14 tests
+test linux::dl::tests::present_libc_resolves_and_is_cached_true ... ok
+test linux::dl::tests::repeated_probes_reuse_the_cached_result_without_reopening ... ok
+test linux::drm::tests::drm_fourcc_mapping_is_explicit ... ok
+test linux::pod::tests::parser_rejects_truncated_or_wrong_objects ... ok
+test linux::pod::tests::raw_video_format_round_trips ... ok
+test linux::tests::real_portal_video_and_alsa_audio_capture ... ignored
+test tests::mixer_combines_sources_with_gain_mute_and_clipping ... ok
+test tests::native_backends_are_not_opened_when_runtime_is_pending ... ok
+test tests::non_live_backend_is_rejected_without_invoking_it ... ok
+test tests::synthetic_sources_produce_video_and_audio ... ok
+test wasapi_format::tests::f32_conversion_clamps_and_scales_to_s16 ... ok
+test wasapi_format::tests::mix_format_reader_parses_pcm16_and_f32_extensible ... ok
+test wasapi_format::tests::mix_format_reader_rejects_unsupported_and_zero_layouts ... ok
+test wasapi_format::tests::pcm16_wave_format_layout_matches_mmreg_header ... ok
+
+test result: ok. 13 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-codec/24081421ed6f7093/out/liucast_codec-24081421ed6f7093)
+
+running 35 tests
+test aac::tests::configuration_and_input_validation ... ok
+test aac::tests::encoder_is_deterministic ... ok
+test aac::tests::frames_carry_adts_headers_and_monotonic_pts ... ok
+test aac::tests::golden_mono_48k_64k_matches_fixture ... ok
+test aac::tests::golden_silence_48k_128k_matches_fixture ... ok
+test aac::tests::golden_stereo_44k1_128k_matches_fixture ... ok
+test aac::tests::golden_stereo_48k_128k_matches_fixture ... ok
+test aac::tests::mdct_matches_reference_spectrum ... ok
+test aac::tests::nanosecond_timebase_aac_pts_is_monotonic ... ok
+test aac::tests::pow75_matches_reference_vectors ... ok
+test audio::tests::aac_lc_audio_specific_config_and_adts ... ok
+test audio::tests::flac_streaminfo_has_expected_rates_and_pcm_is_passthrough ... ok
+test audio::tests::opus_headers_cover_stereo_and_surround ... ok
+test bitstream::tests::annexb_and_length_prefixed_round_trip ... ok
+test bitstream::tests::emulation_prevention_and_obu_are_deterministic ... ok
+test bitstream::tests::escape_and_unescape_round_trip_consecutive_escapes ... ok
+test bitstream::tests::exp_golomb_round_trip ... ok
+test color::tests::defaults_are_bt709_limited ... ok
+test color::tests::selectors_map_to_h273_code_points ... ok
+test opus::tests::configuration_validation_is_explicit ... ok
+test opus::tests::encoder_reports_contract_only_instead_of_fake_packets ... ok
+test opus::tests::toc_byte_matches_celt_fullband_20ms ... ok
+test packet::tests::timestamps_rescale_and_keep_composition_offset ... ok
+test tests::codec_names_and_profiles_are_stable ... ok
+test tests::codec_strings_cover_requested_families ... ok
+test video::tests::av1_sequence_header_and_vp9_config_are_generated ... ok
+test video::tests::av1_sequence_header_color_config_is_conformant ... ok
+test video::tests::h264_avcc_rejects_malformed_parameter_sets ... ok
+test video::tests::h264_avcc_tracks_real_encoder_parameter_sets ... ok
+test video::tests::h264_default_keeps_vui_off_and_color_emits_vui ... ok
+test video::tests::h264_parameter_sets_and_avcc_are_generated ... ok
+test video::tests::h265_default_keeps_color_off_and_color_emits_vui ... ok
+test video::tests::h265_hvcc_tracks_real_encoder_parameter_sets ... ok
+test video::tests::h265_vps_sps_pps_and_hvcc_are_generated ... ok
+test video::tests::hevc_hvcc_rejects_malformed_parameter_sets ... ok
+
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-container/246f9f7c60dc03f0/out/liucast_container-246f9f7c60dc03f0)
+
+running 19 tests
+test flv::tests::rejects_unsupported_flv_codecs_instead_of_mislabeling_them ... ok
+test flv::tests::writes_flv_header_sequence_headers_and_media_tags ... ok
+test fmp4::fuzz_tests::box_size_extremes_do_not_panic ... ok
+test fmp4::fuzz_tests::random_bytes_never_panic ... ok
+test fmp4::fuzz_tests::single_bit_flips_in_valid_fmp4_are_tolerated ... ok
+test fmp4::fuzz_tests::trun_with_feasible_count_still_parses ... ok
+test fmp4::fuzz_tests::trun_with_huge_sample_count_is_rejected_without_allocating ... ok
+test fmp4::tests::fixed_init_boxes_match_the_original_wire_layout ... ok
+test fmp4::tests::fragment_defaults_and_first_flags_survive_optional_prefix_fields ... ok
+test fmp4::tests::fragment_run_keeps_decode_time_and_flag_precedence_across_batches ... ok
+test fmp4::tests::fragments_align_to_video_keyframes ... ok
+test fmp4::tests::init_track_shell_preserves_handler_names_and_sample_entries ... ok
+test fmp4::tests::outer_extended_and_open_ended_boxes_do_not_relax_nested_validation ... ok
+test fmp4::tests::rejects_unknown_tracks_and_codec_mismatch ... ok
+test fmp4::tests::sample_entry_prefixes_match_the_original_bytes ... ok
+test fmp4::tests::truncated_fmp4_keeps_only_complete_fragments ... ok
+test fmp4::tests::writes_init_segment_and_fragments_for_all_codec_families ... ok
+test tests::mkv_multiplexes_all_supported_codec_families ... ok
+test tests::track_spec_derives_media_timescales ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/ffprobe_tolerance.rs (target/debug/build/liucast-container/eadfa14e667e085d/out/ffprobe_tolerance-eadfa14e667e085d)
+
+running 2 tests
+test fmp4_fragments_and_truncation_survive_ffprobe ... ok
+test mkv_withstands_truncation_under_ffprobe_and_own_parser ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-control/32242f66ee97219e/out/liucast_control-32242f66ee97219e)
+
+running 16 tests
+test tests::compressed_encoder_requires_a_live_backend ... ok
+test tests::controller_owns_the_graph_preset_and_exposes_branch_metrics ... ok
+test tests::encode_and_drop_oldest_deltas_show_up_in_graph_metrics ... ok
+test tests::hardware_recommendation_creates_dual_outputs ... ok
+test tests::hot_swap_graph_is_atomic_and_keeps_streaming_and_metrics ... ok
+test tests::hot_swap_rejects_cycles_without_touching_state ... ok
+test tests::node_thumbnails_round_trip_through_the_controller ... ok
+test tests::profile_manages_scenes_sources_and_outputs ... ok
+test tests::raw_encoder_and_two_outputs_run_end_to_end ... ok
+test tests::raw_or_synthetic_external_outputs_require_explicit_test_override ... ok
+test tests::resolution_change_and_sink_failure_keep_the_other_lane_recording ... ok
+test tests::rtmps_output_requires_a_keyring_credential_before_opening_tls ... ok
+test tests::scene_crud_creates_duplicates_and_renames_with_fresh_ids ... ok
+test tests::set_node_param_is_atomic_and_preserves_streaming_sequence_and_metrics ... ok
+test tests::start_outputs_requires_credentials_without_touching_network ... ok
+test tests::toggling_control_flags_recompiles_without_breaking_the_recording_branch ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-core/f7aa101bbe14c07b/out/liucast_core-f7aa101bbe14c07b)
+
+running 4 tests
+test tests::fit_and_snap_preserve_canvas ... ok
+test tests::rect_intersection_and_clamp ... ok
+test tests::scene_source_crud ... ok
+test tests::stream_target_validation_does_not_contain_key_material ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-encoder/6ae894b40e0e469d/out/liucast_encoder-6ae894b40e0e469d)
+
+running 30 tests
+test tests::fallback_skips_failed_hardware_and_uses_live_software ... ok
+test tests::plans_reject_compressed_codecs_without_a_live_backend ... ok
+test tests::registry_exposes_platform_backends_with_honest_states ... ok
+test tests::software_aac_lc_accepts_mono_and_44100_and_rejects_bad_input ... ok
+test tests::software_aac_lc_session_is_end_to_end ... ok
+test tests::software_raw_and_pcm_sessions_are_end_to_end ... ok
+test vaapi::tests::annexb_validation_accepts_real_hevc_syntax ... ok
+test vaapi::tests::annexb_validation_accepts_real_syntax_for_all_h264_profiles ... ok
+test vaapi::tests::annexb_validation_checks_cropping_and_emulation_prevention ... ok
+test vaapi::tests::annexb_validation_rejects_malformed_hevc_streams ... ok
+test vaapi::tests::annexb_validation_rejects_missing_or_mismatched_nals ... ok
+test vaapi::tests::color_code_points_map_every_space_and_transfer ... ok
+test vaapi::tests::conversion_rejects_truncated_and_odd_frames ... ok
+test vaapi::tests::frame_rate_reduction_handles_fractional_and_extreme_values ... ok
+test vaapi::tests::h264_vaapi_sps_carries_color_vui ... ok
+test vaapi::tests::hevc_parameter_sets_carry_color_vui ... ok
+test vaapi::tests::nv12_conversion_honors_color_space ... ok
+test vaapi::tests::nv12_padded_stride_is_packed_correctly ... ok
+test vaapi::tests::nv12_simd_matches_portable_bit_for_bit ... ok
+test vaapi::tests::packed_header_writer_tracks_escaping_and_unaligned_bits ... ok
+test vaapi::tests::profile_nv12_conversion ... ignored
+test vaapi::tests::real_amd_av1_reports_unsupported ... ignored, requires AMD VA-API hardware to prove AV1 encode absence
+test vaapi::tests::real_amd_h264_smoke ... ignored, requires AMD VA-API hardware at renderD128 and renderD129
+test vaapi::tests::real_amd_hevc_smoke ... ignored, requires AMD VA-API HEVC encode hardware at renderD128 and renderD129
+test vaapi::tests::rgba_and_bgra_convert_to_identical_bt709_nv12 ... ok
+test vaapi::tests::rgba_padding_does_not_change_visible_samples ... ok
+test vaapi::tests::select_configuration_falls_back_within_the_same_codec_family_only ... ok
+test vaapi::tests::va_abi_layouts_match_linux_headers ... ok
+test vaapi::tests::yuv420p_compact_chroma_stride_is_interleaved ... ok
+test vaapi::tests::yuv420p_equal_stride_layout_is_accepted ... ok
+
+test result: ok. 26 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.25s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-encoding/61aa051c0d2d4c54/out/liucast_encoding-61aa051c0d2d4c54)
+
+running 6 tests
+test base64::tests::base64_vectors ... ok
+test binary::tests::binary_round_trip_and_varint ... ok
+test json::tests::arrays_and_objects_round_trip ... ok
+test json::tests::parse_and_serialize_nested_json ... ok
+test json::tests::rejects_invalid_json ... ok
+test url::tests::percent_round_trip ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-graph/274d6feadec318de/out/liucast_graph-274d6feadec318de)
+
+running 45 tests
+test realtime::macros::archive::tests::archive_preserves_mixer_channels_and_rejects_duplicate_node_ids ... ok
+test realtime::macros::archive::tests::archive_rejects_dangling_and_recursive_dependencies_in_unused_templates ... ok
+test realtime::macros::archive::tests::small_archive_rejects_excessive_expansion_of_empty_macros ... ok
+test realtime::macros::tests::macro_boundaries_reject_cycles_and_incompatible_media ... ok
+test realtime::macros::tests::nested_reusable_macro_exports_inspectable_handles_without_backend_calls ... ok
+test realtime::tests::hot_swap_keeps_active_plan_on_cycle_and_adopts_valid_wires_at_next_tick ... ok
+test realtime::tests::incremental_rewire_rejects_invalid_batches_and_reorders_when_required ... ok
+test realtime::tests::mailbox_drops_oldest_at_configured_depth_and_never_waits_when_busy ... ok
+test realtime::tests::nested_transition_is_deterministic_and_evaluates_fanout_once ... ok
+test realtime::tests::pinning_a_wire_never_reexecutes_capture_or_changes_program_and_failures_stay_local ... ok
+test realtime::tests::prepared_rewire_preserves_bypass_and_moves_input_pin_at_frame_boundary ... ok
+test realtime::tests::rejects_cross_scene_cycles_and_unencoded_output ... ok
+test realtime::tests::surround_mix_bus_feeds_mux_and_replay_in_port_order ... ok
+test tests::audio_codec_specific_ports_only_match_compatible_codecs ... ok
+test tests::audio_mix_requires_mic_and_accepts_optional_system_input ... ok
+test tests::availability_reflects_transport_and_platform_contracts ... ok
+test tests::branch_plan_batches_more_than_thirty_two_terminal_nodes ... ok
+test tests::branch_plan_has_one_branch_per_output_and_keeps_drop_policies ... ok
+test tests::bypass_skips_filter_and_solves_upstream_wires_with_declared_conversion ... ok
+test tests::bypassed_widget_lets_optional_consumer_fall_back_and_required_degrades ... ok
+test tests::compound_subgraph_publishes_boundary_ports_and_params ... ok
+test tests::cycles_incompatible_ports_and_occupied_inputs_are_rejected ... ok
+test tests::declared_conversions_gate_typed_payloads_and_reject_undeclared_ones ... ok
+test tests::draft_json_accepts_unwired_inputs_but_rejects_cycles ... ok
+test tests::duplicate_ids_and_unknown_references_fail_validation ... ok
+test tests::feedback_cycles_must_be_declared_and_carry_control_signals ... ok
+test tests::from_json_rejects_malformed_node_params ... ok
+test tests::graph_runner_caches_last_frame_per_sequence_and_records_metrics ... ok
+test tests::graph_runner_new_carrying_preserves_metrics_by_node_id_and_sequence ... ok
+test tests::hot_swap_carries_thumbnails_only_for_surviving_nodes ... ok
+test tests::json_round_trip_is_deterministic_and_rejects_bad_input ... ok
+test tests::json_round_trip_preserves_bypass_mute_solo_flags_and_legacy_defaults ... ok
+test tests::lcg_round_trip_is_deterministic_and_migrates_legacy_json ... ok
+test tests::legacy_v1_json_without_node_params_decodes_as_empty ... ok
+test tests::lut_and_chroma_key_filters_round_trip_json_and_lcg ... ok
+test tests::move_node_clamps_remove_node_drops_edges_and_ports_are_stable ... ok
+test tests::mute_and_solo_leave_unrelated_recording_lanes_running ... ok
+test tests::node_param_validation_rejects_unknown_nodes_and_bad_keys_without_mutating ... ok
+test tests::node_params_round_trip_are_sorted_and_legacy_json_stays_unchanged ... ok
+test tests::node_thumbnail_validates_dimensions_and_keeps_latest_seq_per_node ... ok
+test tests::plan_degrades_contract_and_unavailable_nodes_without_invalidating ... ok
+test tests::preset_is_valid_and_contains_capture_filter_and_outputs ... ok
+test tests::presets_validate_and_compile_with_expected_lanes ... ok
+test tests::studio_degradation_keeps_first_blocked_port_and_matches_offline_path ... ok
+test tests::subgraph_collapse_does_not_change_the_topological_plan ... ok
+
+test result: ok. 45 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-hw-probe/a79c5e07f515965b/out/liucast_hw_probe-a79c5e07f515965b)
+
+running 7 tests
+test tests::cache_hit_and_fingerprint_invalidation_are_distinct ... ok
+test tests::parse_video_profile_round_trips_every_codec ... ok
+test tests::pcie_estimate_uses_link_width_and_speed ... ok
+test tests::profile_json_round_trip_preserves_selection ... ok
+test tests::profiles_start_unverified_and_parse_verified_state ... ok
+test tests::recommendation_selects_dual_profiles_and_validates_gpu_override ... ok
+test tests::record_smoke_verification_marks_only_matching_codec_profile ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.78s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-media/08403d5cb8c4479f/out/liucast_media-08403d5cb8c4479f)
+
+running 8 tests
+test recording_file::tests::unsupported_file_sync_is_an_error_not_a_successful_checkpoint ... ok
+test tests::dropping_recorder_finalizes_the_mkv ... ok
+test tests::mkv_checkpoint_recovers_audio_and_video_after_exit_without_drop ... 
+running 1 test
+ok
+test tests::packet_recorder_writes_mkv_flv_and_fmp4 ... ok
+test tests::stream_config_redacts_key ... ok
+test tests::stream_requires_recording_and_reports_unsupported_codecs ... ok
+test tests::synthetic_recording_writes_a_parseable_mkv ... ok
+test tests::unwritable_output_fails_before_recording_becomes_active ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-mkv/37b1030aa95a0e6b/out/liucast_mkv-37b1030aa95a0e6b)
+
+running 16 tests
+test fuzz_tests::bit_flips_in_valid_mkv_never_panic ... ok
+test fuzz_tests::pathological_ebml_sizes_and_ids_never_panic ... ok
+test fuzz_tests::random_bytes_never_panic ... ok
+test fuzz_tests::sampled_truncations_never_panic ... ok
+test tests::bounded_elements_distinguish_exact_truncated_and_unknown_lengths ... ok
+test tests::cluster_writer_preserves_wire_format_across_vint_boundaries ... ok
+test tests::compressed_tracks_write_codec_private_and_packets ... ok
+test tests::duration_tracks_block_durations_in_streaming_segment ... ok
+test tests::ebml_size_round_trip_boundaries ... ok
+test tests::media_children_match_original_matroska_bytes ... ok
+test tests::muxer_starts_with_the_original_streaming_document_prefix ... ok
+test tests::simple_block_preserves_payload_and_saturates_relative_timecodes ... ok
+test tests::track_entry_preserves_bytes_across_vint_widths ... ok
+test tests::track_scalars_preserve_wide_ids_and_reject_invalid_types ... ok
+test tests::truncated_mkv_keeps_every_complete_block ... ok
+test tests::writes_and_parses_video_and_audio_tracks ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-replay/99eb4f657877795c/out/liucast_replay-99eb4f657877795c)
+
+running 4 tests
+test tests::clip_uses_the_latest_timestamp_even_when_packets_arrive_out_of_order ... ok
+test tests::empty_or_keyframe_less_buffers_are_rejected_for_clips ... ok
+test tests::export_writes_a_parseable_mkv_clip ... ok
+test tests::ring_buffer_evicts_old_packets_and_keeps_keyframe_aligned_clips ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-rtmp/8a410f30697a0b9e/out/liucast_rtmp-8a410f30697a0b9e)
+
+running 26 tests
+test amf::tests::amf_round_trip ... ok
+test amf::tests::deeply_nested_objects_fail_instead_of_overflowing_the_stack ... ok
+test amf::tests::malformed_amf_payloads_never_panic ... ok
+test amf::tests::nested_objects_within_limit_decode ... ok
+test chunk::tests::chunk_round_trip_for_multi_chunk_message ... ok
+test chunk::tests::chunk_round_trip_with_extended_timestamp ... ok
+test chunk::tests::huge_chunk_size_from_peer_is_capped ... ok
+test chunk::tests::random_bytes_never_panic_or_hang ... ok
+test chunk::tests::short_set_chunk_size_payload_is_ignored ... ok
+test chunk::tests::valid_chunk_size_from_peer_is_applied ... ok
+test chunk::tests::zero_chunk_size_from_peer_is_ignored_and_keeps_decoding ... ok
+test client::tests::connect_requires_matching_success_and_sanitizes_server_rejection ... ok
+test client::tests::create_stream_rejects_invalid_ids_without_disclosing_key ... ok
+test client::tests::handshake_and_connect_write_valid_rtmp ... ok
+test client::tests::handshake_rejects_version_truncation_and_bad_echo_before_commands ... ok
+test client::tests::malformed_ack_windows_and_ping_requests_fail_without_payload_echo ... ok
+test client::tests::ping_during_negotiation_is_answered_before_waiting_for_result ... ok
+test client::tests::publish_rejection_or_missing_confirmation_never_enables_media ... ok
+test client::tests::tcp_connector_rejects_tls_urls ... ok
+test client::tests::tls_connector_rejects_plaintext_urls_without_connecting ... ok
+test client::tests::unrelated_responses_have_a_finite_message_budget ... ok
+test control::tests::ack_sequence_wraps_at_u32_and_reset_drops_old_window ... ok
+test control::tests::failed_ack_write_is_reported_and_not_marked_acknowledged ... ok
+test url::tests::malformed_urls_never_panic ... ok
+test url::tests::parses_twitch_and_custom_urls ... ok
+test url::tests::rejects_invalid_urls ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-stream/8373c2af678883b0/out/liucast_stream-8373c2af678883b0)
+
+running 13 tests
+test tests::dead_worker_counts_closed_drops ... ok
+test tests::delivery_evidence_does_not_combine_media_across_connections ... ok
+test tests::double_canvas_scaling_supports_landscape_and_portrait ... ok
+test tests::drop_oldest_delivers_every_frame_without_congestion ... ok
+test tests::drop_oldest_evicts_old_frames_and_resumes_only_at_keyframe ... ok
+test tests::eviction_gap_belongs_to_the_next_queued_packet_not_an_inflight_one ... ok
+test tests::fatal_reconnect_blocks_automatic_attempts_until_manual_recovery ... ok
+test tests::fatal_sink_failure_records_drop_reason ... ok
+test tests::network_loss_skips_audio_and_delta_until_reconnect_at_keyframe ... ok
+test tests::retryable_failure_reconnects_and_resends_packet ... ok
+test tests::slow_output_does_not_block_the_other_output ... ok
+test tests::synthetic_raw_video_is_blocked_for_external_outputs_by_default ... ok
+test tests::two_outputs_have_independent_canvases_and_both_receive_packets ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.91s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-sys/4a160bce4ee0e1c6/out/liucast_sys-4a160bce4ee0e1c6)
+
+running 5 tests
+test tests::cpu_features_are_consistent_with_arch ... ok
+test tests::cpu_load_is_a_bounded_percentage_once_a_baseline_exists ... ok
+test tests::paths_and_clock_are_available ... ok
+test tests::rss_and_vram_samples_are_sane_when_available ... ok
+test tests::target_matches_compile_cfg ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-transport/8fef20b7a3ac34b2/out/liucast_transport-8fef20b7a3ac34b2)
+
+running 10 tests
+test srt::tests::data_and_control_packets_round_trip ... ok
+test srt::tests::handshake_round_trip_and_packetizer_flags ... ok
+test srt::tests::srt_contract_never_claims_a_live_session ... ok
+test tests::injected_unavailable_tls_fails_closed_and_redacts_config ... ok
+test tests::protocol_statuses_are_explicit ... ok
+test tests::rejects_non_tls_rtmps_urls ... ok
+test tests::rejects_raw_synthetic_video_before_opening_a_connection ... ok
+test whip::tests::https_whip_requires_tls_contract ... ok
+test whip::tests::offer_contains_h264_and_opus_media_sections ... ok
+test whip::tests::whip_client_posts_sdp_and_parses_answer ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rtmp_loopback.rs (target/debug/build/liucast-transport/0bae446c4a1b0313/out/rtmp_loopback-0bae446c4a1b0313)
+
+running 9 tests
+test fixture_connector_rejects_non_loopback_and_unbound_port_before_connecting ... ok
+test loopback_ingest_receives_negotiated_h264_aac_headers_and_packets ... ok
+test native_h264_and_software_aac_share_mkv_and_authenticated_tls_outputs ... ignored, requires a usable VA-API H.264 device; run explicitly on the recording host
+test rtmps_ingest_waits_for_mid_message_ack_and_pong_before_accepting_publish ... ok
+test rtmps_publish_rejection_sends_no_av_headers_or_packets ... ok
+test shared_encoded_packets_reach_mkv_and_two_tls_outputs_despite_a_rejected_peer ... ok
+test system_rtmps_rejects_local_plaintext_before_rtmp_or_key_disclosure ... ok
+test trusted_rtmps_ingest_receives_h264_aac_over_authenticated_tls ... ok
+test untrusted_rtmps_ca_rejects_before_rtmp_or_key_disclosure ... ok
+
+test result: ok. 8 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.25s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-video/08057090d5185c74/out/liucast_video-08057090d5185c74)
+
+running 94 tests
+test blend::tests::blend_bgra_matches_rgba_channel_swap ... ok
+test blend::tests::blend_clips_at_every_border ... ok
+test blend::tests::blend_handles_padded_strides_and_determinism ... ok
+test blend::tests::blend_opacity_zero_is_noop_and_full_replaces ... ok
+test blend::tests::blend_row_simd_matches_portable_bit_for_bit ... ok
+test blend::tests::div255_matches_integer_division_for_all_products ... ok
+test blend::tests::half_alpha_blend_is_symmetric_and_rounded ... ok
+test blend::tests::premultiply_edges ... ok
+test color::tests::bt2020_limited_anchors ... ok
+test color::tests::coefficients_match_reference_values ... ok
+test color::tests::full_range_anchors_are_exact ... ok
+test color::tests::hlg_anchors_and_round_trip ... ok
+test color::tests::luma_matches_full_conversion ... ok
+test color::tests::pq_anchors_and_round_trip ... ok
+test color::tests::round_trip_error_is_at_most_one_lsb ... ok
+test color::tests::studio_range_anchors_are_exact ... ok
+test color::tests::transfer_labels_are_explicit ... ok
+test composite::tests::bgra_canvas_keeps_format_and_blends_overlays ... ok
+test composite::tests::bicubic_and_bilinear_crops_agree_on_geometry ... ok
+test composite::tests::compositor_rejects_zero_dimensions ... ok
+test composite::tests::default_background_is_opaque_black ... ok
+test composite::tests::dual_canvas_is_deterministic_and_matches_individual_composites ... ok
+test composite::tests::fit_letterbox_fills_bars_with_configured_background ... ok
+test composite::tests::nv12_output_uses_bt2020_and_bayer_effects ... ok
+test composite::tests::overlay_blends_with_opacity_and_clips_to_canvas ... ok
+test composite::tests::overlay_with_mismatched_format_is_rejected ... ok
+test composite::tests::reusable_compositor_matches_free_functions ... ok
+test composite::tests::truncated_nv12_output_is_rejected ... ok
+test dither::tests::bayer_4_anchors ... ok
+test dither::tests::bayer_matrices_are_permutations ... ok
+test dither::tests::bayer_offsets_are_centered_and_exact ... ok
+test dither::tests::bayer_tiles_across_period ... ok
+test dither::tests::dither_is_deterministic_and_periodic ... ok
+test dither::tests::dither_never_changes_value_by_more_than_one ... ok
+test dither::tests::effects_off_is_identity ... ok
+test dither::tests::effects_plane_matches_scalar_helpers ... ok
+test dither::tests::noise_delta_uses_all_three_values ... ok
+test dither::tests::noise_scale_groups_pixels ... ok
+test dither::tests::noise_toggle_and_determinism ... ok
+test key::flatten_preserves_buffer_stride_and_matches_black_composition ... ok
+test key::tests::bgra_key_matches_rgba_key ... ok
+test key::tests::blue_screen_key_works ... ok
+test key::tests::garbage_matte_zeroes_outside_rectangle ... ok
+test key::tests::green_screen_becomes_transparent_and_subject_opaque ... ok
+test key::tests::hex_color_parsing_round_trips ... ok
+test key::tests::luma_key_and_inverse_thresholds ... ok
+test key::tests::mask_view_shows_matte_as_opaque_grey ... ok
+test key::tests::premultiply_matches_blend_math_and_rejects_padding_formats ... ok
+test key::tests::soft_edge_gives_intermediate_alpha ... ok
+test key::tests::spill_suppression_reduces_green_fringe_and_preserves_luma ... ok
+test key::tests::standalone_luma_key_writes_alpha_from_luma ... ok
+test lut::tests::apply_lut_frame_blends_by_intensity_and_preserves_alpha ... ok
+test lut::tests::apply_lut_frame_order_relative_to_effects_is_deterministic ... ok
+test lut::tests::apply_lut_rejects_non_4byte_frames ... ok
+test lut::tests::corrupt_cube_is_rejected_without_panicking ... ok
+test lut::tests::domain_min_max_are_respected ... ok
+test lut::tests::identity_1d_preserves_values ... ok
+test lut::tests::identity_3d_is_exact_on_grid_and_trilinear_or_tetrahedral ... ok
+test lut::tests::lut_after_effects_rejects_truncated_frame_without_mutating_dry_input ... ok
+test lut::tests::lut_cache_reloads_when_file_changes ... ok
+test lut::tests::tetrahedral_and_trilinear_agree_on_diagonal_and_disagree_in_general ... ok
+test nv12::tests::anchors_match_bt709_limited ... ok
+test nv12::tests::dither_and_noise_shift_luma_by_at_most_one ... ok
+test nv12::tests::nv12_rejects_odd_dimensions_and_bad_format ... ok
+test nv12::tests::zero_effects_identity_plane_round_trip ... ok
+test pixel::tests::bgrx_and_rgbx_expand_with_opaque_alpha ... ok
+test pixel::tests::bgrx_nv12_matches_rgba_nv12_bit_for_bit ... ok
+test pixel::tests::p010_rejects_bad_frames_and_odd_dimensions ... ok
+test pixel::tests::p010_round_trips_through_nv12_within_one_lsb ... ok
+test pixel::tests::p010_studio_anchors_match_8_bit_lsb_shift ... ok
+test pixel::tests::p010_total_bytes_matches_layout ... ok
+test scale::tests::bgra_is_preserved_as_bgra ... ok
+test scale::tests::bicubic_preserves_linear_ramp_exactly ... ok
+test scale::tests::bilinear_horizontal_average_of_two_pixels ... ok
+test scale::tests::buffered_bilinear_matches_four_tap_reference_and_reuses_scratch ... ok
+test scale::tests::coordinate_mapping_endpoints ... ok
+test scale::tests::deterministic_across_repeated_calls ... ok
+test scale::tests::fit_pads_with_opaque_black ... ok
+test scale::tests::nearest_is_exact_pixel_copy ... ok
+test scale::tests::padded_stride_is_respected ... ok
+test scale::tests::plan_fill_for_landscape_to_portrait_crops_horizontally ... ok
+test scale::tests::plan_fill_for_portrait_to_landscape_crops_vertically ... ok
+test scale::tests::plan_fit_letterboxes_and_preserves_aspect ... ok
+test scale::tests::plan_rejects_zero_dimensions ... ok
+test scale::tests::plan_stretch_covers_everything ... ok
+test scale::tests::solid_color_survives_every_filter ... ok
+test scale::tests::stretch_identity_is_exactly_preserved ... ok
+test scale::tests::truncated_frame_is_rejected ... ok
+test scale::tests::unsupported_format_is_rejected ... ok
+test simd::tests::backend_codes_round_trip ... ok
+test simd::tests::backend_is_stable_and_named ... ok
+test simd::x86::tests::blend_avx2_matches_portable_for_all_lengths_and_opacities ... ok
+test simd::x86::tests::blend_sse41_matches_portable_for_all_lengths_and_opacities ... ok
+test simd::x86::tests::nv12_avx2_and_sse41_match_portable_bit_for_bit ... ok
+
+test result: ok. 94 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.38s
+
+     Running unittests src/lib.rs (target/debug/build/liucast-widget/7df2d8a711b022b0/out/liucast_widget-7df2d8a711b022b0)
+
+running 11 tests
+test reactive::tests::batch_keeps_only_latest_bound_updates_and_preserves_previous_chat ... ok
+test reactive::tests::profile_decodes_mixed_case_theme_and_identifies_corrupt_field ... ok
+test reactive::tests::profile_validates_bindings_and_orders_full_width_node_ids ... ok
+test reactive::tests::reactive_batch_bounded_and_idempotent_across_mass_reload ... ok
+test reactive::tests::rejects_corrupt_or_oversize_documents_and_non_monotonic_events ... ok
+test tests::drag_is_independent_per_canvas_and_saved ... ok
+test tests::event_bus_drops_for_slow_subscriber_without_blocking_others ... ok
+test tests::locked_widget_rejects_drag_and_resize_and_survives_json ... ok
+test tests::mock_connector_publishes_offline_chat_alerts_and_metrics ... ok
+test tests::reorder_z_stacks_widgets_deterministically ... ok
+test tests::snap_uses_edges_grid_safe_area_and_other_widgets ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+   Doc-tests liucast_audio
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_capture
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_codec
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_container
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_control
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_encoder
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_encoding
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_graph
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_hw_probe
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_media
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_mkv
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_replay
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_rtmp
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_stream
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_sys
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_transport
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_video
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests liucast_widget
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

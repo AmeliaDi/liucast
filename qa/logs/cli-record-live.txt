@@ -1,0 +1,17 @@
+=== record-live synthetic 1s ===
+record-live: ok (capture=synthetic device=auto 640x360@30 bitrate=6000kbps keyframe=30 format=Rgba8 audio=synthetic 48000Hz/2ch aac-lc mkv_bytes=494937 bytes duration=1.033841489s video_packets=18 audio_packets=54 keyframes=1 capture_skipped=0 packets_sent=72 stream_bytes=493299 av_first_offset_ms=0 av_last_offset_ms=-53 av_drift_ms=-53 latency_ms video_avg=50.86 video_p95=50.63 video_max=117.17 audio_avg=175.95 audio_p95=175.95 audio_max=175.95 sink_p95=1.25 sink_max=1.45 cpu_avg=159.4% cpu_max=195.6% gpu_avg=2.3% gpu_max=3.0% gpus=2 drop_reasons={queue_full=0,awaiting_keyframe=0,sink_failed=0,output_closed=0,total=0} resyncs=0 reconnects=0 rss_kb={start=62184,peak=64284,end=64284} vram_bytes={start=1009111040,peak=1009111040,end=995844096} elapsed_ms=1171 fps_effective=15.93)
+mkv: qa/logs/cli/record-live-synth.mkv
+EXIT:0
+=== record h264 software (expect explicit fail) ===
+liucast: encoder selection failed: no live encoder backend: no live backend supports the requested codecs
+EXIT:1
+=== graph preset dual ===
+preset dual-16x9-9x16 -> qa/logs/cli/dual.lcg
+EXIT:0
+grafo OK: 6 nodos, 7 cables, 6 pasos
+EXIT:0
+=== graph preset twitch ===
+preset 16:9-twitch -> qa/logs/cli/twitch.lcg
+EXIT:0
+grafo OK: 5 nodos, 5 cables, 5 pasos
+EXIT:0

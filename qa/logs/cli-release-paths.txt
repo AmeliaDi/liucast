@@ -1,0 +1,31 @@
+=== release self-test ===
+self-test: ok (2 tracks, 8 blocks, 20844 bytes, 120.608816ms)
+mkv: qa/logs/cli/self-test-release.mkv
+EXIT:0
+=== release record-live synthetic 1s ===
+record-live: ok (capture=synthetic device=auto 640x360@30 bitrate=6000kbps keyframe=30 format=Rgba8 audio=synthetic 48000Hz/2ch aac-lc mkv_bytes=853601 bytes duration=1.028905692s video_packets=32 audio_packets=50 keyframes=2 capture_skipped=0 packets_sent=82 stream_bytes=851677 av_first_offset_ms=0 av_last_offset_ms=-12 av_drift_ms=-12 latency_ms video_avg=4.74 video_p95=4.02 video_max=42.15 audio_avg=46.66 audio_p95=46.66 audio_max=46.66 sink_p95=0.13 sink_max=0.19 cpu_avg=24.8% cpu_max=82.3% gpu_avg=3.2% gpu_max=5.0% gpus=2 drop_reasons={queue_full=0,awaiting_keyframe=0,sink_failed=0,output_closed=0,total=0} resyncs=0 reconnects=0 rss_kb={start=56816,peak=58388,end=58388} vram_bytes={start=1014378496,peak=1014378496,end=1001111552} elapsed_ms=1073 fps_effective=30.62)
+mkv: qa/logs/cli/record-live-synth-release.mkv
+EXIT:0
+=== release record-live dual synthetic 1s ===
+record-live: ok (capture=synthetic device=auto 640x360@30 bitrate=6000kbps keyframe=30 format=Rgba8 audio=synthetic 48000Hz/2ch aac-lc mkv_bytes=827778 bytes duration=1.02476621s video_packets=31 audio_packets=51 keyframes=2 capture_skipped=1 packets_sent=82 stream_bytes=825863 av_first_offset_ms=0 av_last_offset_ms=-33 av_drift_ms=-33 latency_ms video_avg=4.94 video_p95=3.92 video_max=49.11 audio_avg=54.81 audio_p95=54.81 audio_max=54.81 sink_p95=0.11 sink_max=0.14 cpu_avg=40.5% cpu_max=136.3% gpu_avg=4.4% gpu_max=6.0% gpus=2 drop_reasons={queue_full=0,awaiting_keyframe=0,sink_failed=0,output_closed=0,total=0} resyncs=0 reconnects=0 rss_kb={start=60284,peak=60304,end=60304} vram_bytes={start=1014980608,peak=1014980608,end=1001111552} elapsed_ms=1079 fps_effective=29.08)
+mkv: qa/logs/cli/record-live-dual-land.mkv
+dual-live: ok (output=qa/logs/cli/record-live-dual-portrait.mkv 360x640@30 bitrate=6000kbps mkv_bytes=843023 duration=1.027096898s video_packets=31 audio_packets=51 keyframes=2 capture_skipped=0 av_first_offset_ms=0 av_last_offset_ms=-33 av_drift_ms=-33 packets_sent=82 drop_reasons={queue_full=0,awaiting_keyframe=0,sink_failed=0,output_closed=0,total=0} resyncs=0 reconnects=0 fps_effective=29.08)
+dual-mkv: qa/logs/cli/record-live-dual-portrait.mkv
+EXIT:0
+=== release vaapi-smoke h264 ===
+hw-probe: marked h264 high Verified (device=/dev/dri/renderD128, frames=60)
+vaapi-smoke: ok (codec=h264 profile=high encoder=vaapi device=/dev/dri/renderD128 1280x720@30 CBR 2500 kbps, frames=60, keyframes=2, packets=60, encoded=625537 bytes, mkv=627176 bytes, duration=4.036192ms, mkv_duration_ms=0)
+mkv: qa/logs/cli/vaapi-smoke.mkv
+EXIT:0
+=== release gpu-recovery-test ===
+gpu-recovery-test: fallback IDR pts_ms=166
+record-live: ok (capture=synthetic device=/dev/dri/renderD128 640x360@30 bitrate=6000kbps keyframe=30 format=Rgba8 audio=synthetic 48000Hz/2ch pcm-s16le mkv_bytes=2946270 bytes duration=3.024046375s video_packets=91 audio_packets=152 keyframes=4 capture_skipped=1 packets_sent=243 stream_bytes=2940167 av_first_offset_ms=0 av_last_offset_ms=-19 av_drift_ms=-19 latency_ms video_avg=4.97 video_p95=5.32 video_max=52.18 audio_avg=0.73 audio_p95=0.30 audio_max=52.56 sink_p95=0.14 sink_max=0.20 cpu_avg=10.9% cpu_max=42.8% gpu_avg=3.6% gpu_max=7.0% gpus=2 drop_reasons={queue_full=0,awaiting_keyframe=0,sink_failed=0,output_closed=0,total=0} resyncs=0 reconnects=0 rss_kb={start=57700,peak=60156,end=60012} vram_bytes={start=1018593280,peak=1018593280,end=1001111552} elapsed_ms=3081 fps_effective=29.82)
+mkv: qa/logs/cli/gpu-recovery.mkv
+gpu-recovery-test: ok (injected encoder error, VA-API failover, validated MKV)
+EXIT:0
+=== graph migrate ===
+wrote legacy json 1730
+migrado -> qa/logs/cli/migrated.lcg
+EXIT:0
+grafo OK: 6 nodos, 7 cables, 6 pasos
+EXIT:0

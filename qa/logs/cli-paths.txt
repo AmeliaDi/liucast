@@ -1,0 +1,55 @@
+=== self-test ===
+self-test: ok (2 tracks, 8 blocks, 20844 bytes, 120.10016ms)
+mkv: qa/logs/cli/self-test.mkv
+EXIT:0
+=== runtime-test ===
+self-test: ok (2 tracks, 8 blocks, 20844 bytes, 120.383666ms)
+runtime-test: ok linux x86_64 (Blood Studio Lite/DAG/pacing/shader/mask/replay/widgets, synthetic MKV)
+EXIT:0
+=== probe ===
+target: x86_64-unknown-linux-gnu (linux/x86_64)
+gpu: AMD 1002:73ff driver=amdgpu
+gpu: AMD 1002:1681 driver=amdgpu
+blood: round-trip ok (tsacuil)
+capture: synthetic is live; native backends are probed by `liucast capture`
+encoder: raw/PCM is live; compressed backends are probed by `liucast encoders`
+transport: RTMP is live; RTMPS/SRT/WHIP states are shown by `liucast transports`
+EXIT:0
+=== graph list-presets ===
+16:9-twitch: 5 nodos, 5 cables, 1 salidas
+dual-16x9-9x16: 6 nodos, 7 cables, 2 salidas
+local-mkv-1min: 6 nodos, 7 cables, 2 salidas
+EXIT:0
+=== graph preset local-mkv-1min ===
+preset local-mkv-1min -> qa/logs/cli/local-mkv-1min.lcg
+EXIT:0
+=== graph validate ===
+grafo OK: 6 nodos, 7 cables, 6 pasos
+EXIT:0
+=== video-smoke ===
+video-smoke: backend=avx2 landscape=1920x1080 nv12=3110400 checksum=4b4365b5be8e9de2 portrait=1080x1920 nv12=3110400 checksum=ec810a7a394b217a
+video-smoke: deterministic=yes color=bt709-limited dither=off noise=off
+EXIT:0
+=== record synthetic mkv ===
+record: ok (video=raw audio=pcm encoder=software container=Mkv bytes=143077 duration=504.839786ms)
+EXIT:0
+=== capture ===
+capture/pipewire: Live video=true audio=false — PipeWire daemon and libpipewire detected; streams raw BGRx/RGBx frames from an explicit node
+capture/wayland-portal: Live video=true audio=false — Wayland session, session D-Bus and libdbus/libpipewire detected; obtains a PipeWire remote/node through ScreenCast
+capture/drm-kms: Live video=true audio=false — DRM card node accessible; snapshots active primary framebuffer when DRM master owns it (8-bit linear formats)
+capture/v4l2: Unavailable video=true audio=false — V4L2 device detected; streaming/ioctl capture is not implemented in this build
+capture/alsa: Live video=false audio=true — libasound and /dev/snd detected; captures interleaved S16_LE frames into the mixer
+capture/synthetic: Live video=true audio=true — deterministic RGBA/PCM source for tests and previews
+EXIT:0
+=== encoders ===
+encoder/vaapi: Live hardware=true codecs=h264+h265 — Mesa Gallium driver 26.3.3-arch3.1 for AMD Radeon RX 6600M (radeonsi, navi23, ACO, DRM 3.65, 7.4.0-3-cachyos): VA display, encode config/context and NV12 surfaces opened; real encoding is verified only by `vaapi-smoke`/hw-probe
+encoder/vulkan-video: Detected hardware=true codecs=h264+h265+av1 — Vulkan loader and DRM render node were found; video session is not implemented
+encoder/v4l2-m2m: Detected hardware=true codecs=h264+h265 — V4L2 video devices were found; M2M capability/session is not implemented
+encoder/nvenc: Unavailable hardware=true codecs=h264+h265 — NVENC runtime not found
+encoder/amf: Unavailable hardware=true codecs=h264+h265 — AMF runtime not found
+encoder/qsv: Detected hardware=true codecs=h264+h265 — Media SDK entry point was found; encode session is not implemented
+encoder/software: Live hardware=false codecs=raw-rgba+pcm-s16le+aac-lc — RAW video, PCM passthrough and AAC-LC encoding are live; other compressed codecs need a native backend
+EXIT:0
+=== replay test ===
+replay: ok (16 packets, 16 blocks, 2442 bytes, 400..1100 ms)
+EXIT:0

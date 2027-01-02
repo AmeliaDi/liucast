@@ -1,0 +1,123 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (qa/target/debug/build/liucast-qa-modulos/e57095ee6ebcf5b8/out/liucast_qa_modulos-e57095ee6ebcf5b8)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/qa_probe.rs (qa/target/debug/build/liucast-qa-modulos/0d6aba5b7f369c12/out/qa_probe-0d6aba5b7f369c12)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/core_edges.rs (qa/target/debug/build/liucast-qa-modulos/62347422a3499b87/out/core_edges-62347422a3499b87)
+
+running 2 tests
+test rect_clamp_to_keeps_nan_inputs_from_producing_nan ... FAILED
+test stream_target_rejects_rtmp_url_without_host ... FAILED
+
+failures:
+
+---- rect_clamp_to_keeps_nan_inputs_from_producing_nan stdout ----
+
+thread 'rect_clamp_to_keeps_nan_inputs_from_producing_nan' (328248) panicked at tests/core_edges.rs:21:5:
+clamp_to must not leak NaN coordinates, got Rect { x: NaN, y: 0.0, width: 10.0, height: 10.0 }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- stream_target_rejects_rtmp_url_without_host stdout ----
+
+thread 'stream_target_rejects_rtmp_url_without_host' (328249) panicked at tests/core_edges.rs:12:5:
+rtmp:// with an empty host must be rejected
+
+
+failures:
+    rect_clamp_to_keeps_nan_inputs_from_producing_nan
+    stream_target_rejects_rtmp_url_without_host
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test core_edges`
+     Running tests/encoding_edges.rs (qa/target/debug/build/liucast-qa-modulos/e770f74c0b8af42e/out/encoding_edges-e770f74c0b8af42e)
+
+running 3 tests
+test base64_decode_rejects_nonzero_padding_bits ... FAILED
+test parse_json_rejects_non_finite_overflow ... FAILED
+test parse_json_roundtrip_rejects_non_finite_numbers ... FAILED
+
+failures:
+
+---- base64_decode_rejects_nonzero_padding_bits stdout ----
+
+thread 'base64_decode_rejects_nonzero_padding_bits' (328251) panicked at tests/encoding_edges.rs:30:5:
+non-canonical base64 pad bits must be rejected
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- parse_json_rejects_non_finite_overflow stdout ----
+
+thread 'parse_json_rejects_non_finite_overflow' (328252) panicked at tests/encoding_edges.rs:9:5:
+JSON numbers that overflow f64 must be rejected, got Ok(Number(inf))
+
+---- parse_json_roundtrip_rejects_non_finite_numbers stdout ----
+
+thread 'parse_json_roundtrip_rejects_non_finite_numbers' (328253) panicked at tests/encoding_edges.rs:22:9:
+parse_json accepted overflowed number Number(inf)
+
+
+failures:
+    base64_decode_rejects_nonzero_padding_bits
+    parse_json_rejects_non_finite_overflow
+    parse_json_roundtrip_rejects_non_finite_numbers
+
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test encoding_edges`
+     Running tests/graph_edges.rs (qa/target/debug/build/liucast-qa-modulos/58a915a71781c8dd/out/graph_edges-58a915a71781c8dd)
+
+running 1 test
+test from_json_rejects_out_of_range_node_coordinates ... FAILED
+
+failures:
+
+---- from_json_rejects_out_of_range_node_coordinates stdout ----
+
+thread 'from_json_rejects_out_of_range_node_coordinates' (328255) panicked at tests/graph_edges.rs:23:5:
+out-of-range coordinates must be rejected, loaded x=Some(492)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    from_json_rejects_out_of_range_node_coordinates
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test graph_edges`
+     Running tests/video_edges.rs (qa/target/debug/build/liucast-qa-modulos/7011b46b1cf6c893/out/video_edges-7011b46b1cf6c893)
+
+running 2 tests
+test parse_hex_color_rejects_utf8_without_panicking ... FAILED
+test parse_hex_color_still_accepts_ascii_hex ... ok
+
+failures:
+
+---- parse_hex_color_rejects_utf8_without_panicking stdout ----
+
+thread 'parse_hex_color_rejects_utf8_without_panicking' (328257) panicked at /home/marcy/Desktop/liucast test/wt-qa-modulos/crates/video/src/key.rs:92:46:
+end byte index 2 is not a char boundary; it is inside '€' (bytes 0..3 of string)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'parse_hex_color_rejects_utf8_without_panicking' (328257) panicked at tests/video_edges.rs:15:23:
+parse_hex_color panicked on "€€"
+
+
+failures:
+    parse_hex_color_rejects_utf8_without_panicking
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test video_edges`
+error: 4 targets failed:
+    `--test core_edges`
+    `--test encoding_edges`
+    `--test graph_edges`
+    `--test video_edges`

@@ -1,0 +1,80 @@
+=== chroma-key utf8 panic ===
+liucast: panic at crates/video/src/key.rs:92:46 thread=main: end byte index 2 is not a char boundary; it is inside '€' (bytes 0..3 of string)
+   0: liucast_log::panic_report_text
+             at ./crates/log/src/lib.rs:210:21
+   1: liucast_log::install_panic_hook::{closure#0}
+             at ./crates/log/src/lib.rs:238:20
+   2: <alloc::boxed::Box<dyn for<'a, 'b> core::ops::function::Fn<(&'a std::panic::PanicHookInfo<'b>,), Output = ()> + core::marker::Send + core::marker::Sync> as core::ops::function::Fn<(&std::panic::PanicHookInfo,)>>::call
+             at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/boxed.rs:2409:9
+   3: std::panicking::panic_with_hook
+             at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:819:13
+   4: std::panicking::panic_handler::{closure#0}
+             at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:685:13
+   5: std::sys::backtrace::__rust_end_short_backtrace::<std::panicking::panic_handler::{closure#0}, !>
+             at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/sys/backtrace.rs:182:18
+   6: __rustc::rust_begin_unwind
+             at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:676:5
+   7: core::panicking::panic_fmt
+             at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/panicking.rs:80:14
+   8: core::str::slice_error_fail_rt
+   9: core::str::slice_error_fail
+             at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/str/mod.rs:70:5
+  10: <core::range::Range<usize> as core::slice::index::SliceIndex<str>>::index
+             at /home/marcy/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/str/traits.rs:337:21
+  11: <core::ops::range::Range<usize> as core::slice::index::SliceIndex<str>>::index
+             at /home/marcy/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/str/traits.rs:250:34
+  12: <str as core::ops::index::Index<core::ops::range::Range<usize>>>::index
+             at /home/marcy/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/str/traits.rs:65:15
+  13: <liucast_video::key::ChromaKeyConfig>::parse_hex_color
+             at ./crates/video/src/key.rs:92:46
+  14: liucast::record_live::parse_record_live_options
+             at ./crates/app/src/record_live.rs:323:37
+  15: liucast::record_live::run
+             at ./crates/app/src/record_live.rs:3160:19
+  16: liucast::run
+             at ./crates/app/src/main.rs:387:61
+  17: liucast::main
+             at ./crates/app/src/main.rs:108:22
+  18: <fn() -> std::process::ExitCode as core::ops::function::FnOnce<()>>::call_once
+             at /home/marcy/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/ops/function.rs:250:5
+  19: std::sys::backtrace::__rust_begin_short_backtrace::<fn() -> std::process::ExitCode, std::process::ExitCode>
+             at /home/marcy/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/std/src/sys/backtrace.rs:166:18
+  20: std::rt::lang_start::<std::process::ExitCode>::{closure#0}
+             at /home/marcy/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/std/src/rt.rs:206:18
+  21: <&dyn core::ops::function::Fn<(), Output = i32> + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe as core::ops::function::FnOnce<()>>::call_once
+             at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ops/function.rs:287:21
+  22: std::panicking::catch_unwind::do_call::<&dyn core::ops::function::Fn<(), Output = i32> + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe, i32>
+             at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:573:43
+  23: std::panicking::catch_unwind::<i32, &dyn core::ops::function::Fn<(), Output = i32> + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe>
+             at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:541:19
+  24: std::panic::catch_unwind::<&dyn core::ops::function::Fn<(), Output = i32> + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe, i32>
+             at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panic.rs:359:14
+  25: std::rt::lang_start_internal::{closure#0}
+             at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/rt.rs:175:24
+  26: std::panicking::catch_unwind::do_call::<std::rt::lang_start_internal::{closure#0}, isize>
+             at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:573:43
+  27: std::panicking::catch_unwind::<isize, std::rt::lang_start_internal::{closure#0}>
+             at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panicking.rs:541:19
+  28: std::panic::catch_unwind::<std::rt::lang_start_internal::{closure#0}, isize>
+             at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/panic.rs:359:14
+  29: std::rt::lang_start_internal
+             at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/rt.rs:171:5
+  30: std::rt::lang_start::<std::process::ExitCode>
+             at /home/marcy/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/std/src/rt.rs:205:5
+  31: main
+  32: <unknown>
+  33: __libc_start_main
+  34: _start
+
+
+thread 'main' (323908) panicked at crates/video/src/key.rs:92:46:
+end byte index 2 is not a char boundary; it is inside '€' (bytes 0..3 of string)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+EXIT:101
+=== dri ===
+total 0
+drwxr-xr-x  2 root root        120 Jan  1 14:13 by-path
+crw-rw----+ 1 root video  226,   1 Jan  1 17:53 card1
+crw-rw----+ 1 root video  226,   2 Jan  1 17:53 card2
+crw-rw-rw-  1 root render 226, 128 Jan  1 14:47 renderD128
+crw-rw-rw-  1 root render 226, 129 Jan  1 14:47 renderD129

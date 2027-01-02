@@ -1,0 +1,22 @@
+   Compiling liucast-qa-modulos v0.0.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/qa)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.20s
+     Running `qa/target/debug/qa-probe`
+PROBE encoding.json.overflow bug=YES expected=reject non-finite JSON numbers actual=accepted inf
+PROBE encoding.base64.nonzero_pad_bits bug=YES expected=reject non-canonical pad bits (Zh==) actual=decoded [102]
+PROBE encoding.percent.truncated bug=NO expected=reject truncated percent escape actual=rejected
+PROBE core.stream_target.empty_rtmp_host bug=YES expected=reject rtmp:// with empty host actual=accepted Rtmp
+PROBE core.rect.nan_clamp bug=YES expected=finite clamp result or documented NaN handling actual=x=NaN y=0 w=10 h=10
+PROBE graph.json.coord_overflow bug=YES expected=reject out-of-range node coordinates actual=accepted first.x=492
+PROBE graph.add_node.clamp_coords bug=NO expected=coordinates clamped into canvas actual=x=492 y=260
+PROBE video.chroma.utf8_hex.ááá bug=NO expected=return None for non-hex UTF-8 without panicking actual=returned None without panic
+
+thread 'main' (323551) panicked at /home/marcy/Desktop/liucast test/wt-qa-modulos/crates/video/src/key.rs:92:46:
+end byte index 2 is not a char boundary; it is inside '€' (bytes 0..3 of string)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+PROBE video.chroma.utf8_hex.€€ bug=YES expected=return None for non-hex UTF-8 without panicking actual=panicked on char-boundary slice
+
+thread 'main' (323551) panicked at /home/marcy/Desktop/liucast test/wt-qa-modulos/crates/video/src/key.rs:92:46:
+end byte index 2 is not a char boundary; it is inside '©' (bytes 1..3 of string)
+PROBE video.chroma.utf8_hex.a©aaa bug=YES expected=return None for non-hex UTF-8 without panicking actual=panicked on char-boundary slice
+PROBE audio.ring.odd_s16le_byte bug=YES expected=reject or report leftover odd byte actual=pushed=1 len=1 leftover_ignored
+PROBE stream.reconnect.delay_for bug=NO expected=100ms, 200ms, capped at 5s actual=d0=100ms d1=200ms d10=5s

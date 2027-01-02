@@ -1,0 +1,47 @@
+=== packet counts record-live ===
+{
+    "streams": [
+        {
+            "r_frame_rate": "205/12",
+            "avg_frame_rate": "1000/33",
+            "nb_read_packets": "18"
+        }
+    ]
+}
+{
+    "streams": [
+        {
+            "nb_read_packets": "54"
+        }
+    ]
+}
+=== packet counts self-test ===
+{
+    "streams": [
+        {
+            "index": 0,
+            "codec_type": "video",
+            "nb_read_packets": "2"
+        },
+        {
+            "index": 1,
+            "codec_type": "audio",
+            "nb_read_packets": "6"
+        }
+    ]
+}
+=== packet counts record-synth ===
+{
+    "streams": [
+        {
+            "index": 0,
+            "codec_type": "video",
+            "nb_read_packets": "5"
+        },
+        {
+            "index": 1,
+            "codec_type": "audio",
+            "nb_read_packets": "25"
+        }
+    ]
+}
