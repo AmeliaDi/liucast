@@ -240,6 +240,24 @@ pub fn resolve_abi(input: [u32], mut output: [u32]) -> i32 {
     0
 }
 
+// ABI v56: [56, n, n × 6 port fields] -> [56, n, n × (status, conversion)]
+// One FFI covers a whole graph compile; n is capped so the reply stays bounded.
+pub fn resolve_batch(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 2 || input[0] != 56 { return 1 }
+    let n = input[1]
+    if n > 4096 { return 2 }
+    if input.len() != 2 + n.to_u64() * 6 || output.len() != 2 + n.to_u64() * 2 { return 1 }
+    output[0] = 56
+    output[1] = n
+    for i in 0..n {
+        let base = 2 + i.to_u64() * 6
+        let status = resolve_conversion(input[base], input[base + 1], input[base + 2], input[base + 3], input[base + 4], input[base + 5])
+        output[2 + i.to_u64() * 2] = status
+        output[3 + i.to_u64() * 2] = if status == 0 { declared_conversion(input[base + 2], input[base + 5]) } else { 255 }
+    }
+    0
+}
+
 // ABI v47: [47, key_len, value_len] -> [47, ok]
 pub fn param_abi(input: [u32], mut output: [u32]) -> i32 {
     if input.len() != 3 || output.len() != 2 || input[0] != 47 { return 1 }
@@ -323,6 +341,14 @@ test "conversion ABI writes only a complete reply" {
     assert resolved[0] == 45 && resolved[1] == 0 && resolved[2] == 6
     assert resolve_abi([45, 1, 1, 5, 1, 2, 5], mut resolved) == 0
     assert resolved[1] == 2
+    let batch_in: [u32] = [56, 2, 1, 0, 2, 1, 1, 5, 1, 1, 5, 1, 2, 5]
+    let batch_out = Vec.filled<u32>(6, 99)
+    assert resolve_batch(batch_in, mut batch_out) == 0
+    assert batch_out[0] == 56 && batch_out[1] == 2
+    assert batch_out[2] == 0 && batch_out[3] == 6
+    assert batch_out[4] == 2 && batch_out[5] == 255
+    assert resolve_batch([56, 1, 1, 0, 2], mut batch_out) == 1
+    assert batch_out[0] == 56
     let params = Vec.filled<u32>(2, 99)
     assert param_abi([47, 5, 4], mut params) == 0 && params[1] == 1
     assert param_abi([47, 0, 1], mut params) == 0 && params[1] == 0

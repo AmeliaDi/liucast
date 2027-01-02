@@ -3,19 +3,10 @@ namespace liucast_stream
 // Reconnect backoff in milliseconds. Queueing and sockets stay in Rust.
 // Planning ABI v52.
 
-// v52: [52, attempt, initial_ms low/high, max_ms low/high] -> [52, delay low/high]
-pub fn reconnect_delay(input: [u32], mut output: [u32]) -> i32 {
-    if input.len() != 6 || output.len() != 3 || input[0] != 52 { return 2 }
-    let initial = input[2].to_u64() | (input[3].to_u64() << 32)
-    let max = input[4].to_u64() | (input[5].to_u64() << 32)
+priv fn delay_ms(attempt: u32, initial: u64, max: u64) -> u64 {
     let delay = if initial < max { initial } else { max }
-    if delay == 0 {
-        output[0] = 52
-        output[1] = 0
-        output[2] = 0
-        return 0
-    }
-    for _ in 0..input[1] {
+    if delay == 0 { return 0 }
+    for _ in 0..attempt {
         if delay > 0xffffffffffffffff / 2 {
             delay = max
             break
@@ -26,10 +17,37 @@ pub fn reconnect_delay(input: [u32], mut output: [u32]) -> i32 {
             break
         }
     }
-    if delay > max { delay = max }
+    if delay > max { max } else { delay }
+}
+
+// v52: [52, attempt, initial_ms low/high, max_ms low/high] -> [52, delay low/high]
+pub fn reconnect_delay(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 6 || output.len() != 3 || input[0] != 52 { return 2 }
+    let initial = input[2].to_u64() | (input[3].to_u64() << 32)
+    let max = input[4].to_u64() | (input[5].to_u64() << 32)
+    let delay = delay_ms(input[1], initial, max)
     output[0] = 52
     output[1] = delay.to_u32()
     output[2] = (delay >> 32).to_u32()
+    0
+}
+
+// v59: [59, n, n × (attempt, init lo/hi, max lo/hi)] -> [59, n, n × delay lo/hi]
+pub fn reconnect_batch(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 2 || input[0] != 59 { return 2 }
+    let n = input[1]
+    if n > 4096 { return 2 }
+    if input.len() != 2 + n.to_u64() * 5 || output.len() != 2 + n.to_u64() * 2 { return 2 }
+    output[0] = 59
+    output[1] = n
+    for i in 0..n {
+        let src = 2 + i.to_u64() * 5
+        let initial = input[src + 1].to_u64() | (input[src + 2].to_u64() << 32)
+        let max = input[src + 3].to_u64() | (input[src + 4].to_u64() << 32)
+        let delay = delay_ms(input[src], initial, max)
+        output[2 + i.to_u64() * 2] = delay.to_u32()
+        output[3 + i.to_u64() * 2] = (delay >> 32).to_u32()
+    }
     0
 }
 
@@ -51,4 +69,11 @@ test "zero initial delay stays zero" {
     let frozen: [u32] = [52, 3, 0, 0, 5000, 0]
     assert reconnect_delay(frozen, mut output) == 0
     assert output[1] == 0 && output[2] == 0
+}
+
+test "reconnect batch matches the capped delay" {
+    let output = Vec.filled<u32>(4, 99)
+    let batch: [u32] = [59, 1, 2, 100, 0, 350, 0]
+    assert reconnect_batch(batch, mut output) == 0
+    assert output[0] == 59 && output[1] == 1 && output[2] == 350
 }

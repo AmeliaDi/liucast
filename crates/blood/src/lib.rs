@@ -11,17 +11,19 @@ mod engine;
 pub use engine::{
     compile_fragment, dag_adts_header, dag_branch_masks, dag_branch_targets, dag_bypass_scope,
     dag_classify_rewires, dag_compile, dag_declared_conversion, dag_degradation, dag_flv_header,
-    dag_flv_tag_header, dag_macro_budget, dag_nominal_availability, dag_order, dag_param_ok,
-    dag_plan, dag_preset_topology, dag_primary_route, dag_primary_source_route, dag_reachability,
-    dag_reaches, dag_recommend_gpus, dag_reconnect_delay, dag_resolve_conversion, dag_rgb_stages,
-    dag_rtmp_basic_header_len, dag_scale_plan, dag_solo_scope, dag_validate_rewires,
-    ebml_append_track_entry, ebml_block, ebml_cluster_prefix, ebml_document_prefix,
-    ebml_element_prefix, ebml_header, ebml_read_element, ebml_streaming_header, ebml_track,
-    ebml_track_kind, ebml_track_media, ebml_uint, mask_rgba, mp4_box, mp4_fragment_fields,
-    mp4_movie_init, mp4_run_samples, mp4_sample_entry, mp4_track_init, pace_video, replay_start,
-    shade_rgba, widget_branch, widget_events, widget_metrics, widget_profile_order, widget_raster,
-    widget_theme, DagAvailability, DagBypass, DagDependency, DagEffectiveness, DagMedia,
-    DagOrderError, DagRewireMode, DagStep, EbmlElement, EbmlHeader, EbmlTrackKind, EbmlTrackMedia,
+    dag_flv_tag_header, dag_flv_tag_header_batch, dag_macro_budget, dag_nominal_availability,
+    dag_order, dag_param_ok, dag_plan, dag_preset_topology, dag_primary_route,
+    dag_primary_source_route, dag_reachability, dag_reaches, dag_recommend_gpus,
+    dag_reconnect_delay, dag_reconnect_delay_batch, dag_resolve_conversion,
+    dag_resolve_conversion_batch, dag_rgb_stages, dag_rtmp_basic_header_len, dag_scale_plan,
+    dag_scale_plan_batch, dag_solo_scope, dag_validate_rewires, ebml_append_track_entry,
+    ebml_block, ebml_cluster_prefix, ebml_document_prefix, ebml_element_prefix, ebml_header,
+    ebml_read_element, ebml_streaming_header, ebml_track, ebml_track_kind, ebml_track_media,
+    ebml_uint, mask_rgba, mp4_box, mp4_fragment_fields, mp4_movie_init, mp4_run_samples,
+    mp4_sample_entry, mp4_track_init, pace_video, replay_start, shade_rgba, widget_branch,
+    widget_events, widget_metrics, widget_profile_order, widget_raster, widget_theme,
+    DagAvailability, DagBypass, DagDependency, DagEffectiveness, DagMedia, DagOrderError,
+    DagRewireMode, DagStep, EbmlElement, EbmlHeader, EbmlTrackKind, EbmlTrackMedia,
     FragmentLanguage, Mp4Box, Mp4FragmentBox, Mp4FragmentFields, Mp4Sample, Mp4TrackInit, RgbStage,
     RgbStages, VideoPacing, WidgetEventTarget, WidgetMetric, WidgetProfileNode,
     WIDGET_PROFILE_LIMIT,
@@ -1140,6 +1142,22 @@ mod tests {
         );
         assert_eq!(dag_rtmp_basic_header_len(0).unwrap(), 1);
         assert_eq!(dag_rtmp_basic_header_len(64).unwrap(), 2);
+        assert_eq!(
+            dag_resolve_conversion_batch(&[[1, 0, 2, 1, 1, 5], [1, 1, 5, 1, 2, 5]]).unwrap(),
+            vec![(0, Some(6)), (2, None)]
+        );
+        assert_eq!(
+            dag_flv_tag_header_batch(&[(9, 0x0102_0304, 5)]).unwrap(),
+            vec![[9, 0, 0, 5, 2, 3, 4, 1, 0, 0, 0]]
+        );
+        assert_eq!(
+            dag_scale_plan_batch(&[[1920, 1080, 1080, 1920, 0]]).unwrap(),
+            vec![[656, 0, 608, 1080, 0, 0, 1080, 1920, 1]]
+        );
+        assert_eq!(
+            dag_reconnect_delay_batch(&[(2, 100, 350)]).unwrap(),
+            vec![350]
+        );
         assert_eq!(dag_rtmp_basic_header_len(320).unwrap(), 3);
     }
 }

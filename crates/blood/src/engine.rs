@@ -1839,6 +1839,122 @@ pub fn dag_rtmp_basic_header_len(chunk_stream_id: u32) -> Result<u32, DagOrderEr
     Ok(reply[1])
 }
 
+const PLANNING_BATCH_LIMIT: usize = 4096;
+
+/// Planning ABI v56: resolve many port conversions in one FFI call.
+pub fn dag_resolve_conversion_batch(
+    queries: &[[u32; 6]],
+) -> Result<Vec<(u32, Option<u32>)>, DagOrderError> {
+    if queries.len() > PLANNING_BATCH_LIMIT {
+        return Err(DagOrderError::Bounds);
+    }
+    let mut input = Vec::with_capacity(2 + queries.len() * 6);
+    input.extend([56, queries.len() as u32]);
+    for query in queries {
+        input.extend_from_slice(query);
+    }
+    let mut reply = vec![0; 2 + queries.len() * 2];
+    dag_call(&input, &mut reply)?;
+    if reply[0] != 56 || reply[1] != queries.len() as u32 {
+        return Err(invalid_dag_reply());
+    }
+    let mut out = Vec::with_capacity(queries.len());
+    for chunk in reply[2..].as_chunks::<2>().0 {
+        if chunk[0] > 3 {
+            return Err(invalid_dag_reply());
+        }
+        out.push((
+            chunk[0],
+            (chunk[0] == 0 && chunk[1] != 255).then_some(chunk[1]),
+        ));
+    }
+    Ok(out)
+}
+
+/// Planning ABI v57: pack many FLV tag headers in one FFI call.
+pub fn dag_flv_tag_header_batch(tags: &[(u8, u32, u32)]) -> Result<Vec<[u8; 11]>, DagOrderError> {
+    if tags.len() > PLANNING_BATCH_LIMIT {
+        return Err(DagOrderError::Bounds);
+    }
+    let mut input = Vec::with_capacity(2 + tags.len() * 3);
+    input.extend([57, tags.len() as u32]);
+    for &(tag_type, timestamp, body_len) in tags {
+        input.extend([u32::from(tag_type), timestamp, body_len]);
+    }
+    let mut reply = vec![0; 2 + tags.len() * 11];
+    dag_call(&input, &mut reply)?;
+    if reply[0] != 57 || reply[1] != tags.len() as u32 || reply[2..].iter().any(|&byte| byte > 255)
+    {
+        return Err(invalid_dag_reply());
+    }
+    let mut out = Vec::with_capacity(tags.len());
+    for chunk in reply[2..].as_chunks::<11>().0 {
+        let mut header = [0; 11];
+        for (slot, value) in header.iter_mut().zip(chunk) {
+            *slot = *value as u8;
+        }
+        out.push(header);
+    }
+    Ok(out)
+}
+
+/// Planning ABI v58: crop/letterbox plans for many frames in one FFI call.
+pub fn dag_scale_plan_batch(plans: &[[u32; 5]]) -> Result<Vec<[u32; 9]>, DagOrderError> {
+    if plans.len() > PLANNING_BATCH_LIMIT {
+        return Err(DagOrderError::Bounds);
+    }
+    let mut input = Vec::with_capacity(2 + plans.len() * 5);
+    input.extend([58, plans.len() as u32]);
+    for plan in plans {
+        input.extend_from_slice(plan);
+    }
+    let mut reply = vec![0; 2 + plans.len() * 9];
+    dag_call(&input, &mut reply)?;
+    if reply[0] != 58 || reply[1] != plans.len() as u32 {
+        return Err(invalid_dag_reply());
+    }
+    let mut out = Vec::with_capacity(plans.len());
+    for chunk in reply[2..].as_chunks::<9>().0 {
+        if chunk[8] > 1 {
+            return Err(invalid_dag_reply());
+        }
+        out.push([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            chunk[8],
+        ]);
+    }
+    Ok(out)
+}
+
+/// Planning ABI v59: reconnect delays for many attempts in one FFI call.
+pub fn dag_reconnect_delay_batch(queries: &[(u32, u64, u64)]) -> Result<Vec<u64>, DagOrderError> {
+    if queries.len() > PLANNING_BATCH_LIMIT {
+        return Err(DagOrderError::Bounds);
+    }
+    let mut input = Vec::with_capacity(2 + queries.len() * 5);
+    input.extend([59, queries.len() as u32]);
+    for &(attempt, initial_ms, max_ms) in queries {
+        input.extend([
+            attempt,
+            initial_ms as u32,
+            (initial_ms >> 32) as u32,
+            max_ms as u32,
+            (max_ms >> 32) as u32,
+        ]);
+    }
+    let mut reply = vec![0; 2 + queries.len() * 2];
+    dag_call(&input, &mut reply)?;
+    if reply[0] != 59 || reply[1] != queries.len() as u32 {
+        return Err(invalid_dag_reply());
+    }
+    Ok(reply[2..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u64::from(chunk[0]) | (u64::from(chunk[1]) << 32))
+        .collect())
+}
+
 fn dag_call(input: &[u32], output: &mut [u32]) -> Result<(), DagOrderError> {
     let runtime = global_runtime().map_err(DagOrderError::Runtime)?;
     runtime.dag(input, output).map_err(|error| match error {

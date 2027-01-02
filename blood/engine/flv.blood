@@ -44,6 +44,29 @@ pub fn tag_header(input: [u32], mut output: [u32]) -> i32 {
     0
 }
 
+// v57: [57, n, n × (tag_type, timestamp, body_len)] -> [57, n, n × 11 header bytes]
+pub fn tag_header_batch(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 2 || input[0] != 57 { return 2 }
+    let n = input[1]
+    if n > 4096 { return 2 }
+    if input.len() != 2 + n.to_u64() * 3 || output.len() != 2 + n.to_u64() * 11 { return 2 }
+    output[0] = 57
+    output[1] = n
+    for i in 0..n {
+        let src = 2 + i.to_u64() * 3
+        if input[src] > 255 || input[src + 2] > 0xffffff { return 2 }
+        let dst = 2 + i.to_u64() * 11
+        output[dst] = input[src]
+        write_u24(mut output, dst + 1, input[src + 2])
+        write_u24(mut output, dst + 4, input[src + 1] & 0xffffff)
+        output[dst + 7] = (input[src + 1] >> 24) & 255
+        output[dst + 8] = 0
+        output[dst + 9] = 0
+        output[dst + 10] = 0
+    }
+    0
+}
+
 test "file header sets audio and video flags" {
     let output = Vec.filled<u32>(14, 99)
     let both: [u32] = [49, 1, 1]
@@ -60,6 +83,11 @@ test "tag header writes 24-bit size and timestamp" {
     assert tag_header(tag, mut output) == 0
     assert output[1] == 9 && output[2] == 0 && output[3] == 0 && output[4] == 5
     assert output[5] == 2 && output[6] == 3 && output[7] == 4 && output[8] == 1
+    let batch_in: [u32] = [57, 1, 9, 0x01020304, 5]
+    let batch_out = Vec.filled<u32>(13, 99)
+    assert tag_header_batch(batch_in, mut batch_out) == 0
+    assert batch_out[0] == 57 && batch_out[2] == 9 && batch_out[5] == 5
+    assert batch_out[6] == 2 && batch_out[7] == 3 && batch_out[8] == 4 && batch_out[9] == 1
 }
 
 test "invalid FLV metadata never writes a reply" {

@@ -39,7 +39,7 @@ debe obligar a reescribir el dominio.
 - `blood/engine`: DAG, pacing, políticas de replay y widgets, y tratamiento
   de cabeceras EBML e ISO BMFF. Véanse el [DAG](phase1-dag-obs.md) y los
   [widgets nativos](phase3-native-widgets.md).
-- `blood/workspace.blood`: raíz común y versión de toolchain 0.0.23.
+- `blood/workspace.blood`: raíz común y versión de toolchain 0.0.30.
 
 ### Geometría del estudio, ABI v1
 
@@ -277,7 +277,7 @@ La sonda de Fase 0 ejercita las dos direcciones de llamada:
 - Blood devuelve el payload invertido para demostrar que no es una simple
   llamada local dentro de Rust.
 
-El paquete de la sonda se compila con `toolchain: "0.0.23"`. Linux usa un
+El paquete de la sonda se compila con `toolchain: "0.0.30"`. Linux usa un
 `staticlib` para los objetivos nativo y ARM64 (gnu o musl). Windows usa un
 `cdylib` cargado mediante `LoadLibraryW` y `GetProcAddress`, porque el backend
 actual de Blood no emite `staticlib` para Windows. En Windows se usa el paquete
@@ -343,10 +343,10 @@ Los mensajes v44–v55 cubren reglas puras ya migradas a Blood: conversión y
 resolución de puertos, presets empaquetados, límites de parámetros,
 disponibilidad nominal, cabeceras FLV, plan de escala, backoff de
 reconexión, índices de GPU, cabecera ADTS y longitud del basic header RTMP.
+Los mensajes v56–v59 agrupan esas mismas reglas en un lote por llamada FFI.
 Ninguno recibe frames, audio ni secretos. Los llamadores de producción
-siguen en Rust mientras una llamada FFI por operación sea más lenta que la
-tabla o el cálculo local; la ABI queda disponible para comparar y para un
-lote posterior.
+siguen en Rust mientras una llamada FFI por operación, o el lote frente al
+camino Rust actual, sea más lenta; Blood permanece como oráculo verificado.
 
 La ABI de negocio tendrá operaciones equivalentes a:
 

@@ -7,70 +7,90 @@ priv fn max1(value: u64) -> u64 {
     if value == 0 { 1 } else { value }
 }
 
-// v51: [51, sw, sh, tw, th, mode] -> [51, crop x,y,w,h, dest x,y,w,h, fills]
-pub fn plan(input: [u32], mut output: [u32]) -> i32 {
-    if input.len() != 6 || output.len() != 11 || input[0] != 51 || input[5] > 2 { return 2 }
-    if input[1] == 0 || input[2] == 0 || input[3] == 0 || input[4] == 0 { return 2 }
-    let source_w = input[1].to_u64()
-    let source_h = input[2].to_u64()
-    let target_w = input[3].to_u64()
-    let target_h = input[4].to_u64()
-    output[0] = 51
-    if input[5] == 2 {
-        output[1] = 0
-        output[2] = 0
-        output[3] = input[1]
-        output[4] = input[2]
-        output[5] = 0
-        output[6] = 0
-        output[7] = input[3]
-        output[8] = input[4]
-        output[9] = 1
+priv fn write_plan(sw: u32, sh: u32, tw: u32, th: u32, mode: u32, mut output: [u32], at: u64) -> i32 {
+    if sw == 0 || sh == 0 || tw == 0 || th == 0 || mode > 2 { return 2 }
+    let source_w = sw.to_u64()
+    let source_h = sh.to_u64()
+    let target_w = tw.to_u64()
+    let target_h = th.to_u64()
+    if mode == 2 {
+        output[at] = 0
+        output[at + 1] = 0
+        output[at + 2] = sw
+        output[at + 3] = sh
+        output[at + 4] = 0
+        output[at + 5] = 0
+        output[at + 6] = tw
+        output[at + 7] = th
+        output[at + 8] = 1
         return 0
     }
-    if input[5] == 0 {
+    if mode == 0 {
         if source_w * target_h > target_w * source_h {
             let crop_w = max1((source_h * target_w + target_h / 2) / target_h)
             let crop_w = if crop_w > source_w { source_w } else { crop_w }
-            output[1] = ((source_w - crop_w) / 2).to_u32()
-            output[2] = 0
-            output[3] = crop_w.to_u32()
-            output[4] = input[2]
+            output[at] = ((source_w - crop_w) / 2).to_u32()
+            output[at + 1] = 0
+            output[at + 2] = crop_w.to_u32()
+            output[at + 3] = sh
         } else {
             let crop_h = max1((source_w * target_h + target_w / 2) / target_w)
             let crop_h = if crop_h > source_h { source_h } else { crop_h }
-            output[1] = 0
-            output[2] = ((source_h - crop_h) / 2).to_u32()
-            output[3] = input[1]
-            output[4] = crop_h.to_u32()
+            output[at] = 0
+            output[at + 1] = ((source_h - crop_h) / 2).to_u32()
+            output[at + 2] = sw
+            output[at + 3] = crop_h.to_u32()
         }
-        output[5] = 0
-        output[6] = 0
-        output[7] = input[3]
-        output[8] = input[4]
-        output[9] = 1
+        output[at + 4] = 0
+        output[at + 5] = 0
+        output[at + 6] = tw
+        output[at + 7] = th
+        output[at + 8] = 1
         return 0
     }
     let content_w: u32 = 0
     let content_h: u32 = 0
     if source_w * target_h >= target_w * source_h {
-        content_w = input[3]
+        content_w = tw
         let height = max1((source_h * target_w + source_w / 2) / source_w)
-        content_h = if height > target_h { input[4] } else { height.to_u32() }
+        content_h = if height > target_h { th } else { height.to_u32() }
     } else {
-        content_h = input[4]
+        content_h = th
         let width = max1((source_w * target_h + source_h / 2) / source_h)
-        content_w = if width > target_w { input[3] } else { width.to_u32() }
+        content_w = if width > target_w { tw } else { width.to_u32() }
     }
-    output[1] = 0
-    output[2] = 0
-    output[3] = input[1]
-    output[4] = input[2]
-    output[5] = (input[3] - content_w) / 2
-    output[6] = (input[4] - content_h) / 2
-    output[7] = content_w
-    output[8] = content_h
-    output[9] = if content_w == input[3] && content_h == input[4] { 1 } else { 0 }
+    output[at] = 0
+    output[at + 1] = 0
+    output[at + 2] = sw
+    output[at + 3] = sh
+    output[at + 4] = (tw - content_w) / 2
+    output[at + 5] = (th - content_h) / 2
+    output[at + 6] = content_w
+    output[at + 7] = content_h
+    output[at + 8] = if content_w == tw && content_h == th { 1 } else { 0 }
+    0
+}
+
+// v51: [51, sw, sh, tw, th, mode] -> [51, crop x,y,w,h, dest x,y,w,h, fills]
+pub fn plan(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() != 6 || output.len() != 11 || input[0] != 51 || input[5] > 2 { return 2 }
+    if input[1] == 0 || input[2] == 0 || input[3] == 0 || input[4] == 0 { return 2 }
+    output[0] = 51
+    write_plan(input[1], input[2], input[3], input[4], input[5], mut output, 1)
+}
+
+// v58: [58, n, n × (sw, sh, tw, th, mode)] -> [58, n, n × 9 plan fields]
+pub fn plan_batch(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 2 || input[0] != 58 { return 2 }
+    let n = input[1]
+    if n > 4096 { return 2 }
+    if input.len() != 2 + n.to_u64() * 5 || output.len() != 2 + n.to_u64() * 9 { return 2 }
+    output[0] = 58
+    output[1] = n
+    for i in 0..n {
+        let src = 2 + i.to_u64() * 5
+        if write_plan(input[src], input[src + 1], input[src + 2], input[src + 3], input[src + 4], mut output, 2 + i.to_u64() * 9) != 0 { return 2 }
+    }
     0
 }
 
@@ -97,4 +117,11 @@ test "zero dimensions are rejected without a partial plan" {
     let zero: [u32] = [51, 0, 1080, 1080, 1920, 0]
     assert plan(zero, mut output) == 2
     assert output[0] == 99
+}
+
+test "scale batch matches a single fill plan" {
+    let output = Vec.filled<u32>(11, 99)
+    let batch: [u32] = [58, 1, 1920, 1080, 1080, 1920, 0]
+    assert plan_batch(batch, mut output) == 0
+    assert output[0] == 58 && output[1] == 1 && output[4] == 608 && output[10] == 1
 }

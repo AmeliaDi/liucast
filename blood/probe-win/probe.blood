@@ -51,6 +51,10 @@ pub fn dag_order(input: [u32], mut output: [u32]) -> i32 {
     if input.len() > 0 && input[0] == 53 { return liucast_detect.recommend(input, mut output) }
     if input.len() > 0 && input[0] == 54 { return liucast_adts.header(input, mut output) }
     if input.len() > 0 && input[0] == 55 { return liucast_rtmp.basic_header_len(input, mut output) }
+    if input.len() > 0 && input[0] == 56 { return liucast_nodes.resolve_batch(input, mut output) }
+    if input.len() > 0 && input[0] == 57 { return liucast_flv.tag_header_batch(input, mut output) }
+    if input.len() > 0 && input[0] == 58 { return liucast_scale.plan_batch(input, mut output) }
+    if input.len() > 0 && input[0] == 59 { return liucast_stream.reconnect_batch(input, mut output) }
     liucast_dag.order(input, mut output)
 }
 
