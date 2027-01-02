@@ -997,6 +997,31 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_delay_doubles_until_the_configured_cap() {
+        let policy = ReconnectPolicy {
+            max_attempts: 5,
+            initial_delay: Duration::from_millis(100),
+            max_delay: Duration::from_millis(350),
+        };
+        assert_eq!(policy.delay_for(0), Duration::from_millis(100));
+        assert_eq!(policy.delay_for(1), Duration::from_millis(200));
+        assert_eq!(policy.delay_for(2), Duration::from_millis(350));
+        assert_eq!(policy.delay_for(8), Duration::from_millis(350));
+        let frozen = ReconnectPolicy {
+            max_attempts: 1,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::from_secs(5),
+        };
+        assert_eq!(frozen.delay_for(3), Duration::ZERO);
+        let capped_start = ReconnectPolicy {
+            max_attempts: 2,
+            initial_delay: Duration::from_secs(9),
+            max_delay: Duration::from_secs(2),
+        };
+        assert_eq!(capped_start.delay_for(0), Duration::from_secs(2));
+    }
+
+    #[test]
     fn double_canvas_scaling_supports_landscape_and_portrait() {
         let source = RawVideoFrame {
             width: 1920,

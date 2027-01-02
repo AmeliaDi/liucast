@@ -277,6 +277,48 @@ mod tests {
     }
 
     #[test]
+    fn top_level_boxes_stops_on_truncated_or_undersized_headers() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&16_u32.to_be_bytes());
+        bytes.extend_from_slice(b"ftyp");
+        bytes.extend_from_slice(&[0; 8]);
+        bytes.extend_from_slice(&12_u32.to_be_bytes());
+        bytes.extend_from_slice(b"mdat");
+        bytes.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(
+            top_level_boxes(&bytes),
+            vec![(*b"ftyp", 16), (*b"mdat", 12)]
+        );
+
+        let mut truncated = bytes.clone();
+        truncated.extend_from_slice(&[0, 0, 0, 20]);
+        truncated.extend_from_slice(b"moof");
+        truncated.extend_from_slice(&[0; 4]);
+        assert_eq!(
+            top_level_boxes(&truncated),
+            vec![(*b"ftyp", 16), (*b"mdat", 12)]
+        );
+
+        let mut undersize = bytes.clone();
+        undersize.extend_from_slice(&4_u32.to_be_bytes());
+        undersize.extend_from_slice(b"free");
+        assert_eq!(
+            top_level_boxes(&undersize),
+            vec![(*b"ftyp", 16), (*b"mdat", 12)]
+        );
+
+        let mut open_ended = bytes.clone();
+        open_ended.extend_from_slice(&0_u32.to_be_bytes());
+        open_ended.extend_from_slice(b"mdat");
+        open_ended.extend_from_slice(&[9; 8]);
+        assert_eq!(
+            top_level_boxes(&open_ended),
+            vec![(*b"ftyp", 16), (*b"mdat", 12)]
+        );
+        assert!(top_level_boxes(&[0, 0, 0, 8, b'f', b'r']).is_empty());
+    }
+
+    #[test]
     fn track_spec_derives_media_timescales() {
         let video = CodecConfig::video(VideoParameters::new(
             VideoCodec::H264,
