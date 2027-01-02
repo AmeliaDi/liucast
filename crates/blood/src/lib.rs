@@ -1138,7 +1138,7 @@ mod tests {
             dag_adts_header(&[0xff, 0xf1, 0x4c, 0x80, 0x10, 0xff, 0xfc]).unwrap(),
             (7, 135)
         );
-        assert_eq!(dag_rtmp_basic_header_len(3).unwrap(), 1);
+        assert_eq!(dag_rtmp_basic_header_len(0).unwrap(), 1);
         assert_eq!(dag_rtmp_basic_header_len(64).unwrap(), 2);
         assert_eq!(dag_rtmp_basic_header_len(320).unwrap(), 3);
     }
