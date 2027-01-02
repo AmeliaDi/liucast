@@ -19,24 +19,44 @@ Fecha de corte: 2027-01-01. Estado: **Fase 0 terminada; Fases 1–3 parcialmente
   reutilizar la estética de las interfaces actuales: nada de pixel art,
   tipografía pixelada, scanlines ni retro. No cambia los filtros de vídeo.
 - **50 % en Blood: pendiente.** `xtask loc --require-half` no cumple:
-  2.426 de 77.031 líneas léxicas de producción (3,149 %).
+  2.426 de 77.040 líneas léxicas de producción (3,149 %).
 - Corte UI 1:1 + ABI Blood v5/v11/v12 (2027-01-01): Studio Lite presenta a
   resolución física, sin reescalado ni bilineal. Blood posee snap de grafo y
-  el catálogo de paleta. `probe-win` sigue sin `liucast_host_emit`. El motor
-  no se tocó. El árbol de este corte está sin commit a la espera de aprobación.
+  el catálogo de paleta. `probe-win` sigue sin `liucast_host_emit`.
 - Corte diagnóstico v13/v14 (2027-01-01): Blood clasifica el ciclo de
   periféricos, aplica mocks deterministas y posee el catálogo de presets.
   `liucast diagnose` sondea portal/PipeWire/DRM/ALSA/GPU/VA-API sin abrir
-  sesión de portal por defecto. Toolchain instalado: Blood 0.0.23
-  `#304e45c1`. El árbol sigue sin commit.
-- Alineación Blood 0.0.30 (2027-01-01): el host tenía 0.0.23 `#304e45c1`;
-  la última disponible e instalada es 0.0.30 `#b47e811c`. `workspace.blood`,
-  CI y la frontera ABI quedan en 0.0.30. Blood posee la política de módulos
-  v15 y de plataforma v16 (macOS `Pending`). `liucast diagnose` etiqueta
-  `target_os`, `target_arch` y `backend_state`. El árbol sigue sin commit.
-- En este corte: `cargo test --workspace`, `xtask verify` y `xtask matrix`
-  pasaron en los cuatro targets de compilación (`check` y Clippy; no runtime
-  cruzado). `blood check/test/lint` pasó en core, probe, probe-win y engine.
+  sesión de portal por defecto.
+- Alineación Blood 0.0.30 (2027-01-01): la última release oficial es
+  [v0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30)
+  (`c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`). Host, `workspace.blood`, CI,
+  builds y badge quedan en 0.0.30 `#b47e811c`, store `#0a10e4f8`, binario
+  SHA-256 `40aa10632fa7fbcbbbd40fef9c830db6f9e4e7b67546ec5d76a7f82db5a077d4`.
+  Blood posee la política de módulos v15 y de plataforma v16 (macOS
+  `Pending`). `liucast diagnose` etiqueta `target_os`, `target_arch` y
+  `backend_state`.
+- EMITIR en Linux arranca o adjunta el pipeline `record-live` y reenvía
+  H.264/AAC por RTMPS. La prueba local autenticada
+  `local_rtmps_emit_receives_encoded_h264_and_aac_from_the_live_pipeline`
+  recibió vídeo y audio en un ingest TLS 1.3 de loopback. TLS de producción
+  sigue fail-closed con raíces del sistema. Falta emisión a proveedores reales.
+- LUT, chroma y Effect se cablean desde la paleta a las rutas vivas.
+  Preview, grabación y emisión ejecutan esos nodos desde el grafo; las
+  pruebas `wired_lut_*` y `wired_effect_shader_*` lo comprueban con captura
+  sintética.
+- `xtask matrix` y `xtask package` compilan el runtime Blood real en Linux
+  x64/ARM64 y Windows x64/ARM64 cuando el toolchain y las librerías MSVC
+  están presentes. La ejecución cruzada ARM64/Windows sigue sin probar en
+  este host Linux x64 (no hay QEMU; Wine no sustituye Windows ARM64).
+- Límites externos vigentes: DRM/KMS exige master y bajo KWin Wayland
+  `GETFB2` falla; la alternativa es portal/PipeWire. Windows ARM64 se
+  compila y no se ejecuta aquí. macOS permanece `Pending` y no es prioridad;
+  la alternativa es Linux o Windows.
+- `CLAUDE.md` sigue ausente en el proyecto y en la carpeta padre.
+- En este corte: `cargo test --workspace` (app 115 passed, 1 ignored),
+  `xtask verify` y `xtask matrix` 4/4 pasaron. Matrix compiló staticlib
+  Blood Linux ARM64 y DLL Blood Windows x64/ARM64. `blood check/test/lint`
+  pasó en core, probe, probe-win y engine (61 tests, 0 lint).
 
 Las secciones numeradas conservan el historial, no el estado vigente.
 
@@ -89,7 +109,7 @@ Los dos últimos comandos validaron las seis exportaciones requeridas de las DLL
 | Release `probe` | Pasa: round-trip real Blood devuelve `tsacuil`; detecta dos GPU AMD |
 | Release `ui --headless --mock --duration-ms 2000` | Pasa: 41 eventos/snapshots; RSS inicio/pico/final: 49.428 kB |
 
-El modo headless/mock **no demuestra fluidez de la ventana nativa ni captura real**. `matrix` omite automáticamente la construcción Blood en los triples cruzados; las construcciones reales descritas arriba se hicieron por separado.
+El modo headless/mock **no demuestra fluidez de la ventana nativa ni captura real**. En este corte histórico `matrix` omitía Blood en los triples cruzados; el estado vigente compila el runtime Blood real en los cuatro targets.
 
 Bloqueos de Clippy:
 

@@ -116,8 +116,10 @@ Cambios por versión en [`CHANGELOG.md`](CHANGELOG.md).
   Ventanas ACK y PING se atienden durante las lecturas: el servidor TLS local
   espera ACK por cada 16 bytes de un mensaje incompleto antes de aceptar publish.
   Se prueban secuencias modulo 2^32, reset y rechazos de controles invalidos.
-  Esto no prueba captura/encoder/decodificacion, proveedores ni flujo sostenido.
-  EMITIR sigue bloqueado (PROGRESO, secciones 24 y 25).
+  EMITIR en Linux reenvía H.264/AAC del pipeline `record-live` por RTMPS.
+  La prueba local autenticada recibe vídeo y audio de captura/encoder
+  sintéticos. TLS de producción sigue fail-closed. Falta emisión a
+  proveedores reales.
 - **OAuth:** Authorization Code + PKCE S256, SHA-256 interno, `state`, receptor
   loopback y exchange/refresh por HTTP. Los tokens se guardan mediante
   `SecretStore` en el llavero del sistema.
@@ -321,7 +323,8 @@ propio. Solo destino, longitud y estado de guardado llegan a Blood: nunca el
 valor. Tab cambia destino y vacia el campo, Backspace edita, Enter guarda y
 Esc descarta antes del guardado. ASCII sin espacios/control, maximo 4096 bytes.
 GUARDAR reemplaza solo esa clave en `org.liucast.LiuCast`, en un worker fuera
-del hilo UI. No lee claves existentes ni valida permisos; EMITIR sigue bloqueado.
+del hilo UI. No lee claves existentes ni valida permisos. EMITIR usa esas
+claves para el puente RTMPS local; no se ha emitido a un proveedor real.
 Tras confirmar no se puede cancelar; error exige reintroducir y reintentar.
 OBTENER OAUTH y PEGAR quedan deshabilitados con sus razones. Sin claves reales
 ni llavero real en las pruebas. Detalles en la guia OAuth.
@@ -457,10 +460,10 @@ y `cargo clippy -- -D warnings` para:
 - `x86_64-pc-windows-msvc`
 - `aarch64-pc-windows-msvc`
 
-Las pruebas de runtime solo se ejecutan en el host. En compilación cruzada se
-omite la generación de Blood con el único flag `LIOCAST_BLOOD_SKIP_BUILD=1`; en
-Linux se usa un stub Rust explícito y en Windows solo se compila el cargador
-dinámico. Sin el flag, `cargo check -p liucast-blood --target *-windows-msvc`
+Las pruebas de runtime solo se ejecutan en el host. `xtask matrix` compila el
+runtime Blood real en Linux x64/ARM64 y Windows x64/ARM64. El stub o el
+cargador sin DLL solo aparecen si se pide `LIOCAST_BLOOD_SKIP_BUILD=1` o si
+faltan las librerías MSVC. `cargo check -p liucast-blood --target *-windows-msvc`
 compila la DLL real (`blood/probe-win`, export `liucast_blood_probe_pure`) usando
 las librerías MSVC del caché de cargo-xwin (`LIB`) y la copia junto al ejecutable
 en `target/<triple>/<profile>/liucast_blood_probe.dll`. Consulta

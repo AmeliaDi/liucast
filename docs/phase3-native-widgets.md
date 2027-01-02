@@ -93,7 +93,7 @@ Sin publicar el código, copiar `liucast.exe`, `liucast_blood_probe.dll` y [runt
 | Prueba | Resultado |
 |---|---|
 | `xtask verify`, `xtask matrix` | Pasaron; la matriz cubrió los cuatro targets con `check` y Clippy. |
-| `runtime-test` con Blood 0.0.23 | Pasó en Linux x64 nativo, Linux ARM64 bajo QEMU y Windows x64 bajo Wine. Windows ARM64 se enlazó con su DLL Blood, pero no se ejecutó. |
+| `runtime-test` (histórico, Blood 0.0.23) | Pasó en Linux x64 nativo, Linux ARM64 bajo QEMU y Windows x64 bajo Wine. Windows ARM64 se enlazó con su DLL Blood, pero no se ejecutó. El toolchain vigente es 0.0.30. |
 | Simulcast H.264/AAC-LC | Dos receptores RTMPS locales autenticados confirmaron el primer par de paquetes A/V antes de cualquier reconexión. Pasó también con VA-API y AAC por software; se comprobó el aislamiento ante el rechazo de un tercer destino. No se emitió a Twitch ni YouTube. |
 | Pérdida de encoder | El fallo inyectado activó el encoder VA-API de reserva. FFmpeg decodificó todo el MKV y `ffprobe` confirmó PTS estrictamente crecientes en sus 53 paquetes de vídeo. Sin fallo físico, el modo de observación llegó a `ready` y terminó con el error esperado, sin falso positivo. |
 

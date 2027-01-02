@@ -6,6 +6,9 @@ funcional separada. El **rediseño definitivo** queda pendiente: desde cero,
 sin pixel art, tipografía pixelada ni estética retro. Corte vigente: UI 1:1,
 ABI Blood v5/v11–v16, Blood al 3,149 %, toolchain 0.0.30 `#b47e811c`,
 `probe-win` sin `liucast_host_emit`. Sonda continua: `liucast diagnose`.
+EMITIR local RTMPS, nodos LUT/chroma/shader y runtime Blood cruzado quedan
+en el estado vigente de PROGRESO. DRM master, Windows ARM64 y macOS siguen
+como límites externos documentados.
 Los datos, rutas y mediciones de las secciones siguientes corresponden a
 fases históricas.
 
@@ -87,7 +90,7 @@ WASAPI como `Live` (compilados para x64/ARM64) y WGC como `Detected`.
 | Multistreaming | **Funcional:** dos salidas con lienzos/bitrates/FPS independientes, colas acotadas, descarte, workers, reconexión/backoff y métricas. Test de integración con 16:9 + 9:16 caído + MKV local usando `DropOldest` + resync por keyframe: backoff creciente, 16:9 y MKV reciben los 14 paquetes sin drops, 9:16 reconecta y entrega solo keyframe/resync; MKV válido de 14 bloques. |
 | Doble lienzo | **Funcional:** escalado/recorte/letterbox RGBA de 16:9 a 9:16 con preservación de PTS/DTS. |
 | RTMP | **Contrato TCP loopback probado:** handshake simple v3 completo, connect/createStream/publish confirmados, ID asignado, chunks/AMF0 y cabeceras/paquetes de fixture H.264/AAC, con timestamp AVC DTS. No valida captura/encoder/decodificacion ni ingesta de proveedor. Ver PROGRESO, seccion 22. |
-| RTMPS | **Live en Linux, contrato local probado:** `SystemTls` TLS 1.3 fail-closed en `RtmpClient::connect_tls` y `RtmpsSink`; handshake real sin credenciales contra `id.twitch.tv:443` y `oauth2.googleapis.com:443` PASS historico. `RtmpsSink` real ingiere cabeceras/paquetes H.264/AAC de fixture sobre TLS autenticado con CA aislada; rechazos de CA y publish probados. ACK/PING durante lecturas probados: el servidor espera ACK por cada 16 bytes de un mensaje incompleto antes de permitir publish. Helpers solo con cfg(test)/feature opt-in test-support, sin cambiar confianza productiva. Falta polling en publicacion, captura/encoder/decodificacion, proveedores y flujo sostenido; EMITIR sigue bloqueado. Ver PROGRESO 24/25. |
+| RTMPS | **Live en Linux, contrato local probado:** `SystemTls` TLS 1.3 fail-closed en `RtmpClient::connect_tls` y `RtmpsSink`; handshake real sin credenciales contra `id.twitch.tv:443` y `oauth2.googleapis.com:443` PASS historico. `RtmpsSink` real ingiere cabeceras/paquetes H.264/AAC de fixture sobre TLS autenticado con CA aislada; rechazos de CA y publish probados. ACK/PING durante lecturas probados: el servidor espera ACK por cada 16 bytes de un mensaje incompleto antes de permitir publish. Helpers solo con cfg(test)/feature opt-in test-support, sin cambiar confianza productiva. EMITIR en Linux reenvía H.264/AAC del pipeline `record-live`; la prueba local autenticada recibió A/V sintético. Falta emisión a proveedores reales. |
 | TLS mínimo | **Live en Linux y compilado en Windows x64/ARM64:** TLS 1.3, X25519, AES-128-GCM-SHA256, SHA-256/HMAC/HKDF, X.509 v3, raíces del sistema (`crypt32` `ROOT` en Windows; archivos Linux), SAN/hostname, fechas, BasicConstraints/pathlen, KeyUsage, EKU y firmas P-256/RSA-SHA256. Fallo cerrado sin texto plano. |
 | OAuth | **Live en Linux:** PKCE/state/loopback, `SystemOAuthClient` exchange/refresh sobre HTTPS verificado, `auth-token` guarda en llavero. No se ejecutó con credenciales reales. HTTP local limitado a loopback. |
 | `hw-probe` | **Funcional:** GPU por PCI, VRAM/PCIe, estados de backend, caché y recomendación. Un `OutputProfile` pasa a `Verified` solo tras un encode real de 3 frames con dimensiones/códec/bitrate/fps/keyframe del perfil y NAL SPS/PPS/IDR/P válidos; si falla queda `ProbeFailed`; si no hay backend live queda `Unverified`. En el host ambos perfiles quedaron `Verified`. |
@@ -145,9 +148,9 @@ limpio y que `sha256sum -c SHA256SUMS.txt` pase.
 
 `LIOCAST_BLOOD_SKIP_BUILD` es el único flag de omisión del build de Blood.
 Acepta `1`/`true`/`yes`/`on` para omitir y `0`/`false`/`no`/`off`/ausencia para
-compilar; otro valor falla el build script. `xtask matrix` lo activa en los
-tres objetivos no nativos; `xtask package` lo activa solo en los `.exe`.
-Linux usa stub Rust explícito cuando se omite; el paquete ARM64 se compila con
+compilar; otro valor falla el build script. `xtask matrix` y `xtask package`
+compilan el runtime Blood real en los cuatro targets soportados. Linux usa
+stub Rust explícito solo cuando se omite; el paquete ARM64 se compila con
 `aarch64-unknown-linux-musl` y enlaza la staticlib real de Blood.
 `cargo run -p xtask -- windows-dll [--target <triple>] [--release] [--no-build]`
 fuerza `LIOCAST_BLOOD_SKIP_BUILD=0`, construye la DLL y valida su cabecera PE
@@ -536,17 +539,18 @@ reproducibles de la sección 3.
    importaciones de host) y `crates/blood/build.rs` produce
    `liucast_blood_probe.dll` para x64/ARM64 si encuentra `LIB` o el caché de
    cargo-xwin, copiándola junto al `.exe`. Si faltan esas librerías, avisa y
-   activa `blood_skip_build` (no falla). El `.exe` de `xtask package` sigue
-   usando `LIOCAST_BLOOD_SKIP_BUILD=1` y no incluye DLL; `cargo xwin build
-   -p liucast-app` con `LIOCAST_BLOOD_SKIP_BUILD=0` sí la genera. El único flag
-   de omisión es `LIOCAST_BLOOD_SKIP_BUILD` y su valor se valida.
+   activa `blood_skip_build` (no falla). `xtask package` pide
+   `LIOCAST_BLOOD_SKIP_BUILD=0` en los `.exe` y incluye la DLL cuando el
+   toolchain y las librerías MSVC están presentes. El único flag de omisión
+   es `LIOCAST_BLOOD_SKIP_BUILD` y su valor se valida.
 8. **Empaquetado dependiente de toolchains de build.** `xtask package` usa
    `cargo-xwin` para PE Windows fuera de Windows y `rust-lld` para musl ARM64;
    no genera `.deb` con compresor deflate (gzip stored es válido y determinista).
-   Los `.exe` empaquetados fijan `blood_skip: true`, por lo que la DLL de Blood
-   no viaja dentro del paquete (se genera aparte con `cargo xwin build`). El
-   workflow instala Blood y `cargo-xwin`, así que un entorno sin red/toolchain
-   debe aportar binarios mediante `LIOCAST_PACKAGE_*` o ejecutar en Windows.
+   Los `.exe` empaquetados piden el runtime Blood real. Si faltan `LIB` o el
+   caché de cargo-xwin, el build avisa y el ejecutable informa Blood no
+   disponible. El workflow instala Blood y `cargo-xwin`, así que un entorno
+   sin red/toolchain debe aportar binarios mediante `LIOCAST_PACKAGE_*` o
+   ejecutar en Windows.
 9. **TikTok requiere aprobación.** El conector no presupone acceso público;
    exige URL/clave de ingest y acciones de confirmación. Los demás conectores
    validan offline y no realizan llamadas de red.

@@ -304,12 +304,11 @@ grabada en tiempo de compilación.
 `LIOCAST_BLOOD_SKIP_BUILD=1` es el único flag de omisión del build de Blood.
 Acepta `1`/`true`/`yes`/`on` (y `0`/`false`/`no`/`off` o ausencia para compilar
 normalmente); cualquier otro valor falla el build script en lugar de omitirse
-por accidente. `xtask matrix` lo activa automáticamente solo cuando el objetivo
-no coincide con el host, y `xtask package` lo usa explícitamente para los dos
-ejecutables Windows. En Linux el flag compila el stub Rust explícito y el
-runtime informa `Blood unavailable`; nunca se presenta el stub como runtime
-real. `xtask windows-dll` fuerza `LIOCAST_BLOOD_SKIP_BUILD=0` y valida la DLL
-resultante.
+por accidente. `xtask matrix` y `xtask package` compilan el runtime Blood real
+en Linux x64/ARM64 y Windows x64/ARM64. En Linux el flag compila el stub Rust
+explícito y el runtime informa `Blood unavailable`; nunca se presenta el stub
+como runtime real. `xtask windows-dll` fuerza `LIOCAST_BLOOD_SKIP_BUILD=0` y
+valida la DLL resultante.
 
 ### Paso de enlace en host Windows nativo
 
