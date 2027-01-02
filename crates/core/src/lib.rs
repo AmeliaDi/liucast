@@ -365,6 +365,9 @@ pub use model::{
 };
 
 #[cfg(test)]
+extern crate std;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use alloc::format;
@@ -474,5 +477,21 @@ mod tests {
         let disjoint = Rect::new(0.0, 0.0, 10.0, 10.0)
             .intersection(Rect::new(20.0, 20.0, 5.0, 5.0));
         assert_eq!(disjoint, None);
+        let start = std::time::Instant::now();
+        let mut hits = 0u32;
+        for _ in 0..200_000 {
+            let rect = std::hint::black_box(Rect::new(3.0, 4.0, 200.0, 100.0));
+            let snapped = rect.snap(std::hint::black_box(canvas), std::hint::black_box(5.0));
+            if snapped.x == 0.0 && snapped.y == 0.0 {
+                hits += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(hits, 200_000);
+        std::eprintln!(
+            "rust Rect::snap 200000 calls in {:?} ({:.1} ns/op)",
+            elapsed,
+            elapsed.as_nanos() as f64 / 200_000.0
+        );
     }
 }
