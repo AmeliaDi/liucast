@@ -324,9 +324,13 @@ impl<'a> Parser<'a> {
         }
         let token = core::str::from_utf8(&self.bytes[start..self.position])
             .map_err(|_| EncodingError::InvalidNumber)?;
-        token
+        let number = token
             .parse::<f64>()
-            .map_err(|_| EncodingError::InvalidNumber)
+            .map_err(|_| EncodingError::InvalidNumber)?;
+        if !number.is_finite() {
+            return Err(EncodingError::InvalidNumber);
+        }
+        Ok(number)
     }
 
     fn expect_keyword(&mut self, keyword: &[u8]) -> Result<(), EncodingError> {
@@ -389,6 +393,15 @@ mod tests {
         assert!(parse_json("{\"a\":\"\\uD800\"}").is_err());
         assert!(parse_json("[1,]").is_err());
         assert!(parse_json("true false").is_err());
+    }
+
+    #[test]
+    fn parse_json_rejects_non_finite_overflow() {
+        let parsed = parse_json("1e999");
+        assert!(
+            parsed.is_err(),
+            "JSON numbers that overflow f64 must be rejected, got {parsed:?}"
+        );
     }
 
     #[test]
