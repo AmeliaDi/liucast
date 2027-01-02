@@ -1,0 +1,64 @@
+namespace liucast_detect
+
+// GPU index selection from already-probed flags. Sysfs stays in Rust.
+// Per GPU: integrated 0 unknown / 1 no / 2 yes, then backend_count.
+// Requested ABI v48.
+
+// v48: [48, n, integrated, backends, ...] -> [48, composition, encoder]
+// Index 0xffffffff means none.
+pub fn recommend(input: [u32], mut output: [u32]) -> i32 {
+    if input.len() < 2 || output.len() != 3 || input[0] != 48 { return 2 }
+    let count = input[1]
+    if count > 64 || input.len() != (2 + count * 2).to_u64() { return 2 }
+    for i in 0..count {
+        if input[2 + i * 2] > 2 { return 2 }
+    }
+    let none: u32 = 0xffffffff
+    let composition = none
+    let encoder = none
+    if count > 0 {
+        composition = 0
+        encoder = 0
+        for i in 0..count {
+            if input[2 + i * 2] == 2 {
+                composition = i
+                break
+            }
+        }
+        let picked = for i in 0..count {
+            if input[2 + i * 2] == 1 && input[3 + i * 2] != 0 {
+                encoder = i
+                break true
+            }
+        } else {
+            false
+        }
+        if !picked {
+            for i in 0..count {
+                if input[3 + i * 2] != 0 {
+                    encoder = i
+                    break
+                }
+            }
+        }
+    }
+    output[0] = 48
+    output[1] = composition
+    output[2] = encoder
+    0
+}
+
+test "prefers integrated composition and discrete encoder" {
+    let output = Vec.filled<u32>(3, 99)
+    // GPU0 discrete+backend, GPU1 integrated no backend
+    let input: [u32] = [48, 2, 1, 1, 2, 0]
+    assert recommend(input, mut output) == 0
+    assert output[1] == 1 && output[2] == 0
+}
+
+test "empty inventory reports no GPU" {
+    let output = Vec.filled<u32>(3, 0)
+    let input: [u32] = [48, 0]
+    assert recommend(input, mut output) == 0
+    assert output[1] == 0xffffffff && output[2] == 0xffffffff
+}

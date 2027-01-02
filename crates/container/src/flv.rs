@@ -177,6 +177,7 @@ mod tests {
             FrameRate::fps(30),
         ))
         .unwrap();
+        let avc_private_len = video.codec_private.len();
         let audio = CodecConfig::audio(AudioParameters::new(AudioCodec::AacLc, 48_000, 2)).unwrap();
         let mut muxer = FlvMuxer::new(
             Vec::new(),
@@ -207,6 +208,27 @@ mod tests {
         muxer.write_packet(&audio_packet).unwrap();
         let bytes = muxer.finish().unwrap();
         assert_eq!(&bytes[..3], b"FLV");
+        assert_eq!(
+            &bytes[..13],
+            &[b'F', b'L', b'V', 1, 0x05, 0, 0, 0, 9, 0, 0, 0, 0]
+        );
+        let avc_body = 5 + avc_private_len;
+        assert_eq!(
+            &bytes[13..24],
+            &[
+                9,
+                (avc_body >> 16) as u8,
+                (avc_body >> 8) as u8,
+                avc_body as u8,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]
+        );
         assert!(bytes.windows(3).any(|window| window == [0x17, 0, 0]));
         assert!(bytes.windows(2).any(|window| window == [0xaf, 0]));
         assert!(bytes.windows(2).any(|window| window == [0xaf, 1]));
