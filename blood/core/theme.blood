@@ -2,6 +2,10 @@ namespace liucast_theme
 
 // Studio theme and chrome metrics. Rust rasterizes; Blood owns the palette,
 // type scale and hit sizes so the presentation rules stay in the domain.
+//
+// ABI v11 stays frozen: crates/blood rejects any other reply. The casual
+// rebuild tokens live in liucast_tokens and in the design_* helpers below.
+// Coordinator must bump studio_theme() before palette() can emit those colors.
 
 pub fn background() -> u32 { 0x121418 }
 pub fn panel() -> u32 { 0x1b1e24 }
@@ -26,6 +30,24 @@ pub fn row_h(compact: u32) -> u32 { if compact != 0 { 19 } else { 24 } }
 pub fn node_w() -> u32 { 104 }
 pub fn node_h() -> u32 { 34 }
 pub fn port_hit() -> u32 { 7 }
+
+// Casual rebuild metrics. Screens should use these once the ABI freeze lifts.
+pub fn design_title_px() -> u32 { liucast_tokens.type_px(1) }
+pub fn design_body_px() -> u32 { liucast_tokens.type_px(2) }
+pub fn design_toolbar_h() -> u32 { liucast_tokens.metric(11) }
+pub fn design_status_h() -> u32 { liucast_tokens.metric(12) }
+pub fn design_button_h() -> u32 { liucast_tokens.metric(0) }
+pub fn design_row_h() -> u32 { liucast_tokens.metric(8) }
+pub fn design_node_w() -> u32 { liucast_tokens.metric(16) }
+pub fn design_node_h() -> u32 { liucast_tokens.metric(15) }
+pub fn design_port_hit() -> u32 { liucast_tokens.metric(18) }
+
+pub fn design_color(dark: u32, token: u32) -> u32 { liucast_tokens.color(dark, token) }
+pub fn design_hover(fill: u32, ink: u32) -> u32 { liucast_tokens.hover_fill(fill, ink) }
+pub fn design_active(fill: u32, ink: u32) -> u32 { liucast_tokens.active_fill(fill, ink) }
+pub fn design_state_fill(dark: u32, fill: u32, state: u32) -> u32 {
+    liucast_tokens.state_fill(dark, fill, state)
+}
 
 // v11: request [11], reply [11, bg, panel, card, grid, text, muted, accent,
 // preview, program, video, audio, widget, control, title, toolbar, status]
@@ -60,4 +82,13 @@ test "studio palette keeps version and professional contrast" {
     assert output[14] == 13 && output[15] == 38 && output[16] == 24
     let bad: [u32] = [10]
     assert palette(bad, mut output) == 2
+}
+
+test "casual design helpers read the rebuild tokens" {
+    assert design_color(0, 0) == 0xF4EFE6
+    assert design_color(1, 8) == 0x6B8CFF
+    assert design_button_h() == 36 && design_toolbar_h() == 48
+    assert design_title_px() == 16 && design_row_h() == 40
+    assert design_hover(0xFFFFFF, 0x1C1915) == liucast_tokens.hover_fill(0xFFFFFF, 0x1C1915)
+    assert design_state_fill(0, 0xFFFFFF, 4) == 0xE7DFD2
 }

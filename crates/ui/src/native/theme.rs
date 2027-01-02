@@ -1,9 +1,12 @@
-//! Studio Lite theme tokens and registry.
+//! Casual studio theme tokens and registry.
 //!
 //! Colors, radii and spacing live here so the renderer never hardcodes a
-//! palette. Built-in themes are organic and matte. User themes load from
-//! `~/.config/liucast/themes/*.lct` as canonical JSON parsed by the workspace
-//! encoder. Missing or invalid fields fall back to Obsidian Studio.
+//! palette. Built-in themes map onto the section 3 design tokens. User themes
+//! load from `~/.config/liucast/themes/*.lct` as JSON or CSS-like `key: value`
+//! parsed here. Missing or invalid fields fall back to Casual Light.
+//!
+//! `tokens.rs` and `components.rs` are compiled from this module until the
+//! coordinator adds `mod tokens` / `mod components` in `native/mod.rs`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +18,13 @@ use std::cell::RefCell;
 use std::sync::Mutex;
 
 use liucast_encoding::{parse_json, to_json, JsonValue};
+
+#[path = "tokens.rs"]
+pub(crate) mod tokens;
+#[path = "components.rs"]
+pub(crate) mod components;
+
+use tokens::{hex, parse_hex, DesignTokens, Metrics};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ThemeTokens {
@@ -45,129 +55,100 @@ pub(crate) struct ThemeTokens {
     pub radius_control: i32,
     pub space: i32,
     pub stroke: i32,
+    pub design: DesignTokens,
 }
 
 impl ThemeTokens {
-    pub(crate) fn obsidian() -> Self {
+    fn from_design(id: &str, name: &str, design: DesignTokens) -> Self {
+        let metrics = Metrics::SPEC;
         Self {
-            id: "obsidian-studio".into(),
-            name: "Obsidian Studio".into(),
-            background: 0x0014_1619,
-            panel: 0x001c_1f24,
-            card: 0x0026_2a31,
-            hover: 0x002e_333c,
-            border: 0x0032_3741,
-            text: 0x00e6_e8ec,
-            muted: 0x009a_a0aa,
-            preview: 0x003b_82f6,
-            program: 0x00ef_4444,
-            audio_ok: 0x0022_c55e,
-            warning: 0x00c4_8a3a,
-            cat_input: 0x005b_7c99,
-            cat_effect: 0x006d_6578,
-            cat_color: 0x00a8_8a52,
-            cat_audio: 0x006b_8f71,
-            cat_output: 0x00a3_4d52,
-            port_video: 0x007a_a2c7,
-            port_audio: 0x007d_ba86,
-            port_widget: 0x008d_8496,
-            port_control: 0x009a_a0aa,
-            radius_panel: 8,
-            radius_node: 7,
-            radius_control: 5,
-            space: 8,
-            stroke: 1,
+            id: id.into(),
+            name: name.into(),
+            background: design.bg,
+            panel: design.bg_raised,
+            card: design.card,
+            hover: design.hover_of(design.card),
+            border: design.line,
+            text: design.ink,
+            muted: design.ink_muted,
+            preview: design.preview,
+            program: design.program,
+            audio_ok: design.ok,
+            warning: design.warn,
+            cat_input: design.cat_source,
+            cat_effect: design.cat_filter,
+            cat_color: design.cat_source,
+            cat_audio: design.cat_filter,
+            cat_output: design.cat_output,
+            port_video: design.preview,
+            port_audio: design.ok,
+            port_widget: design.cat_widget,
+            port_control: design.accent,
+            radius_panel: metrics.radius_panel,
+            radius_node: metrics.radius_card,
+            radius_control: metrics.radius_control,
+            space: tokens::SPACE[2],
+            stroke: metrics.border_panel,
+            design,
         }
+    }
+
+    fn sync_compat(&mut self) {
+        self.background = self.design.bg;
+        self.panel = self.design.bg_raised;
+        self.card = self.design.card;
+        self.hover = self.design.hover_of(self.design.card);
+        self.border = self.design.line;
+        self.text = self.design.ink;
+        self.muted = self.design.ink_muted;
+        self.preview = self.design.preview;
+        self.program = self.design.program;
+        self.audio_ok = self.design.ok;
+        self.warning = self.design.warn;
+        self.cat_input = self.design.cat_source;
+        self.cat_effect = self.design.cat_filter;
+        self.cat_color = self.design.cat_source;
+        self.cat_audio = self.design.cat_filter;
+        self.cat_output = self.design.cat_output;
+        self.port_video = self.design.preview;
+        self.port_audio = self.design.ok;
+        self.port_widget = self.design.cat_widget;
+        self.port_control = self.design.accent;
+    }
+
+    pub(crate) fn casual_light() -> Self {
+        Self::from_design("casual-light", "Casual Light", DesignTokens::light())
+    }
+
+    pub(crate) fn casual_dark() -> Self {
+        Self::from_design("casual-dark", "Casual Dark", DesignTokens::dark())
+    }
+
+    pub(crate) fn obsidian() -> Self {
+        Self::from_design("obsidian-studio", "Obsidian Studio", DesignTokens::dark())
     }
 
     fn warm_graphite() -> Self {
-        let mut theme = Self::obsidian();
-        theme.id = "warm-graphite".into();
-        theme.name = "Warm Graphite".into();
-        theme.background = 0x0018_1614;
-        theme.panel = 0x0022_1e1b;
-        theme.card = 0x002c_2824;
-        theme.hover = 0x0036_312c;
-        theme.border = 0x003d_3832;
-        theme.text = 0x00e8_e2d8;
-        theme.muted = 0x00a3_9a8e;
-        theme.preview = 0x00b0_8450;
-        theme.program = 0x00b5_5a48;
-        theme.audio_ok = 0x007a_9a62;
-        theme.warning = 0x00c0_8a48;
-        theme.cat_input = 0x008a_7460;
-        theme.cat_effect = 0x0078_6a5c;
-        theme.cat_color = 0x00b0_8a52;
-        theme.cat_audio = 0x007d_8a62;
-        theme.cat_output = 0x00a0_5c4c;
-        theme.port_video = 0x00b0_9470;
-        theme.port_audio = 0x008a_a06e;
-        theme.port_widget = 0x0090_8070;
-        theme.port_control = 0x00a3_9a8e;
-        theme
+        let mut design = DesignTokens::dark();
+        // Same token set, sunken window so the Lite variant stays distinct.
+        design.bg = design.bg_sunken;
+        Self::from_design("warm-graphite", "Warm Graphite", design)
     }
 
     fn mineral_sage() -> Self {
-        let mut theme = Self::obsidian();
-        theme.id = "mineral-sage".into();
-        theme.name = "Mineral Sage".into();
-        theme.background = 0x0013_1715;
-        theme.panel = 0x001b_211e;
-        theme.card = 0x0024_2b27;
-        theme.hover = 0x002c_3530;
-        theme.border = 0x0033_3d38;
-        theme.text = 0x00e2_e8e3;
-        theme.muted = 0x0094_a099;
-        theme.preview = 0x005d_8f86;
-        theme.program = 0x00b0_5a52;
-        theme.audio_ok = 0x006a_9a72;
-        theme.warning = 0x00b8_8a4a;
-        theme.cat_input = 0x005f_7d74;
-        theme.cat_effect = 0x0064_726c;
-        theme.cat_color = 0x0098_8a58;
-        theme.cat_audio = 0x006a_8f72;
-        theme.cat_output = 0x0094_5852;
-        theme.port_video = 0x0074_a094;
-        theme.port_audio = 0x0078_b080;
-        theme.port_widget = 0x007e_8a84;
-        theme.port_control = 0x0094_a099;
-        theme
+        let mut design = DesignTokens::dark();
+        design.bg_raised = design.card;
+        Self::from_design("mineral-sage", "Mineral Sage", design)
     }
 
     fn alabaster_light() -> Self {
-        Self {
-            id: "alabaster-light".into(),
-            name: "Alabaster Light".into(),
-            background: 0x00e4_e1da,
-            panel: 0x00d8_d4cc,
-            card: 0x00ee_ebe4,
-            hover: 0x00cf_cbc2,
-            border: 0x00b7_b2a8,
-            text: 0x001c_1f24,
-            muted: 0x005c_616a,
-            preview: 0x002f_6fad,
-            program: 0x00b4_2318,
-            audio_ok: 0x002f_7d4a,
-            warning: 0x00a1_5c12,
-            cat_input: 0x004d_6d86,
-            cat_effect: 0x0064_5e6c,
-            cat_color: 0x008c_7340,
-            cat_audio: 0x004f_7a58,
-            cat_output: 0x008c_4548,
-            port_video: 0x003d_6f96,
-            port_audio: 0x003f_7d52,
-            port_widget: 0x0064_5e6c,
-            port_control: 0x005c_616a,
-            radius_panel: 8,
-            radius_node: 7,
-            radius_control: 5,
-            space: 8,
-            stroke: 1,
-        }
+        Self::from_design("alabaster-light", "Alabaster Light", DesignTokens::light())
     }
 
-    pub(crate) fn builtins() -> [Self; 4] {
+    pub(crate) fn builtins() -> [Self; 6] {
         [
+            Self::casual_light(),
+            Self::casual_dark(),
             Self::obsidian(),
             Self::warm_graphite(),
             Self::mineral_sage(),
@@ -175,26 +156,59 @@ impl ThemeTokens {
         ]
     }
 
+    fn fallback() -> Self {
+        Self::casual_light()
+    }
+
     fn to_json(&self) -> JsonValue {
+        let d = &self.design;
         JsonValue::Object(vec![
             ("id".into(), JsonValue::String(self.id.clone())),
             ("name".into(), JsonValue::String(self.name.clone())),
+            ("bg".into(), JsonValue::String(hex(d.bg))),
+            ("bg_raised".into(), JsonValue::String(hex(d.bg_raised))),
+            ("bg_sunken".into(), JsonValue::String(hex(d.bg_sunken))),
+            ("card".into(), JsonValue::String(hex(d.card))),
+            ("ink".into(), JsonValue::String(hex(d.ink))),
+            ("ink_muted".into(), JsonValue::String(hex(d.ink_muted))),
+            ("line".into(), JsonValue::String(hex(d.line))),
+            ("line_soft".into(), JsonValue::String(hex(d.line_soft))),
+            ("accent".into(), JsonValue::String(hex(d.accent))),
+            ("accent_ink".into(), JsonValue::String(hex(d.accent_ink))),
+            ("preview".into(), JsonValue::String(hex(d.preview))),
+            ("program".into(), JsonValue::String(hex(d.program))),
+            ("record".into(), JsonValue::String(hex(d.record))),
+            ("ok".into(), JsonValue::String(hex(d.ok))),
+            ("warn".into(), JsonValue::String(hex(d.warn))),
+            ("danger".into(), JsonValue::String(hex(d.danger))),
+            ("cat_source".into(), JsonValue::String(hex(d.cat_source))),
+            ("cat_filter".into(), JsonValue::String(hex(d.cat_filter))),
+            ("cat_widget".into(), JsonValue::String(hex(d.cat_widget))),
+            ("cat_output".into(), JsonValue::String(hex(d.cat_output))),
+            ("video_bg".into(), JsonValue::String(hex(d.video_bg))),
+            (
+                "disabled_fill".into(),
+                JsonValue::String(hex(d.disabled_fill)),
+            ),
+            ("disabled_ink".into(), JsonValue::String(hex(d.disabled_ink))),
+            ("overlay".into(), JsonValue::String(hex(d.overlay))),
+            (
+                "overlay_alpha".into(),
+                JsonValue::Number(f64::from(d.overlay_alpha)),
+            ),
+            ("dark".into(), JsonValue::Bool(d.dark)),
             ("background".into(), JsonValue::String(hex(self.background))),
             ("panel".into(), JsonValue::String(hex(self.panel))),
-            ("card".into(), JsonValue::String(hex(self.card))),
             ("hover".into(), JsonValue::String(hex(self.hover))),
             ("border".into(), JsonValue::String(hex(self.border))),
             ("text".into(), JsonValue::String(hex(self.text))),
             ("muted".into(), JsonValue::String(hex(self.muted))),
-            ("preview".into(), JsonValue::String(hex(self.preview))),
-            ("program".into(), JsonValue::String(hex(self.program))),
             ("audio_ok".into(), JsonValue::String(hex(self.audio_ok))),
             ("warning".into(), JsonValue::String(hex(self.warning))),
             ("cat_input".into(), JsonValue::String(hex(self.cat_input))),
             ("cat_effect".into(), JsonValue::String(hex(self.cat_effect))),
             ("cat_color".into(), JsonValue::String(hex(self.cat_color))),
             ("cat_audio".into(), JsonValue::String(hex(self.cat_audio))),
-            ("cat_output".into(), JsonValue::String(hex(self.cat_output))),
             ("port_video".into(), JsonValue::String(hex(self.port_video))),
             ("port_audio".into(), JsonValue::String(hex(self.port_audio))),
             (
@@ -230,6 +244,7 @@ struct Registry {
     menu_open: bool,
     scanned: Option<SystemTime>,
     loaded: bool,
+    draft: Option<DesignTokens>,
 }
 
 impl Default for Registry {
@@ -241,6 +256,7 @@ impl Default for Registry {
             menu_open: false,
             scanned: None,
             loaded: false,
+            draft: None,
         }
     }
 }
@@ -253,6 +269,7 @@ static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     menu_open: false,
     scanned: None,
     loaded: false,
+    draft: None,
 });
 
 #[cfg(test)]
@@ -265,6 +282,7 @@ thread_local! {
             menu_open: false,
             scanned: None,
             loaded: false,
+            draft: None,
         })
     };
 }
@@ -312,8 +330,16 @@ pub(crate) fn active() -> ThemeTokens {
             .themes
             .get(registry.active)
             .cloned()
-            .unwrap_or_else(ThemeTokens::obsidian)
+            .unwrap_or_else(ThemeTokens::casual_light)
     })
+}
+
+#[allow(dead_code)]
+pub(crate) fn design() -> DesignTokens {
+    if let Some(draft) = editor_draft() {
+        return draft;
+    }
+    active().design
 }
 
 pub(crate) fn catalog() -> Vec<(String, String)> {
@@ -355,17 +381,19 @@ pub(crate) fn select_index(index: usize) {
         if index < registry.themes.len() {
             registry.active = index;
             registry.menu_open = false;
+            registry.draft = None;
             persist_selection(registry);
         }
     });
 }
 
-#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn select_id(id: &str) -> bool {
     with_registry(|registry| {
         ensure(registry);
         if let Some(index) = registry.themes.iter().position(|theme| theme.id == id) {
             registry.active = index;
+            registry.draft = None;
             persist_selection(registry);
             true
         } else {
@@ -374,7 +402,14 @@ pub(crate) fn select_id(id: &str) -> bool {
     })
 }
 
+#[allow(dead_code)]
+pub(crate) fn toggle_casual() {
+    let dark = design().dark;
+    let _ = select_id(if dark { "casual-light" } else { "casual-dark" });
+}
+
 pub(crate) fn save_active() -> Result<PathBuf, String> {
+    apply_draft();
     let theme = active();
     let dir = themes_dir().ok_or_else(|| "no hay directorio de temas".to_string())?;
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
@@ -383,6 +418,80 @@ pub(crate) fn save_active() -> Result<PathBuf, String> {
     fs::write(&path, json).map_err(|error| error.to_string())?;
     with_registry(|registry| registry.scanned = None);
     Ok(path)
+}
+
+#[allow(dead_code)]
+pub(crate) fn editor_tokens() -> &'static [&'static str] {
+    DesignTokens::EDITABLE
+}
+
+#[allow(dead_code)]
+pub(crate) fn editor_draft() -> Option<DesignTokens> {
+    with_registry(|registry| registry.draft.clone())
+}
+
+#[allow(dead_code)]
+pub(crate) fn editor_begin() {
+    with_registry(|registry| {
+        ensure(registry);
+        if registry.draft.is_none() {
+            registry.draft = registry
+                .themes
+                .get(registry.active)
+                .map(|theme| theme.design.clone());
+        }
+    });
+}
+
+#[allow(dead_code)]
+pub(crate) fn editor_get(name: &str) -> Option<u32> {
+    design().color_named(name)
+}
+
+#[allow(dead_code)]
+pub(crate) fn editor_set(name: &str, color: u32) -> Result<(), String> {
+    with_registry(|registry| {
+        ensure(registry);
+        if registry.draft.is_none() {
+            registry.draft = registry
+                .themes
+                .get(registry.active)
+                .map(|theme| theme.design.clone());
+        }
+        let Some(draft) = registry.draft.as_mut() else {
+            return Err("no hay tema activo".into());
+        };
+        if draft.set_named(name, color) {
+            Ok(())
+        } else {
+            Err(format!("token desconocido: {name}"))
+        }
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn editor_set_hex(name: &str, value: &str) -> Result<(), String> {
+    let color = parse_hex(value).ok_or_else(|| format!("color invalido: {value}"))?;
+    editor_set(name, color)
+}
+
+#[allow(dead_code)]
+pub(crate) fn apply_draft() {
+    with_registry(|registry| {
+        ensure(registry);
+        let Some(draft) = registry.draft.take() else {
+            return;
+        };
+        if let Some(theme) = registry.themes.get_mut(registry.active) {
+            theme.design = draft;
+            theme.sync_compat();
+        }
+    });
+}
+
+#[allow(dead_code)]
+pub(crate) fn editor_cancel() {
+    with_registry(|registry| registry.draft = None);
 }
 
 #[cfg(test)]
@@ -441,11 +550,20 @@ fn reload_locked(registry: &mut Registry) {
 
 fn load_user_theme(path: &Path) -> Result<(ThemeTokens, Option<String>), String> {
     let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let value = parse_json(&text).map_err(|error| error.to_string())?;
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') {
+        load_json_theme(path, &text)
+    } else {
+        load_css_theme(path, &text)
+    }
+}
+
+fn load_json_theme(path: &Path, text: &str) -> Result<(ThemeTokens, Option<String>), String> {
+    let value = parse_json(text).map_err(|error| error.to_string())?;
     let JsonValue::Object(_) = value else {
         return Err("el tema debe ser un objeto JSON".into());
     };
-    let mut theme = ThemeTokens::obsidian();
+    let mut theme = ThemeTokens::fallback();
     let mut notes = Vec::new();
     theme.id = string_field(&value, "id").unwrap_or_else(|| {
         path.file_stem()
@@ -454,34 +572,15 @@ fn load_user_theme(path: &Path) -> Result<(ThemeTokens, Option<String>), String>
             .to_string()
     });
     theme.name = string_field(&value, "name").unwrap_or_else(|| theme.id.clone());
-    theme.background = color_field(&value, "background", theme.background, &mut notes);
-    theme.panel = color_field(&value, "panel", theme.panel, &mut notes);
-    theme.card = color_field(&value, "card", theme.card, &mut notes);
-    theme.hover = color_field(&value, "hover", theme.hover, &mut notes);
-    theme.border = color_field(&value, "border", theme.border, &mut notes);
-    theme.text = color_field(&value, "text", theme.text, &mut notes);
-    theme.muted = color_field(&value, "muted", theme.muted, &mut notes);
-    theme.preview = color_field(&value, "preview", theme.preview, &mut notes);
-    theme.program = color_field(&value, "program", theme.program, &mut notes);
-    theme.audio_ok = color_field(&value, "audio_ok", theme.audio_ok, &mut notes);
-    theme.warning = color_field(&value, "warning", theme.warning, &mut notes);
-    theme.cat_input = color_field(&value, "cat_input", theme.cat_input, &mut notes);
-    theme.cat_effect = color_field(&value, "cat_effect", theme.cat_effect, &mut notes);
-    theme.cat_color = color_field(&value, "cat_color", theme.cat_color, &mut notes);
-    theme.cat_audio = color_field(&value, "cat_audio", theme.cat_audio, &mut notes);
-    theme.cat_output = color_field(&value, "cat_output", theme.cat_output, &mut notes);
-    theme.port_video = color_field(&value, "port_video", theme.port_video, &mut notes);
-    theme.port_audio = color_field(&value, "port_audio", theme.port_audio, &mut notes);
-    theme.port_widget = color_field(&value, "port_widget", theme.port_widget, &mut notes);
-    theme.port_control = color_field(&value, "port_control", theme.port_control, &mut notes);
-    theme.radius_panel = int_field(
-        &value,
-        "radius_panel",
-        theme.radius_panel,
-        6,
-        10,
-        &mut notes,
-    );
+    if let Some(JsonValue::Bool(dark)) = value.get("dark") {
+        theme.design = if *dark {
+            DesignTokens::dark()
+        } else {
+            DesignTokens::light()
+        };
+    }
+    apply_json_colors(&value, &mut theme, &mut notes);
+    theme.radius_panel = int_field(&value, "radius_panel", theme.radius_panel, 6, 10, &mut notes);
     theme.radius_node = int_field(&value, "radius_node", theme.radius_node, 6, 10, &mut notes);
     theme.radius_control = int_field(
         &value,
@@ -493,6 +592,7 @@ fn load_user_theme(path: &Path) -> Result<(ThemeTokens, Option<String>), String>
     );
     theme.space = int_field(&value, "space", theme.space, 4, 16, &mut notes);
     theme.stroke = int_field(&value, "stroke", theme.stroke, 1, 2, &mut notes);
+    theme.sync_compat();
     let note = if notes.is_empty() {
         None
     } else {
@@ -501,22 +601,124 @@ fn load_user_theme(path: &Path) -> Result<(ThemeTokens, Option<String>), String>
     Ok((theme, note))
 }
 
-fn color_field(value: &JsonValue, key: &str, fallback: u32, notes: &mut Vec<String>) -> u32 {
-    match value.get(key) {
-        None => {
-            notes.push(format!("{key} ausente"));
-            fallback
+fn apply_json_colors(value: &JsonValue, theme: &mut ThemeTokens, notes: &mut Vec<String>) {
+    for name in DesignTokens::EDITABLE {
+        if let Some(color) = optional_color(value, name, notes) {
+            theme.design.set_named(name, color);
         }
-        Some(JsonValue::String(text)) => parse_color(text).unwrap_or_else(|| {
+    }
+    // Lite aliases so older .lct files still paint.
+    let aliases = [
+        ("background", "bg"),
+        ("panel", "bg_raised"),
+        ("text", "ink"),
+        ("muted", "ink_muted"),
+        ("border", "line"),
+        ("audio_ok", "ok"),
+        ("warning", "warn"),
+        ("cat_input", "cat_source"),
+        ("cat_effect", "cat_filter"),
+        ("cat_color", "cat_source"),
+        ("cat_audio", "cat_filter"),
+    ];
+    for (alias, target) in aliases {
+        if value.get(target).is_none() {
+            if let Some(color) = optional_color(value, alias, notes) {
+                theme.design.set_named(target, color);
+            }
+        }
+    }
+    if let Some(color) = optional_color(value, "hover", notes) {
+        theme.hover = color;
+    }
+    if let Some(JsonValue::Number(alpha)) = value.get("overlay_alpha") {
+        if *alpha >= 0.0 && *alpha <= 255.0 {
+            theme.design.overlay_alpha = alpha.round() as u8;
+        } else {
+            notes.push("overlay_alpha fuera de rango".into());
+        }
+    }
+}
+
+fn load_css_theme(path: &Path, text: &str) -> Result<(ThemeTokens, Option<String>), String> {
+    let mut theme = ThemeTokens::fallback();
+    let mut notes = Vec::new();
+    let mut saw_token = false;
+    for (line_no, raw) in text.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') && !trimmed.contains(':') {
+            continue;
+        }
+        let line = trimmed.trim_end_matches(';').trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            notes.push(format!("linea {} sin ':'", line_no + 1));
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim().trim_matches('"');
+        match key {
+            "id" => theme.id = value.to_string(),
+            "name" => theme.name = value.to_string(),
+            "dark" => {
+                theme.design = if value == "1" || value.eq_ignore_ascii_case("true") {
+                    DesignTokens::dark()
+                } else {
+                    DesignTokens::light()
+                };
+            }
+            _ => {
+                if let Some(color) = parse_hex(value) {
+                    if theme.design.set_named(key, color) {
+                        saw_token = true;
+                    } else {
+                        notes.push(format!("{key} desconocido"));
+                    }
+                } else if theme.design.color_named(key).is_some() {
+                    notes.push(format!("{key} invalido"));
+                } else {
+                    notes.push(format!("{key} desconocido"));
+                }
+            }
+        }
+    }
+    if theme.id.is_empty() || theme.id == "casual-light" && path.file_stem().is_some() {
+        if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+            if theme.id == "casual-light" {
+                theme.id = stem.to_string();
+            }
+        }
+    }
+    if theme.name.is_empty() || theme.name == "Casual Light" && theme.id != "casual-light" {
+        theme.name = theme.id.clone();
+    }
+    if !saw_token {
+        return Err("el tema CSS no declara colores".into());
+    }
+    theme.sync_compat();
+    let note = if notes.is_empty() {
+        None
+    } else {
+        Some(format!("tema {}: {}", theme.name, notes.join(", ")))
+    };
+    Ok((theme, note))
+}
+
+fn optional_color(value: &JsonValue, key: &str, notes: &mut Vec<String>) -> Option<u32> {
+    match value.get(key) {
+        None => None,
+        Some(JsonValue::String(text)) => parse_hex(text).or_else(|| {
             notes.push(format!("{key} invalido"));
-            fallback
+            None
         }),
         Some(JsonValue::Number(number)) if *number >= 0.0 && *number <= f64::from(u32::MAX) => {
-            *number as u32
+            Some(*number as u32)
         }
         Some(_) => {
             notes.push(format!("{key} invalido"));
-            fallback
+            None
         }
     }
 }
@@ -549,18 +751,6 @@ fn string_field(value: &JsonValue, key: &str) -> Option<String> {
         .and_then(JsonValue::as_str)
         .map(str::to_string)
         .filter(|text| !text.is_empty())
-}
-
-fn parse_color(text: &str) -> Option<u32> {
-    let hex = text.strip_prefix('#').unwrap_or(text);
-    if hex.len() != 6 {
-        return None;
-    }
-    u32::from_str_radix(hex, 16).ok()
-}
-
-fn hex(color: u32) -> String {
-    format!("#{:06x}", color & 0x00ff_ffff)
 }
 
 #[cfg(test)]
@@ -665,6 +855,8 @@ mod tests {
         assert_eq!(
             names,
             [
+                "Casual Light",
+                "Casual Dark",
                 "Obsidian Studio",
                 "Warm Graphite",
                 "Mineral Sage",
@@ -680,7 +872,7 @@ mod tests {
         assert!(select_id("mine"));
         let theme = active();
         assert_eq!(theme.background, 0x0020_2428);
-        assert_eq!(theme.text, ThemeTokens::obsidian().text);
+        assert_eq!(theme.text, ThemeTokens::casual_light().text);
         assert!(warning().unwrap().contains("text"));
         fs::write(dir.join("broken.lct"), "{").unwrap();
         reset();
@@ -699,13 +891,63 @@ mod tests {
         let mut theme = ThemeTokens::obsidian();
         theme.id = "studio-night".into();
         theme.name = "Studio Night".into();
-        theme.background = 0x0011_1418;
+        theme.design.bg = 0x0011_1418;
+        theme.sync_compat();
         let json = to_json(&theme.to_json()).unwrap();
         fs::write(dir.join("studio-night.lct"), json).unwrap();
         reset();
         assert!(select_id("studio-night"));
         assert_eq!(active().background, 0x0011_1418);
         assert!(warning().is_none());
+        let _ = fs::remove_dir_all(&dir);
+        THEME_DIR.with(|slot| *slot.borrow_mut() = None);
+        reset();
+    }
+
+    #[test]
+    fn css_like_theme_and_live_editor_round_trip() {
+        let dir = temp_dir();
+        THEME_DIR.with(|slot| *slot.borrow_mut() = Some(dir.clone()));
+        reset();
+        fs::write(
+            dir.join("paper.lct"),
+            "id: paper\nname: Paper\nbg: #F4EFE6\naccent: #1F4FD6\nink: #1C1915\n",
+        )
+        .unwrap();
+        reset();
+        assert!(select_id("paper"));
+        assert_eq!(active().design.accent, 0x001f_4fd6);
+        editor_begin();
+        assert_eq!(editor_get("accent"), Some(0x001f_4fd6));
+        editor_set_hex("accent", "#112233").unwrap();
+        assert_eq!(design().accent, 0x0011_2233);
+        apply_draft();
+        assert_eq!(active().design.accent, 0x0011_2233);
+        save_active().unwrap();
+        editor_begin();
+        editor_set_hex("accent", "#abcdef").unwrap();
+        editor_cancel();
+        assert_eq!(active().design.accent, 0x0011_2233);
+        toggle_casual();
+        assert_eq!(active().id, "casual-dark");
+        let _ = fs::remove_dir_all(&dir);
+        THEME_DIR.with(|slot| *slot.borrow_mut() = None);
+        reset();
+    }
+
+    #[test]
+    fn casual_light_is_the_default_and_maps_compat_fields() {
+        let dir = temp_dir();
+        THEME_DIR.with(|slot| *slot.borrow_mut() = Some(dir.clone()));
+        reset();
+        let theme = active();
+        assert_eq!(theme.id, "casual-light");
+        assert_eq!(theme.background, 0x00f4_efe6);
+        assert_eq!(theme.text, 0x001c_1915);
+        assert_eq!(theme.stroke, 2);
+        assert_eq!(theme.radius_control, 6);
+        assert!(select_id("warm-graphite"));
+        assert_ne!(active().background, ThemeTokens::obsidian().background);
         let _ = fs::remove_dir_all(&dir);
         THEME_DIR.with(|slot| *slot.borrow_mut() = None);
         reset();
