@@ -3908,8 +3908,8 @@ fn json_coord(value: Option<&JsonValue>, max: i32) -> Result<i32, GraphError> {
     match value {
         None => Ok(0),
         Some(raw) => {
-            let coord = json_i32(raw)
-                .ok_or_else(|| GraphError::Json("coordenada invalida".into()))?;
+            let coord =
+                json_i32(raw).ok_or_else(|| GraphError::Json("coordenada invalida".into()))?;
             if coord < 0 || coord > max {
                 return Err(GraphError::Json("coordenada fuera de rango".into()));
             }
@@ -5758,10 +5758,7 @@ mod tests {
         assert_eq!(parse_node_kind("widget", "lut"), None);
 
         assert_eq!(
-            NodeKind::Capture(CaptureNodeKind::SyntheticVideo)
-                .ports()
-                .1[0]
-                .payload,
+            NodeKind::Capture(CaptureNodeKind::SyntheticVideo).ports().1[0].payload,
             PortPayload::VideoFrame(VideoLayout::Rgba8)
         );
         assert_eq!(
@@ -5800,13 +5797,7 @@ mod tests {
             }
         );
 
-        let node = GraphNode::new(
-            1,
-            NodeKind::Output(OutputNodeKind::Mkv),
-            -12,
-            9_999,
-            None,
-        );
+        let node = GraphNode::new(1, NodeKind::Output(OutputNodeKind::Mkv), -12, 9_999, None);
         assert_eq!((node.x, node.y), (0, GRAPH_MAX_Y));
         assert_eq!(node.input_port_xy(0), Some((1, GRAPH_MAX_Y + 6)));
         assert_eq!(node.input_port_xy(3), Some((1, GRAPH_MAX_Y + 24)));

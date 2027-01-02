@@ -509,14 +509,15 @@ mod tests {
         let right = Rect::new(1718.0, 4.0, 200.0, 100.0).snap(canvas, 5.0);
         assert_eq!(right.x, 1720.0);
         assert_eq!(right.y, 0.0);
-        let disjoint = Rect::new(0.0, 0.0, 10.0, 10.0)
-            .intersection(Rect::new(20.0, 20.0, 5.0, 5.0));
+        let disjoint =
+            Rect::new(0.0, 0.0, 10.0, 10.0).intersection(Rect::new(20.0, 20.0, 5.0, 5.0));
         assert_eq!(disjoint, None);
     }
 
     #[test]
     fn rect_clamp_to_keeps_nan_inputs_from_producing_nan() {
-        let clamped = Rect::new(f64::NAN, 0.0, 10.0, 10.0).clamp_to(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let clamped =
+            Rect::new(f64::NAN, 0.0, 10.0, 10.0).clamp_to(Rect::new(0.0, 0.0, 100.0, 100.0));
         assert!(
             clamped.x.is_finite() && clamped.y.is_finite(),
             "clamp_to must not leak NaN coordinates, got {clamped:?}"
