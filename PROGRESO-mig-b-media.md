@@ -173,4 +173,4 @@ No se editó `PROGRESO.md`, UI, `crates/blood`, `Cargo.toml`, probe ni
 1. `c36b429` `test(media): freeze FLV headers, ISO BMFF scans, and reconnect backoff`
 2. `2a1140f` `feat(media): scan ISO BMFF boxes through Blood and add engine kernels`
 3. `5b75c2e` `docs(media): record Migration B commit hashes in the progress log`
-4. bugfix UTF-8 de `parse_hex_color` (commit separado de la migración)
+4. `022819e` `fix(video): reject UTF-8 chroma-key hex without panicking`
