@@ -10,6 +10,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../blood/engine/package.blood");
     println!("cargo:rerun-if-changed=../../blood/core/design.blood");
     println!("cargo:rerun-if-changed=../../blood/core/theme.blood");
+    println!("cargo:rerun-if-changed=../../blood/core/tokens.blood");
     println!("cargo:rerun-if-changed=../../blood/core/catalog.blood");
     println!("cargo:rerun-if-changed=../../blood/core/tools.blood");
     println!("cargo:rerun-if-changed=../../blood/core/graph.blood");

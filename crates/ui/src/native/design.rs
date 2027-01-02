@@ -250,13 +250,7 @@ pub(super) fn render_live(
         let ascii: Vec<u32> = label
             .chars()
             .take(512)
-            .map(|ch| {
-                u32::from(if ch.is_ascii() && !ch.is_ascii_control() {
-                    ch
-                } else {
-                    '?'
-                })
-            })
+            .map(|ch| u32::from(if ch.is_control() { '?' } else { ch }))
             .collect();
         payload.push(ascii.len() as u32);
         payload.extend(ascii);
@@ -511,8 +505,8 @@ fn render_commands(
                     .iter()
                     .map(|value| {
                         char::from_u32(*value)
-                            .filter(char::is_ascii)
-                            .ok_or_else(|| UiError::Native("non-ASCII design label".into()))
+                            .filter(|ch| !ch.is_control())
+                            .ok_or_else(|| UiError::Native("invalid design label".into()))
                     })
                     .collect::<Result<String, UiError>>()?;
                 let px = if (12..=20).contains(&h) { h as i32 } else { 14 };

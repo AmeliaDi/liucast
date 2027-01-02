@@ -757,13 +757,12 @@ fn record_error(
     stop.store(true, Ordering::Release);
 }
 
-/// Resolution of the downscaled frames published to the UI monitors. Kept
-/// small so the snapshot stays cheap; the renderer scales them
-/// nearest-neighbour into the monitor rectangle.
-const PREVIEW_LANDSCAPE_WIDTH: u32 = 160;
-const PREVIEW_LANDSCAPE_HEIGHT: u32 = 90;
-const PREVIEW_PORTRAIT_WIDTH: u32 = 90;
-const PREVIEW_PORTRAIT_HEIGHT: u32 = 160;
+/// Resolution of the frames published to the UI monitors. The renderer
+/// scales this bitmap once into the monitor well.
+const PREVIEW_LANDSCAPE_WIDTH: u32 = 1280;
+const PREVIEW_LANDSCAPE_HEIGHT: u32 = 720;
+const PREVIEW_PORTRAIT_WIDTH: u32 = 720;
+const PREVIEW_PORTRAIT_HEIGHT: u32 = 1280;
 /// Minimum interval between two preview frames per canvas (100 ms / 10 Hz).
 const PREVIEW_INTERVAL_NS: u64 = 100_000_000;
 /// Graph nodes of the `local-mkv-1min` preset whose thumbnails follow the

@@ -11,17 +11,25 @@ use liucast_ui_core::{
 
 use super::{HeadlessBackend, UiBackend, UiError, UiEvent, UiSnapshot};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod wayland;
 #[cfg(target_os = "windows")]
 mod win32;
 #[cfg(target_os = "linux")]
 mod x11;
 
 mod chrome;
+pub(crate) mod components;
 pub(crate) mod design;
 mod font;
+mod freetype;
+pub(crate) mod icons;
 mod interaction;
 mod nodal;
+pub(crate) mod preview;
+pub(crate) mod scale;
 mod theme;
+pub(crate) mod tokens;
 
 pub const NATIVE_WIDTH: usize = 960;
 pub const NATIVE_HEIGHT: usize = 540;
@@ -37,6 +45,7 @@ pub const MAX_HEIGHT: usize = 2160;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeBackendKind {
     X11,
+    Wayland,
     Win32,
     Headless,
 }
@@ -56,6 +65,8 @@ fn try_render_ui_sized(
 enum NativeInner {
     #[cfg(target_os = "linux")]
     X11(Box<x11::X11Backend>),
+    #[cfg(target_os = "linux")]
+    Wayland(Box<wayland::WaylandBackend>),
     #[cfg(target_os = "windows")]
     Win32(Box<win32::Win32Backend>),
     Headless(HeadlessBackend),
@@ -74,6 +85,8 @@ impl NativeBackend {
         match &mut self.inner {
             #[cfg(target_os = "linux")]
             NativeInner::X11(backend) => backend.take_redraw(),
+            #[cfg(target_os = "linux")]
+            NativeInner::Wayland(backend) => backend.take_redraw(),
             #[cfg(target_os = "windows")]
             NativeInner::Win32(backend) => backend.take_redraw(),
             NativeInner::Headless(_) => false,
@@ -83,6 +96,22 @@ impl NativeBackend {
     pub fn new() -> Result<Self, UiError> {
         #[cfg(target_os = "linux")]
         {
+            if wayland::WaylandBackend::available() {
+                match wayland::WaylandBackend::open() {
+                    Ok(backend) => {
+                        return Ok(Self {
+                            inner: NativeInner::Wayland(Box::new(backend)),
+                            fallback_reason: None,
+                        });
+                    }
+                    Err(error) => {
+                        liucast_log::warn!(
+                            "ui::native",
+                            "Wayland unavailable, falling back to X11: {error}"
+                        );
+                    }
+                }
+            }
             x11::X11Backend::open().map(|backend| Self {
                 inner: NativeInner::X11(Box::new(backend)),
                 fallback_reason: None,
@@ -124,6 +153,8 @@ impl NativeBackend {
         match &self.inner {
             #[cfg(target_os = "linux")]
             NativeInner::X11(_) => NativeBackendKind::X11,
+            #[cfg(target_os = "linux")]
+            NativeInner::Wayland(_) => NativeBackendKind::Wayland,
             #[cfg(target_os = "windows")]
             NativeInner::Win32(_) => NativeBackendKind::Win32,
             NativeInner::Headless(_) => NativeBackendKind::Headless,
@@ -140,6 +171,8 @@ impl UiBackend for NativeBackend {
         match &mut self.inner {
             #[cfg(target_os = "linux")]
             NativeInner::X11(backend) => backend.poll_event(),
+            #[cfg(target_os = "linux")]
+            NativeInner::Wayland(backend) => backend.poll_event(),
             #[cfg(target_os = "windows")]
             NativeInner::Win32(backend) => backend.poll_event(),
             NativeInner::Headless(backend) => backend.poll_event(),
@@ -153,6 +186,8 @@ impl UiBackend for NativeBackend {
         match &mut self.inner {
             #[cfg(target_os = "linux")]
             NativeInner::X11(backend) => backend.present(snapshot),
+            #[cfg(target_os = "linux")]
+            NativeInner::Wayland(backend) => backend.present(snapshot),
             #[cfg(target_os = "windows")]
             NativeInner::Win32(backend) => backend.present(snapshot),
             NativeInner::Headless(backend) => backend.present(snapshot),
@@ -502,10 +537,7 @@ fn draw_text_ex(
             }
             for column in 0..glyph.width {
                 let coverage = glyph.coverage[(row * glyph.width + column) as usize];
-                if coverage < 128 {
-                    continue;
-                }
-                put_coverage(pixels, width, height, cursor + column, py, color, 255);
+                put_coverage(pixels, width, height, cursor + column, py, color, coverage);
             }
         }
         cursor += glyph.advance;
@@ -749,26 +781,22 @@ fn draw_preview_monitor(
     // monitor, dirty-rect uploads and SIMD nearest/bilinear downscale instead
     // of a scalar per-pixel blit.
     if slot.is_real() && slot.width > 0 && slot.height > 0 {
-        // Nearest-neighbour, integer aligned: 1:1 when sizes match, otherwise
-        // each destination pixel copies one source texel with no filtering.
-        for row in 0..rh {
-            let src_y = if rh == slot.height as i32 {
-                row as u32
-            } else {
-                (row as u32 * slot.height) / rh as u32
-            };
-            for column in 0..rw {
-                let src_x = if rw == slot.width as i32 {
-                    column as u32
-                } else {
-                    (column as u32 * slot.width) / rw as u32
-                };
-                let Some(color) = slot.pixel_at(src_x, src_y) else {
-                    continue;
-                };
-                rectangle(pixels, width, height, rx + column, ry + row, 1, 1, color);
-            }
-        }
+        preview::blit_preview_physical(
+            pixels,
+            width,
+            height,
+            preview::DestRect {
+                x: rx,
+                y: ry,
+                w: rw,
+                h: rh,
+            },
+            slot.width,
+            slot.height,
+            slot.pixels.as_slice(),
+            preview::PreviewFit::Fit,
+            0x0011_1111,
+        );
         return;
     }
     if mock_enabled {

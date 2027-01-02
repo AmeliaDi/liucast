@@ -1,13 +1,16 @@
 # LiuCast: diagnóstico y avance del estudio
 
-Fecha de corte: 2027-01-01. Estado: **Blood 0.0.30 y lote ABI v56–v59 en `integracion-blood`; UI nueva sigue en `ui-nueva-casual` pendiente de aprobación visual**.
+Fecha de corte: 2027-01-01. Estado: **ramas de rebuild UI fusionadas en `ui-integracion`; la UI no está aprobada**.
 
 ## Estado actual y siguientes pasos
 
+- **Integración UI.** Rama `ui-integracion` en
+  `/home/marcy/Desktop/liucast test/wt-ui-integracion`. El checkout
+  del usuario en `ui-nueva-casual` no se tocó. `liucast ui` abre una
+  ventana Wayland 1280×720. Studio Lite queda en `--studio-lite`.
+  No se analizaron capturas. La aprobación visual sigue pendiente.
 - **Integración Blood.** Rama `integracion-blood` en
-  `/home/marcy/Desktop/liucast test/wt-integracion-blood`. El checkout
-  del usuario en `ui-nueva-casual` no se tocó. `liucast ui` abre la UI
-  nueva; Studio Lite queda en `--studio-lite`. No se analizaron capturas.
+  `/home/marcy/Desktop/liucast test/wt-integracion-blood`.
 - [Motor DAG](docs/phase1-dag-obs.md): planificación hasta ABI v43, kernels
   v44–v55 y lote v56–v59. Los llamadores de producción de conversión, FLV,
   reconexión y plan de escala siguen en Rust: el FFI por operación y el
@@ -26,6 +29,60 @@ Fecha de corte: 2027-01-01. Estado: **Blood 0.0.30 y lote ABI v56–v59 en `inte
   probar. EMITIR sigue deshabilitado. Sin dependencias C nuevas.
 
 Las secciones numeradas conservan el historial, no el estado vigente.
+
+## 29. Integración del rebuild UI en `ui-integracion`
+
+2027-01-01. Worktree `/home/marcy/Desktop/liucast test/wt-ui-integracion`.
+Blood 0.0.30. Sin push, sin `.ok`, sin secretos, sin emisión real, sin
+analizar capturas y sin tocar el checkout sucio del usuario.
+
+Fusiones `--no-ff`, en orden: `ui-components` (`50d5c83`), `ui-render`
+(`ea699ae`), `ui-screens` (`e961d9a`), `ui-qa` (`2f087ed`). Tras cada
+fusión hubo arreglo mecánico de rustfmt/clippy. `xtask verify` y
+`xtask matrix` 4/4 pasaron después de esos arreglos.
+
+Cableado del coordinador: módulos `tokens`, `components`, `scale`,
+`preview`, `icons`, `freetype` y `wayland`; `tokens.blood` en
+`build.rs`; Wayland antes que X11; `draw_text_ex` mezcla cobertura
+FreeType completa; preview casual por `preview.rs`; `PREVIEW_MAX_*`
+1920×1080; `MoveSource` / `ResizeSource` / `SetSourceVisible` llegan
+al motor; etiquetas Blood conservan Unicode imprimible. Los listeners
+Wayland quedaron en tablas `'static` y cubren todos los eventos de la
+versión enlazada: sin eso el primer `poll_event` caía en SIGSEGV.
+
+| Paso | verify | matrix |
+|---|---|---|
+| Tras cableado + arreglo Wayland | PASS | 4/4 |
+
+`liucast ui --workspace rebuild-walk` imprimió `backend=Wayland` y
+KWin informó geometría 1280×720. Capturas BMP (no abiertas):
+
+| Archivo | Bytes |
+|---|---|
+| `docs/capturas/rebuild-inicio-1280x720.bmp` | 2.764.854 |
+| `docs/capturas/rebuild-estudio-1280x720.bmp` | 2.764.854 |
+| `docs/capturas/rebuild-ajustes-1280x720.bmp` | 2.764.854 |
+| `docs/capturas/rebuild-oscuro-1280x720.bmp` | 2.764.854 |
+| `docs/capturas/rebuild-estudio-disabled-1280x720.bmp` | 2.764.854 |
+
+Comprobado en código/logs: ventana 1280×720; copys de lista vacía;
+recorte de texto largo en `draw_text_ex`; motivos de FADE, EMITIR,
+pantalla completa, LUT A/B, ReorderScene, atajos y editor de tokens.
+
+Sigue deshabilitado con motivo: FADE, EMITIR, pantalla completa,
+reordenar escenas, LUT A/B, dual 9:16 (solo CLI), reasignar atajos,
+sliders de tokens, nodo ESCALA, selector de perfiles.
+
+Pendiente de dueño: Buscar (hit 39) lo consume el registro de errores
+en `screens.rs`; Studio Lite sigue forzando `physical.scale = 100`;
+el banner stdout sigue anunciando atajos Lite; portal de captura;
+Win32 y ARM64 en runtime; nitidez de píxeles (sin análisis de imagen).
+
+**probado:** fusiones, verify, matrix host check/clippy, tests UI,
+ventana nativa Wayland, capturas guardadas.
+**sin probar:** Win32, ARM64 runtime, fotograma real de portal,
+aspecto de las capturas.
+**pendiente:** revisión humana de la UI. No se declara aprobada.
 
 ## 28. Pin Blood 0.0.30 y lote ABI sin perder rendimiento
 

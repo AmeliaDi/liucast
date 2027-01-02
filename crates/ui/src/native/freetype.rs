@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::sync::{Mutex, OnceLock};
 
-use super::GlyphBitmap;
+use super::font::GlyphBitmap;
 
 const FT_LOAD_RENDER: i32 = 1 << 2;
 const FT_PIXEL_MODE_MONO: u8 = 1;

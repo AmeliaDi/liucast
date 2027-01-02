@@ -1,11 +1,10 @@
 namespace liucast_design
 
-// ABI robustness: the Rust rasterizer rejects any non-ASCII design label, so a
-// single accent or emoji in a scene/node name would blank the entire studio.
-// Every live label byte is funnelled through this so names always render, with
-// unknown glyphs shown as '?' instead of taking down the frame.
+// ABI robustness: control codes still become '?' so a broken name cannot
+// take down the frame. Printable Unicode, including Spanish accents, is kept
+// so FreeType can rasterize the live labels.
 pub fn glyph(code: u32) -> u32 {
-    if code >= 32 && code <= 126 { code } else { 63 }
+    if code >= 32 && code != 127 { code } else { 63 }
 }
 
 priv fn bound(v: u32, low: u32, high: u32) -> u32 {
@@ -483,17 +482,17 @@ test "live render enforces graph rules through the wired export" {
     assert render(graph_case(1, 2, [0, 0, 1, 0, 1]), mut output) == 1
 }
 
-test "abi glyph sanitizer keeps every label ASCII-safe" {
+test "abi glyph sanitizer keeps printable labels including Spanish" {
     assert glyph(65) == 65
     assert glyph(32) == 32
     assert glyph(126) == 126
-    assert glyph(241) == 63
-    assert glyph(8364) == 63
+    assert glyph(241) == 241
+    assert glyph(8364) == 8364
     assert glyph(10) == 63
     assert glyph(0) == 63
 }
 
-test "live_text sanitizes non-ASCII label bytes before emitting" {
+test "live_text keeps Spanish accents and sanitizes control bytes" {
     let input = Vec.filled<u32>(16, 0)
     input[0] = 3; input[1] = 65; input[2] = 241; input[3] = 10
     let out = Vec.with_capacity<u32>(32)
@@ -501,7 +500,7 @@ test "live_text sanitizes non-ASCII label bytes before emitting" {
     assert out.len() == 8 + 3
     assert out[7] == 3
     assert out[8] == 65
-    assert out[9] == 63
+    assert out[9] == 241
     assert out[10] == 63
 }
 

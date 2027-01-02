@@ -220,9 +220,10 @@ impl NodeDrag {
     }
 }
 
-/// Upper bound on the preview bitmap side to keep snapshots cheap to clone.
-pub const PREVIEW_MAX_WIDTH: u32 = 320;
-pub const PREVIEW_MAX_HEIGHT: u32 = 320;
+/// Upper bound on the preview bitmap side. Large enough for a 1080p monitor
+/// well so the UI can scale once from the published frame.
+pub const PREVIEW_MAX_WIDTH: u32 = 1920;
+pub const PREVIEW_MAX_HEIGHT: u32 = 1080;
 
 /// Legacy view-mode identifiers retained for API compatibility.
 /// `UiCore` always selects `Nodos`; hosts must not offer a mode selector.
@@ -5903,7 +5904,13 @@ mod tests {
             .set_preview_frame(CANVAS_LANDSCAPE, 1, 0, 2, Vec::new())
             .is_err());
         assert!(core
-            .set_preview_frame(CANVAS_LANDSCAPE, 1, PREVIEW_MAX_WIDTH + 1, 1, vec![0; 321])
+            .set_preview_frame(
+                CANVAS_LANDSCAPE,
+                1,
+                PREVIEW_MAX_WIDTH + 1,
+                1,
+                vec![0; (PREVIEW_MAX_WIDTH + 1) as usize],
+            )
             .is_err());
         assert_eq!(core.preview().landscape.source, PreviewSource::None);
 

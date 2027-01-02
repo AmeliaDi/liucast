@@ -355,13 +355,7 @@ fn widget_kind_label(kind: liucast_widget::WidgetKind) -> &'static str {
 
 fn ascii(text: &str) -> String {
     text.chars()
-        .map(|ch| {
-            if ch.is_ascii() && !ch.is_ascii_control() {
-                ch
-            } else {
-                '?'
-            }
-        })
+        .map(|ch| if ch.is_control() { '?' } else { ch })
         .collect()
 }
 

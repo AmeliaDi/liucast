@@ -5,8 +5,8 @@
 //! load from `~/.config/liucast/themes/*.lct` as JSON or CSS-like `key: value`
 //! parsed here. Missing or invalid fields fall back to Casual Light.
 //!
-//! `tokens.rs` and `components.rs` are compiled from this module until the
-//! coordinator adds `mod tokens` / `mod components` in `native/mod.rs`.
+//! Tokens and components live in sibling native modules declared by the
+//! coordinator.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,10 +19,7 @@ use std::sync::Mutex;
 
 use liucast_encoding::{parse_json, to_json, JsonValue};
 
-#[path = "components.rs"]
-pub(crate) mod components;
-#[path = "tokens.rs"]
-pub(crate) mod tokens;
+pub(crate) use super::tokens;
 
 use tokens::{hex, parse_hex, DesignTokens, Metrics};
 

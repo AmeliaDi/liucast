@@ -3953,9 +3953,41 @@ fn apply_ui_event(
         UiEvent::UnlinkLayerNode(widget) => {
             apply_core_event(core, UiCoreEvent::UnlinkLayerNode(widget));
         }
-        UiEvent::MoveSource { .. }
-        | UiEvent::ResizeSource { .. }
-        | UiEvent::SetSourceVisible { .. } => {}
+        UiEvent::MoveSource { source, x, y } => {
+            apply_core_event(
+                core,
+                UiCoreEvent::BeginDrag {
+                    widget: source,
+                    x,
+                    y,
+                },
+            );
+            apply_core_event(core, UiCoreEvent::DragTo { x, y });
+            apply_core_event(core, UiCoreEvent::EndDrag);
+        }
+        UiEvent::ResizeSource {
+            source,
+            width,
+            height,
+        } => {
+            apply_core_event(
+                core,
+                UiCoreEvent::ResizeWidget {
+                    widget: source,
+                    width,
+                    height,
+                },
+            );
+        }
+        UiEvent::SetSourceVisible { source, visible } => match core.toggle_widget_visible(source) {
+            Ok(now) if now != visible => {
+                if let Err(error) = core.toggle_widget_visible(source) {
+                    core.set_status(error.to_string());
+                }
+            }
+            Ok(_) => {}
+            Err(error) => core.set_status(error.to_string()),
+        },
     }
 }
 
@@ -4729,13 +4761,19 @@ mod tests {
             "abc".into()
         ])
         .is_err());
-        // Without DISPLAY the native backend must fall back, never fail.
-        let previous = env::var_os("DISPLAY");
+        // Without a window server the native backend must fall back, never fail.
+        let previous_display = env::var_os("DISPLAY");
+        let previous_wayland = env::var_os("WAYLAND_DISPLAY");
         env::remove_var("DISPLAY");
+        env::remove_var("WAYLAND_DISPLAY");
         let result = run(vec!["ui".into()]);
-        match previous {
+        match previous_display {
             Some(value) => env::set_var("DISPLAY", value),
             None => env::remove_var("DISPLAY"),
+        }
+        match previous_wayland {
+            Some(value) => env::set_var("WAYLAND_DISPLAY", value),
+            None => env::remove_var("WAYLAND_DISPLAY"),
         }
         assert!(result.is_ok());
     }

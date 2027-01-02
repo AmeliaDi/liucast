@@ -12,12 +12,12 @@ use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
 
-use super::super::interaction::{Interaction, Key, Modifiers};
-use super::super::{
+use super::interaction::{Interaction, Key, Modifiers};
+use super::scale;
+use super::{
     try_render_ui_sized, HitMap, MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH, WIDE_HEIGHT,
     WIDE_WIDTH,
 };
-use super::scale;
 use crate::{UiError, UiEvent, UiSnapshot};
 
 #[cfg_attr(not(target_env = "musl"), link(name = "dl"))]
@@ -585,11 +585,7 @@ impl WaylandBackend {
             if self.registry.is_null() {
                 return Err(UiError::Unsupported("Wayland registry is unavailable"));
             }
-            let listener: [*const c_void; 2] = [
-                registry_global as *const c_void,
-                registry_remove as *const c_void,
-            ];
-            (self.api.proxy_add_listener)(self.registry, listener.as_ptr(), data);
+            (self.api.proxy_add_listener)(self.registry, REGISTRY_LISTENER.0.as_ptr(), data);
             (self.api.display_roundtrip)(self.display);
             if self.shared.compositor_name == 0
                 || self.shared.shm_name == 0
@@ -632,16 +628,10 @@ impl WaylandBackend {
             if self.compositor.is_null() || self.shm.is_null() || self.wm_base.is_null() {
                 return Err(UiError::Unsupported("Wayland bind failed"));
             }
-            let shm_listener: [*const c_void; 1] = [shm_format as *const c_void];
-            (self.api.proxy_add_listener)(self.shm, shm_listener.as_ptr(), data);
-            let wm_listener: [*const c_void; 1] = [wm_base_ping as *const c_void];
-            (self.api.proxy_add_listener)(self.wm_base, wm_listener.as_ptr(), data);
+            (self.api.proxy_add_listener)(self.shm, SHM_LISTENER.0.as_ptr(), data);
+            (self.api.proxy_add_listener)(self.wm_base, WM_BASE_LISTENER.0.as_ptr(), data);
             if !self.seat.is_null() {
-                let seat_listener: [*const c_void; 2] = [
-                    seat_capabilities as *const c_void,
-                    seat_name as *const c_void,
-                ];
-                (self.api.proxy_add_listener)(self.seat, seat_listener.as_ptr(), data);
+                (self.api.proxy_add_listener)(self.seat, SEAT_LISTENER.0.as_ptr(), data);
             }
             (self.api.display_roundtrip)(self.display);
         }
@@ -717,22 +707,9 @@ impl WaylandBackend {
                 0,
                 min_args.as_mut_ptr(),
             );
-            let surface_listener: [*const c_void; 6] = [
-                surface_enter as *const c_void,
-                surface_leave as *const c_void,
-                ptr::null(),
-                ptr::null(),
-                surface_preferred_scale as *const c_void,
-                ptr::null(),
-            ];
-            (self.api.proxy_add_listener)(self.surface, surface_listener.as_ptr(), data);
-            let xdg_listener: [*const c_void; 1] = [xdg_surface_configure as *const c_void];
-            (self.api.proxy_add_listener)(self.xdg_surface, xdg_listener.as_ptr(), data);
-            let top_listener: [*const c_void; 2] = [
-                toplevel_configure as *const c_void,
-                toplevel_close as *const c_void,
-            ];
-            (self.api.proxy_add_listener)(self.toplevel, top_listener.as_ptr(), data);
+            (self.api.proxy_add_listener)(self.surface, SURFACE_LISTENER.0.as_ptr(), data);
+            (self.api.proxy_add_listener)(self.xdg_surface, XDG_SURFACE_LISTENER.0.as_ptr(), data);
+            (self.api.proxy_add_listener)(self.toplevel, TOPLEVEL_LISTENER.0.as_ptr(), data);
             // First commit without a buffer so the compositor can configure.
             (self.api.proxy_marshal_array_flags)(
                 self.surface,
@@ -778,29 +755,10 @@ impl WaylandBackend {
             keyboard_args.as_mut_ptr(),
         );
         if !self.pointer.is_null() {
-            let listener: [*const c_void; 9] = [
-                pointer_enter as *const c_void,
-                pointer_leave as *const c_void,
-                pointer_motion as *const c_void,
-                pointer_button as *const c_void,
-                pointer_axis as *const c_void,
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-            ];
-            (self.api.proxy_add_listener)(self.pointer, listener.as_ptr(), data);
+            (self.api.proxy_add_listener)(self.pointer, POINTER_LISTENER.0.as_ptr(), data);
         }
         if !self.keyboard.is_null() {
-            let listener: [*const c_void; 6] = [
-                keyboard_keymap as *const c_void,
-                keyboard_enter as *const c_void,
-                keyboard_leave as *const c_void,
-                keyboard_key as *const c_void,
-                keyboard_modifiers as *const c_void,
-                ptr::null(),
-            ];
-            (self.api.proxy_add_listener)(self.keyboard, listener.as_ptr(), data);
+            (self.api.proxy_add_listener)(self.keyboard, KEYBOARD_LISTENER.0.as_ptr(), data);
         }
     }
 
@@ -1223,6 +1181,13 @@ unsafe extern "C" fn surface_preferred_scale(
     }
 }
 
+unsafe extern "C" fn surface_preferred_transform(
+    _data: *mut c_void,
+    _surface: *mut c_void,
+    _transform: u32,
+) {
+}
+
 unsafe extern "C" fn xdg_surface_configure(data: *mut c_void, _xdg: *mut c_void, serial: u32) {
     let shared = &mut *(data as *mut Shared);
     shared.pending_serial = serial;
@@ -1328,6 +1293,31 @@ unsafe extern "C" fn pointer_axis(
         .push_back(RawInput::Wheel(shared.pointer_x, shared.pointer_y, delta));
 }
 
+unsafe extern "C" fn pointer_frame(_data: *mut c_void, _pointer: *mut c_void) {}
+
+unsafe extern "C" fn pointer_axis_source(
+    _data: *mut c_void,
+    _pointer: *mut c_void,
+    _axis_source: u32,
+) {
+}
+
+unsafe extern "C" fn pointer_axis_stop(
+    _data: *mut c_void,
+    _pointer: *mut c_void,
+    _time: u32,
+    _axis: u32,
+) {
+}
+
+unsafe extern "C" fn pointer_axis_discrete(
+    _data: *mut c_void,
+    _pointer: *mut c_void,
+    _axis: u32,
+    _discrete: i32,
+) {
+}
+
 unsafe extern "C" fn keyboard_keymap(
     _data: *mut c_void,
     _keyboard: *mut c_void,
@@ -1390,6 +1380,61 @@ unsafe extern "C" fn keyboard_modifiers(
         alt: depressed & 8 != 0,
     };
 }
+
+unsafe extern "C" fn keyboard_repeat_info(
+    _data: *mut c_void,
+    _keyboard: *mut c_void,
+    _rate: i32,
+    _delay: i32,
+) {
+}
+
+/// libwayland stores the listener table pointer; stack arrays dangle after return.
+struct WlListener<const N: usize>([*const c_void; N]);
+unsafe impl<const N: usize> Sync for WlListener<N> {}
+
+static REGISTRY_LISTENER: WlListener<2> = WlListener([
+    registry_global as *const c_void,
+    registry_remove as *const c_void,
+]);
+static SHM_LISTENER: WlListener<1> = WlListener([shm_format as *const c_void]);
+static WM_BASE_LISTENER: WlListener<1> = WlListener([wm_base_ping as *const c_void]);
+static SEAT_LISTENER: WlListener<2> = WlListener([
+    seat_capabilities as *const c_void,
+    seat_name as *const c_void,
+]);
+static SURFACE_LISTENER: WlListener<6> = WlListener([
+    surface_enter as *const c_void,
+    surface_leave as *const c_void,
+    surface_preferred_scale as *const c_void,
+    surface_preferred_transform as *const c_void,
+    surface_preferred_scale as *const c_void,
+    surface_preferred_transform as *const c_void,
+]);
+static XDG_SURFACE_LISTENER: WlListener<1> = WlListener([xdg_surface_configure as *const c_void]);
+static TOPLEVEL_LISTENER: WlListener<2> = WlListener([
+    toplevel_configure as *const c_void,
+    toplevel_close as *const c_void,
+]);
+static POINTER_LISTENER: WlListener<9> = WlListener([
+    pointer_enter as *const c_void,
+    pointer_leave as *const c_void,
+    pointer_motion as *const c_void,
+    pointer_button as *const c_void,
+    pointer_axis as *const c_void,
+    pointer_frame as *const c_void,
+    pointer_axis_source as *const c_void,
+    pointer_axis_stop as *const c_void,
+    pointer_axis_discrete as *const c_void,
+]);
+static KEYBOARD_LISTENER: WlListener<6> = WlListener([
+    keyboard_keymap as *const c_void,
+    keyboard_enter as *const c_void,
+    keyboard_leave as *const c_void,
+    keyboard_key as *const c_void,
+    keyboard_modifiers as *const c_void,
+    keyboard_repeat_info as *const c_void,
+]);
 
 fn key_from_evdev(code: u32, shift: bool) -> Option<Key> {
     Some(match code {

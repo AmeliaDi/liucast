@@ -7,21 +7,9 @@
 //! only for the existing Blood widget raster ABI, which still consumes bit
 //! rows.
 //!
-//! Temporary module wiring: coordinator-owned `native/mod.rs` does not yet
-//! declare the new render modules, so they are included here until that
-//! split lands.
-
-#[path = "freetype.rs"]
-mod freetype;
-#[path = "icons.rs"]
-pub(crate) mod icons;
-#[path = "preview.rs"]
-pub(crate) mod preview;
-#[path = "scale.rs"]
-pub(crate) mod scale;
-#[cfg(target_os = "linux")]
-#[path = "wayland.rs"]
-pub(crate) mod wayland;
+use super::freetype;
+pub(crate) use super::preview;
+pub(crate) use super::scale;
 
 /// Spec type sizes, in logical pixels.
 pub(crate) const PX_META: i32 = 12;
