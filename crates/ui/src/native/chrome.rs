@@ -620,7 +620,10 @@ mod tests {
     #[test]
     fn disabled_reason_loading_and_theme_editor_hooks_round_trip() {
         reset();
-        set_disabled_reason("fade", Some("FADE NO DISPONIBLE: falta compositor de transicion real"));
+        set_disabled_reason(
+            "fade",
+            Some("FADE NO DISPONIBLE: falta compositor de transicion real"),
+        );
         assert_eq!(
             disabled_reason("fade").as_deref(),
             Some("FADE NO DISPONIBLE: falta compositor de transicion real")
@@ -633,7 +636,10 @@ mod tests {
         assert_eq!(label.as_deref(), Some("Guardando…"));
         assert!(reason.is_none());
         show_toast("Guardado", false);
-        assert_eq!(snapshot().toast.as_ref().map(|(text, _)| text.as_str()), Some("Guardado"));
+        assert_eq!(
+            snapshot().toast.as_ref().map(|(text, _)| text.as_str()),
+            Some("Guardado")
+        );
         dismiss_toast();
         assert!(snapshot().toast.is_none());
         set_pressed(true);

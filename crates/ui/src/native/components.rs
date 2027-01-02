@@ -138,12 +138,7 @@ fn finish(input: &ControlInput<'_>, mut out: ComponentOut, tokens: &DesignTokens
             .or_else(|| Some("control deshabilitado".into()));
     }
     if state == ControlState::Loading {
-        out.reason = Some(
-            input
-                .loading_label
-                .unwrap_or("Cargando…")
-                .to_string(),
-        );
+        out.reason = Some(input.loading_label.unwrap_or("Cargando…").to_string());
     }
     if input.error {
         out.message = input.error_message.map(str::to_string);
@@ -178,7 +173,17 @@ fn label_for<'a>(input: &ControlInput<'a>, label: &'a str) -> &'a str {
     }
 }
 
-fn push_text(out: &mut ComponentOut, x: i32, y: i32, w: i32, h: i32, color: u32, role: TypeRole, text: &str) {
+#[allow(clippy::too_many_arguments)]
+fn push_text(
+    out: &mut ComponentOut,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: u32,
+    role: TypeRole,
+    text: &str,
+) {
     out.cmds.push(Cmd::Text {
         x,
         y,
@@ -414,7 +419,11 @@ pub(crate) fn meter(
             w: fill_w,
             h: metrics.meter_h,
             radius: 0,
-            color: if input.error { tokens.danger } else { tokens.ok },
+            color: if input.error {
+                tokens.danger
+            } else {
+                tokens.ok
+            },
         });
     }
     let caption = if muted {
@@ -451,7 +460,11 @@ pub(crate) fn list_row(
 ) -> ComponentOut {
     let metrics = Metrics::SPEC;
     let state = input.state();
-    let base = if selected { tokens.bg_raised } else { tokens.card };
+    let base = if selected {
+        tokens.bg_raised
+    } else {
+        tokens.card
+    };
     let mut out = ComponentOut::new();
     out.cmds.push(Cmd::Fill {
         x: input.x,
@@ -528,7 +541,14 @@ pub(crate) fn tab(
         input.y + (input.h.max(metrics.tab_h) - TypeRole::Label.line()) / 2,
         input.w - metrics.tab_pad_x * 2,
         TypeRole::Label.line(),
-        tokens.ink_for(if selected { tokens.ink } else { tokens.ink_muted }, state),
+        tokens.ink_for(
+            if selected {
+                tokens.ink
+            } else {
+                tokens.ink_muted
+            },
+            state,
+        ),
         TypeRole::Label,
         label_for(input, label),
     );
@@ -750,7 +770,13 @@ pub(crate) fn menu(
     for (index, item) in items.iter().enumerate() {
         let row = ControlInput {
             hover: hover == Some(index),
-            ..ControlInput::new("menu-row", x + SPACE[1], y + SPACE[1] + index as i32 * row_h, w - SPACE[2], row_h)
+            ..ControlInput::new(
+                "menu-row",
+                x + SPACE[1],
+                y + SPACE[1] + index as i32 * row_h,
+                w - SPACE[2],
+                row_h,
+            )
         };
         let drawn = list_row(tokens, &row, item, "", selected == Some(index));
         out.cmds.extend(drawn.cmds);
@@ -894,7 +920,11 @@ pub(crate) fn monitor(
     label: &str,
 ) -> ComponentOut {
     let metrics = Metrics::SPEC;
-    let border = if program { tokens.program } else { tokens.preview };
+    let border = if program {
+        tokens.program
+    } else {
+        tokens.preview
+    };
     let mut out = ComponentOut::new();
     out.cmds.push(Cmd::Fill {
         x,
@@ -1081,6 +1111,7 @@ pub(crate) fn scrollbar(
 }
 
 /// Live theme editor widgets: token list, hex field, apply/save/cancel.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn theme_editor(
     tokens: &DesignTokens,
     x: i32,
@@ -1093,18 +1124,16 @@ pub(crate) fn theme_editor(
 ) -> ComponentOut {
     let metrics = Metrics::SPEC;
     let row_h = metrics.row_h;
-    let h = metrics.toolbar_h + names.len() as i32 * row_h + metrics.field_h + metrics.button_h + SPACE[5];
+    let h = metrics.toolbar_h
+        + names.len() as i32 * row_h
+        + metrics.field_h
+        + metrics.button_h
+        + SPACE[5];
     let mut out = panel(tokens, x, y, w, h, "Tema");
     for (index, name) in names.iter().enumerate() {
         let row_y = y + metrics.toolbar_h + index as i32 * row_h;
         let row = ControlInput::new(name, x + SPACE[2], row_y, w - SPACE[3], row_h);
-        let drawn = list_row(
-            tokens,
-            &row,
-            name,
-            "",
-            selected == Some(*name),
-        );
+        let drawn = list_row(tokens, &row, name, "", selected == Some(*name));
         out.cmds.extend(drawn.cmds);
         if let Some(color) = colors.get(index) {
             out.cmds.push(Cmd::Fill {
@@ -1118,7 +1147,13 @@ pub(crate) fn theme_editor(
         }
     }
     let field_y = y + metrics.toolbar_h + names.len() as i32 * row_h + SPACE[2];
-    let hex_input = ControlInput::new("theme-hex", x + SPACE[3], field_y, w - SPACE[4], metrics.field_h);
+    let hex_input = ControlInput::new(
+        "theme-hex",
+        x + SPACE[3],
+        field_y,
+        w - SPACE[4],
+        metrics.field_h,
+    );
     let field_out = field(tokens, &hex_input, FieldKind::Text, hex_value, "#RRGGBB");
     out.cmds.extend(field_out.cmds);
     out.hit = true;
@@ -1167,7 +1202,10 @@ mod tests {
         let error = button(&tokens, &input, ButtonKind::Danger, "Cortar");
         assert!(error.hit);
         assert_eq!(error.message.as_deref(), Some("no se pudo cortar"));
-        assert!(error.cmds.iter().any(|cmd| matches!(cmd, Cmd::FocusRing { .. })));
+        assert!(error
+            .cmds
+            .iter()
+            .any(|cmd| matches!(cmd, Cmd::FocusRing { .. })));
     }
 
     #[test]
@@ -1181,8 +1219,14 @@ mod tests {
         let loud = meter(&tokens, &input, 1000, false, "MIC");
         assert_ne!(silent.cmds, loud.cmds);
         let muted = meter(&tokens, &input, 800, true, "MIC");
-        assert!(muted.cmds.iter().any(|cmd| matches!(cmd, Cmd::Text { text, .. } if text == "MIC")));
-        assert!(!muted.cmds.iter().any(|cmd| matches!(cmd, Cmd::Fill { color, w, .. } if *color == tokens.ok && *w > 0)));
+        assert!(muted
+            .cmds
+            .iter()
+            .any(|cmd| matches!(cmd, Cmd::Text { text, .. } if text == "MIC")));
+        assert!(!muted
+            .cmds
+            .iter()
+            .any(|cmd| matches!(cmd, Cmd::Fill { color, w, .. } if *color == tokens.ok && *w > 0)));
     }
 
     #[test]
@@ -1191,20 +1235,40 @@ mod tests {
         let input = ControlInput::new("c", 0, 0, 160, 40);
         assert!(!toggle(&tokens, &input, true, "Guias").cmds.is_empty());
         assert!(!stepper(&tokens, &input, "12").cmds.is_empty());
-        assert!(!list_row(&tokens, &input, "Camara", "fuente", true).cmds.is_empty());
+        assert!(!list_row(&tokens, &input, "Camara", "fuente", true)
+            .cmds
+            .is_empty());
         assert!(!tab(&tokens, &input, "Nodos", true).cmds.is_empty());
         assert!(!panel(&tokens, 0, 0, 200, 120, "Inspector").cmds.is_empty());
-        assert!(!dialog(&tokens, 1280, 720, "Entrar", "OAuth").cmds.is_empty());
+        assert!(!dialog(&tokens, 1280, 720, "Entrar", "OAuth")
+            .cmds
+            .is_empty());
         assert!(!toast(&tokens, 1280, 720, "Guardado", false).cmds.is_empty());
-        assert!(!field(&tokens, &input, FieldKind::Password, "secret", "").cmds.is_empty());
-        assert!(!menu(&tokens, 0, 0, 180, &["Claro", "Oscuro"], Some(0), Some(1)).cmds.is_empty());
-        assert!(!node(&tokens, &input, "LUT", NodeCategory::Filter, true, true).cmds.is_empty());
+        assert!(!field(&tokens, &input, FieldKind::Password, "secret", "")
+            .cmds
+            .is_empty());
+        assert!(
+            !menu(&tokens, 0, 0, 180, &["Claro", "Oscuro"], Some(0), Some(1))
+                .cmds
+                .is_empty()
+        );
+        assert!(
+            !node(&tokens, &input, "LUT", NodeCategory::Filter, true, true)
+                .cmds
+                .is_empty()
+        );
         assert!(!port(&tokens, &input, PortKind::Video).cmds.is_empty());
-        assert!(!cable(&tokens, 0, 0, 40, 20, true, PortKind::Audio).cmds.is_empty());
-        assert!(!monitor(&tokens, 0, 0, 320, 180, true, "PROGRAM").cmds.is_empty());
+        assert!(!cable(&tokens, 0, 0, 40, 20, true, PortKind::Audio)
+            .cmds
+            .is_empty());
+        assert!(!monitor(&tokens, 0, 0, 320, 180, true, "PROGRAM")
+            .cmds
+            .is_empty());
         assert!(!splitter(&tokens, 0, 0, 200, true, true).cmds.is_empty());
         assert!(!badge(&tokens, 0, 0, BadgeKind::Live).cmds.is_empty());
-        assert!(!empty(&tokens, &input, "Sin fuentes", "Anadir").cmds.is_empty());
+        assert!(!empty(&tokens, &input, "Sin fuentes", "Anadir")
+            .cmds
+            .is_empty());
         assert!(!scrollbar(&tokens, 0, 0, 200, 800, 200, 40).cmds.is_empty());
         assert!(scrollbar(&tokens, 0, 0, 200, 100, 200, 0).cmds.is_empty());
         let editor = theme_editor(

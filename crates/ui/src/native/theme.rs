@@ -19,10 +19,10 @@ use std::sync::Mutex;
 
 use liucast_encoding::{parse_json, to_json, JsonValue};
 
-#[path = "tokens.rs"]
-pub(crate) mod tokens;
 #[path = "components.rs"]
 pub(crate) mod components;
+#[path = "tokens.rs"]
+pub(crate) mod tokens;
 
 use tokens::{hex, parse_hex, DesignTokens, Metrics};
 
@@ -190,7 +190,10 @@ impl ThemeTokens {
                 "disabled_fill".into(),
                 JsonValue::String(hex(d.disabled_fill)),
             ),
-            ("disabled_ink".into(), JsonValue::String(hex(d.disabled_ink))),
+            (
+                "disabled_ink".into(),
+                JsonValue::String(hex(d.disabled_ink)),
+            ),
             ("overlay".into(), JsonValue::String(hex(d.overlay))),
             (
                 "overlay_alpha".into(),
@@ -580,7 +583,14 @@ fn load_json_theme(path: &Path, text: &str) -> Result<(ThemeTokens, Option<Strin
         };
     }
     apply_json_colors(&value, &mut theme, &mut notes);
-    theme.radius_panel = int_field(&value, "radius_panel", theme.radius_panel, 6, 10, &mut notes);
+    theme.radius_panel = int_field(
+        &value,
+        "radius_panel",
+        theme.radius_panel,
+        6,
+        10,
+        &mut notes,
+    );
     theme.radius_node = int_field(&value, "radius_node", theme.radius_node, 6, 10, &mut notes);
     theme.radius_control = int_field(
         &value,
