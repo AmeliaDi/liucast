@@ -1,0 +1,192 @@
+namespace liucast_tokens
+
+// Design-system tokens for the casual studio. Flat sRGB fills, one accent
+// family, no glow. Light is the default. Dark is selected with dark != 0.
+// Hover mixes 8% ink into the fill; active mixes 16%. Focus is a 2 px accent
+// ring outside the control. Overlay alpha is stored apart from RGB.
+
+pub fn mix_channel(fill: u32, ink: u32, pct: u32) -> u32 {
+    let p = if pct > 100 { 100 } else { pct }
+    (fill * (100 - p) + ink * p) / 100
+}
+
+pub fn mix(fill: u32, ink: u32, pct: u32) -> u32 {
+    let r = mix_channel((fill >> 16) & 255, (ink >> 16) & 255, pct)
+    let g = mix_channel((fill >> 8) & 255, (ink >> 8) & 255, pct)
+    let b = mix_channel(fill & 255, ink & 255, pct)
+    (r << 16) | (g << 8) | b
+}
+
+pub fn hover_fill(fill: u32, ink: u32) -> u32 { mix(fill, ink, 8) }
+pub fn active_fill(fill: u32, ink: u32) -> u32 { mix(fill, ink, 16) }
+
+// Token ids: 0 bg, 1 bg_raised, 2 bg_sunken, 3 card, 4 ink, 5 ink_muted,
+// 6 line, 7 line_soft, 8 accent, 9 accent_ink, 10 preview, 11 program,
+// 12 record, 13 ok, 14 warn, 15 danger, 16 cat_source, 17 cat_filter,
+// 18 cat_widget, 19 cat_output, 20 video_bg, 21 disabled_fill, 22 disabled_ink,
+// 23 overlay_rgb.
+pub fn color(dark: u32, token: u32) -> u32 {
+    if dark != 0 { dark_color(token) } else { light_color(token) }
+}
+
+priv fn light_color(token: u32) -> u32 {
+    if token == 0 { 0xF4EFE6 }
+    else if token == 1 { 0xFFF9F1 }
+    else if token == 2 { 0xE7DFD2 }
+    else if token == 3 { 0xFFFFFF }
+    else if token == 4 { 0x1C1915 }
+    else if token == 5 { 0x5E574E }
+    else if token == 6 { 0x1C1915 }
+    else if token == 7 { 0xC9BBA8 }
+    else if token == 8 { 0x1F4FD6 }
+    else if token == 9 { 0xFFFFFF }
+    else if token == 10 { 0x1F4FD6 }
+    else if token == 11 { 0xD63B2F }
+    else if token == 12 { 0xE24A32 }
+    else if token == 13 { 0x1F9D6A }
+    else if token == 14 { 0xC48A12 }
+    else if token == 15 { 0xC4332A }
+    else if token == 16 { 0xE0B000 }
+    else if token == 17 { 0x1F9D6A }
+    else if token == 18 { 0xC46B2C }
+    else if token == 19 { 0xD63B2F }
+    else if token == 20 { 0x111111 }
+    else if token == 21 { 0xE7DFD2 }
+    else if token == 22 { 0x8A8176 }
+    else if token == 23 { 0x1C1915 }
+    else { 0 }
+}
+
+priv fn dark_color(token: u32) -> u32 {
+    if token == 0 { 0x1A1B1E }
+    else if token == 1 { 0x24262B }
+    else if token == 2 { 0x121316 }
+    else if token == 3 { 0x2C2F36 }
+    else if token == 4 { 0xF3EDE4 }
+    else if token == 5 { 0xB7AFA4 }
+    else if token == 6 { 0xF3EDE4 }
+    else if token == 7 { 0x3A3E48 }
+    else if token == 8 { 0x6B8CFF }
+    else if token == 9 { 0x101218 }
+    else if token == 10 { 0x6B8CFF }
+    else if token == 11 { 0xFF6A5A }
+    else if token == 12 { 0xFF6A5A }
+    else if token == 13 { 0x3DDC97 }
+    else if token == 14 { 0xE0B000 }
+    else if token == 15 { 0xFF6A5A }
+    else if token == 16 { 0xE0B000 }
+    else if token == 17 { 0x3DDC97 }
+    else if token == 18 { 0xE09A5A }
+    else if token == 19 { 0xFF6A5A }
+    else if token == 20 { 0x000000 }
+    else if token == 21 { 0x2C2F36 }
+    else if token == 22 { 0x7A756C }
+    else if token == 23 { 0x000000 }
+    else { 0 }
+}
+
+pub fn overlay_alpha(dark: u32) -> u32 { if dark != 0 { 50 } else { 40 } }
+
+// Type roles: 0 display, 1 title, 2 body, 3 label, 4 meta, 5 mono.
+pub fn type_px(role: u32) -> u32 {
+    if role == 0 { 22 } else if role == 1 { 16 } else if role == 2 { 14 }
+    else if role == 3 { 13 } else { 12 }
+}
+
+pub fn type_weight(role: u32) -> u32 {
+    if role == 0 || role == 1 { 700 } else if role == 3 { 600 } else { 500 }
+}
+
+pub fn type_line(role: u32) -> u32 {
+    if role == 0 { 28 } else if role == 1 { 22 } else if role == 2 { 20 }
+    else if role == 3 { 18 } else { 16 }
+}
+
+// Spacing scale index 0..7 -> 2, 4, 8, 12, 16, 24, 32, 48.
+pub fn space(index: u32) -> u32 {
+    if index == 0 { 2 } else if index == 1 { 4 } else if index == 2 { 8 }
+    else if index == 3 { 12 } else if index == 4 { 16 } else if index == 5 { 24 }
+    else if index == 6 { 32 } else { 48 }
+}
+
+// Control metrics: 0 button_h, 1 button_min_w, 2 button_pad_x, 3 icon_btn,
+// 4 compact_icon, 5 field_h, 6 field_min_w, 7 field_pad_x, 8 row_h, 9 tab_h,
+// 10 tab_min_w, 11 toolbar_h, 12 status_h, 13 dialog_min_w, 14 dialog_pad,
+// 15 node_h, 16 node_min_w, 17 port, 18 port_hit, 19 meter_h, 20 slider_h,
+// 21 toggle_w, 22 toggle_h, 23 splitter_hit, 24 hit_min, 25 hit_pref.
+pub fn metric(id: u32) -> u32 {
+    if id == 0 { 36 } else if id == 1 { 88 } else if id == 2 { 12 }
+    else if id == 3 { 36 } else if id == 4 { 28 } else if id == 5 { 36 }
+    else if id == 6 { 160 } else if id == 7 { 10 } else if id == 8 { 40 }
+    else if id == 9 { 32 } else if id == 10 { 72 } else if id == 11 { 48 }
+    else if id == 12 { 28 } else if id == 13 { 480 } else if id == 14 { 20 }
+    else if id == 15 { 88 } else if id == 16 { 160 } else if id == 17 { 12 }
+    else if id == 18 { 20 } else if id == 19 { 8 } else if id == 20 { 8 }
+    else if id == 21 { 56 } else if id == 22 { 36 } else if id == 23 { 8 }
+    else if id == 24 { 32 } else { 36 }
+}
+
+// Radii: 0 panel, 1 card/node, 2 control, 3 pill, 4 monitor.
+pub fn radius(id: u32) -> u32 {
+    if id == 3 { 18 } else if id == 4 { 4 } else if id == 2 { 6 } else { 8 }
+}
+
+pub fn border_panel() -> u32 { 2 }
+pub fn border_inner() -> u32 { 1 }
+pub fn focus_ring() -> u32 { 2 }
+
+// Interaction states: 0 normal, 1 hover, 2 active, 3 focus, 4 disabled,
+// 5 loading, 6 error. Disabled and loading refuse hits.
+pub fn hittable(state: u32) -> u32 {
+    if state == 4 || state == 5 { 0 } else { 1 }
+}
+
+pub fn state_fill(dark: u32, fill: u32, state: u32) -> u32 {
+    let ink = color(dark, 4)
+    if state == 4 { color(dark, 21) }
+    else if state == 2 { active_fill(fill, ink) }
+    else if state == 1 { hover_fill(fill, ink) }
+    else { fill }
+}
+
+pub fn state_ink(dark: u32, ink: u32, state: u32) -> u32 {
+    if state == 4 { color(dark, 22) } else { ink }
+}
+
+pub fn state_border(dark: u32, state: u32) -> u32 {
+    if state == 6 { color(dark, 15) }
+    else if state == 3 { color(dark, 8) }
+    else { color(dark, 6) }
+}
+
+test "light and dark tokens match the casual design system" {
+    assert color(0, 0) == 0xF4EFE6 && color(0, 8) == 0x1F4FD6
+    assert color(0, 11) == 0xD63B2F && color(0, 4) == 0x1C1915
+    assert color(1, 0) == 0x1A1B1E && color(1, 8) == 0x6B8CFF
+    assert color(1, 11) == 0xFF6A5A && color(1, 20) == 0x000000
+    assert overlay_alpha(0) == 40 && overlay_alpha(1) == 50
+}
+
+test "hover and active mix ink into the fill" {
+    let fill = 0xFFFFFF
+    let ink = 0x1C1915
+    assert hover_fill(fill, ink) == mix(fill, ink, 8)
+    assert active_fill(fill, ink) == mix(fill, ink, 16)
+    assert mix(fill, ink, 0) == fill
+    assert mix(fill, ink, 100) == ink
+}
+
+test "type spacing and control metrics stay on the rebuild scale" {
+    assert type_px(0) == 22 && type_px(2) == 14 && type_line(0) == 28
+    assert space(0) == 2 && space(2) == 8 && space(7) == 48
+    assert metric(0) == 36 && metric(11) == 48 && metric(12) == 28
+    assert radius(2) == 6 && radius(3) == 18 && focus_ring() == 2
+}
+
+test "disabled and loading refuse hits and error uses danger" {
+    assert hittable(0) == 1 && hittable(4) == 0 && hittable(5) == 0
+    assert state_fill(0, 0xFFFFFF, 4) == 0xE7DFD2
+    assert state_ink(0, 0x1C1915, 4) == 0x8A8176
+    assert state_border(0, 6) == 0xC4332A
+    assert state_border(1, 3) == 0x6B8CFF
+}
