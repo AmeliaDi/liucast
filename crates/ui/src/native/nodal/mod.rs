@@ -462,38 +462,38 @@ fn draw_library(
         for scene in &snapshot.scenes {
             let area = Area(panel.0 + 8, y, panel.2 - 16, 22);
             p.button(
-            Area(area.0, area.1, area.2 - 72, area.3),
-            &scene.name,
-            Some(UiHit::Scene(scene.id)),
-            false,
-        );
-        p.button(
-            Area(area.right() - 70, area.1, 22, 22),
-            "D",
-            Some(UiHit::SceneDup(scene.id)),
-            false,
-        );
-        p.button(
-            Area(area.right() - 46, area.1, 22, 22),
-            "N",
-            Some(UiHit::SceneRename(scene.id)),
-            false,
-        );
-        if scene.id == snapshot.active_scene {
-            p.fill(Area(area.0, area.1, 2, area.3), p.theme.preview);
+                Area(area.0, area.1, area.2 - 72, area.3),
+                &scene.name,
+                Some(UiHit::Scene(scene.id)),
+                false,
+            );
+            p.button(
+                Area(area.right() - 70, area.1, 22, 22),
+                "D",
+                Some(UiHit::SceneDup(scene.id)),
+                false,
+            );
+            p.button(
+                Area(area.right() - 46, area.1, 22, 22),
+                "N",
+                Some(UiHit::SceneRename(scene.id)),
+                false,
+            );
+            if scene.id == snapshot.active_scene {
+                p.fill(Area(area.0, area.1, 2, area.3), p.theme.preview);
+            }
+            y += 24;
+            if y + 24 > panel.bottom() - 36 {
+                break;
+            }
         }
-        y += 24;
-        if y + 24 > panel.bottom() - 36 {
-            break;
-        }
-    }
-    p.text(
-        Area(panel.0 + 8, panel.bottom() - 52, panel.2 - 16, 14),
-        p.theme.muted,
-        "Reordenar: el motor no expone ReorderScene.",
-        font::PX_META,
-        false,
-    );
+        p.text(
+            Area(panel.0 + 8, panel.bottom() - 52, panel.2 - 16, 14),
+            p.theme.muted,
+            "Reordenar: el motor no expone ReorderScene.",
+            font::PX_META,
+            false,
+        );
         p.button(
             Area(panel.0 + 8, panel.bottom() - 30, 28, 22),
             "+",

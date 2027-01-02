@@ -264,10 +264,21 @@ pub(crate) fn handle_design_action(action: u32) -> bool {
     }
 }
 
-fn fill(ui: &mut RenderedUi, width: usize, height: usize, x: i32, y: i32, w: i32, h: i32, color: u32) {
+#[allow(clippy::too_many_arguments)]
+fn fill(
+    ui: &mut RenderedUi,
+    width: usize,
+    height: usize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: u32,
+) {
     rectangle(&mut ui.pixels, width, height, x, y, w, h, color);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn label(
     ui: &mut RenderedUi,
     width: usize,
@@ -300,6 +311,7 @@ fn hit(ui: &mut RenderedUi, x: i32, y: i32, w: i32, h: i32, action: UiHit) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn button(
     ui: &mut RenderedUi,
     width: usize,
@@ -314,7 +326,16 @@ fn button(
     action: Option<UiHit>,
 ) {
     fill(ui, width, height, x, y, w, h, fill_color);
-    label(ui, width, height, x + 8, y + (h - 13) / 2, w - 12, ink, text);
+    label(
+        ui,
+        width,
+        height,
+        x + 8,
+        y + (h - 13) / 2,
+        w - 12,
+        ink,
+        text,
+    );
     if let Some(action) = action {
         hit(ui, x, y, w, h, action);
     }
@@ -347,11 +368,23 @@ fn ascii(text: &str) -> String {
 fn tokens(dark: bool) -> (u32, u32, u32, u32, u32, u32, u32) {
     if dark {
         (
-            0x001a_1b1e, 0x0024_262b, 0x002c_2f36, 0x00f3_ede4, 0x00b7_afa4, 0x006b_8cff, 0x00ff_6a5a,
+            0x001a_1b1e,
+            0x0024_262b,
+            0x002c_2f36,
+            0x00f3_ede4,
+            0x00b7_afa4,
+            0x006b_8cff,
+            0x00ff_6a5a,
         )
     } else {
         (
-            0x00f4_efe6, 0x00ff_f9f1, 0x00ff_ffff, 0x001c_1915, 0x005e_574e, 0x001f_4fd6, 0x00d6_3b2f,
+            0x00f4_efe6,
+            0x00ff_f9f1,
+            0x00ff_ffff,
+            0x001c_1915,
+            0x005e_574e,
+            0x001f_4fd6,
+            0x00d6_3b2f,
         )
     }
 }
@@ -552,16 +585,7 @@ fn draw_source_tools(
     let widgets = &snapshot.layout.widgets;
     let start = with_state(|s| s.source_scroll).min(widgets.len().saturating_sub(1));
     let mut y = (height as i32 - 108) - 120;
-    fill(
-        ui,
-        width,
-        height,
-        12,
-        y - 18,
-        left - 28,
-        16,
-        raised,
-    );
+    fill(ui, width, height, 12, y - 18, left - 28, 16, raised);
     label(
         ui,
         width,
@@ -1023,10 +1047,28 @@ fn draw_search(
     let h = 320;
     let x = (width as i32 - w) / 2;
     let y = (height as i32 - h) / 2;
-    fill(ui, width, height, 0, 0, width as i32, height as i32, 0x0066_5a4c);
+    fill(
+        ui,
+        width,
+        height,
+        0,
+        0,
+        width as i32,
+        height as i32,
+        0x0066_5a4c,
+    );
     hit(ui, 0, 0, width as i32, height as i32, UiHit::Design(401));
     fill(ui, width, height, x, y, w, h, raised);
-    label(ui, width, height, x + 16, y + 12, w - 32, accent, "Buscar nodo");
+    label(
+        ui,
+        width,
+        height,
+        x + 16,
+        y + 12,
+        w - 32,
+        accent,
+        "Buscar nodo",
+    );
     let query = if snapshot.palette_query.is_empty() {
         "Escribe para filtrar".into()
     } else {
@@ -1114,7 +1156,16 @@ fn draw_settings(
         return;
     }
     let (_bg, raised, card, ink, muted, accent, program) = tokens(dark);
-    fill(ui, width, height, 0, 0, width as i32, height as i32, 0x0066_5a4c);
+    fill(
+        ui,
+        width,
+        height,
+        0,
+        0,
+        width as i32,
+        height as i32,
+        0x0066_5a4c,
+    );
     hit(ui, 0, 0, width as i32, height as i32, UiHit::Design(401));
     let x = 40;
     let y = 40;
@@ -1174,7 +1225,11 @@ fn draw_settings(
                 ink,
                 &format!(
                     "Grabacion: {} | bytes {} | fps {}",
-                    if snapshot.recording { "ACTIVA" } else { "parada" },
+                    if snapshot.recording {
+                        "ACTIVA"
+                    } else {
+                        "parada"
+                    },
                     snapshot.bytes_written,
                     snapshot.recording_metrics.fps
                 ),
@@ -1189,7 +1244,11 @@ fn draw_settings(
                 32,
                 program,
                 0x00ff_ffff,
-                if snapshot.recording { "Detener" } else { "Grabar" },
+                if snapshot.recording {
+                    "Detener"
+                } else {
+                    "Grabar"
+                },
                 Some(UiHit::Design(3)),
             );
             label(
@@ -1222,11 +1281,7 @@ fn draw_settings(
                     32,
                     card,
                     ink,
-                    &format!(
-                        "{} {}",
-                        kind.name(),
-                        if enabled { "ON" } else { "OFF" }
-                    ),
+                    &format!("{} {}", kind.name(), if enabled { "ON" } else { "OFF" }),
                     Some(UiHit::ModuleToggle(kind)),
                 );
                 button(
@@ -1324,9 +1379,7 @@ fn draw_settings(
                     ink,
                     &ascii(&format!(
                         "Nodo {} | codec {} | {} kbps",
-                        inspector.title,
-                        inspector.params.codec,
-                        inspector.params.bitrate_kbps
+                        inspector.title, inspector.params.codec, inspector.params.bitrate_kbps
                     )),
                 );
             }
@@ -1607,7 +1660,16 @@ fn draw_error_log(ui: &mut RenderedUi, width: usize, height: usize, dark: bool) 
     let x = (width as i32 - w) / 2;
     let y = (height as i32 - h) / 2;
     fill(ui, width, height, x, y, w, h, raised);
-    label(ui, width, height, x + 16, y + 12, 200, accent, "Registro de errores");
+    label(
+        ui,
+        width,
+        height,
+        x + 16,
+        y + 12,
+        200,
+        accent,
+        "Registro de errores",
+    );
     let errors = with_state(|s| s.errors.clone());
     if errors.is_empty() {
         label(

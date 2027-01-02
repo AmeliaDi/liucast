@@ -995,7 +995,9 @@ impl Interaction {
                 return;
             }
             if key == Key::Escape
-                && (screens::settings_open() || screens::error_log_open() || screens::context_open())
+                && (screens::settings_open()
+                    || screens::error_log_open()
+                    || screens::context_open())
             {
                 screens::close_overlays();
                 self.redraw = true;
