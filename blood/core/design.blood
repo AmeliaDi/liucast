@@ -268,7 +268,7 @@ pub fn render(input: [u32], mut output: [u32]) -> i32 {
     if live {
         for i in 0..input[17] {
             let row_y = top + 192 + i * 40
-            if row_y + 36 < bottom - 52 {
+            if row_y + 36 < bottom - 128 {
                 live_control(mut out, input, labels[i + 2], 16, row_y, state[0] - 32, card(dark), 10 + i, ink(dark))
             }
         }

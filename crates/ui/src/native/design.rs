@@ -1674,4 +1674,86 @@ mod tests {
         }
         eprintln!("RSS before/after kB: {:?}/{:?}; fixture frames shared, no recording or physical capture", rss_before, liucast_sys::rss_kb());
     }
+
+    #[test]
+    fn live_buscar_and_error_log_use_distinct_hits() {
+        screens::reset();
+        let snapshot = UiSnapshot::from_core(&UiCore::default());
+        let state = transition(initial_state(), 24, 0, 0).unwrap();
+        let ui = render_live(&snapshot, state, 1280, 720).unwrap();
+        let buscar = ui
+            .hitmap
+            .regions
+            .iter()
+            .find(|region| region.hit == UiHit::Design(39))
+            .expect("Buscar");
+        let errores = ui
+            .hitmap
+            .regions
+            .iter()
+            .find(|region| region.hit == UiHit::Design(54))
+            .expect("Errores");
+        assert_ne!(buscar.rect.y, errores.rect.y);
+        let mut interaction = Interaction::new();
+        interaction.set_design_mode(true, [1280, 720]);
+        let mut events = VecDeque::new();
+        let bx = buscar.rect.x as i32 + 8;
+        let by = buscar.rect.y as i32 + 8;
+        interaction.pointer_down(&ui.hitmap, bx, by, &mut events);
+        assert_eq!(
+            events.pop_front(),
+            Some(crate::UiEvent::DesignAction {
+                action: 39,
+                x: bx as u32,
+                y: by as u32,
+                size: [1280, 720]
+            })
+        );
+        assert!(!screens::error_log_open());
+        let ui = render_live(&snapshot, state, 1280, 720).unwrap();
+        let errores = ui
+            .hitmap
+            .regions
+            .iter()
+            .find(|region| region.hit == UiHit::Design(54))
+            .expect("Errores");
+        events.clear();
+        interaction.pointer_down(
+            &ui.hitmap,
+            errores.rect.x as i32 + 8,
+            errores.rect.y as i32 + 8,
+            &mut events,
+        );
+        assert!(events.is_empty());
+        assert!(screens::error_log_open());
+        screens::close_overlays();
+        screens::reset();
+    }
+
+    #[test]
+    fn live_1280_fuentes_and_inspector_hits_stay_inside_their_panels() {
+        screens::reset();
+        let snapshot = UiSnapshot::from_core(&UiCore::default());
+        let state = transition(initial_state(), 24, 0, 0).unwrap();
+        let ui = render_live(&snapshot, state, 1280, 720).unwrap();
+        let left = f64::from(state[0]);
+        let right = 1280.0 - f64::from(state[1]);
+        let bottom = 720.0 - 108.0;
+        for region in &ui.hitmap.regions {
+            if matches!(region.hit, UiHit::SelectListedNode(_)) {
+                assert!(region.rect.x >= 0.0 && region.rect.x + region.rect.width <= left);
+                assert!(region.rect.y + region.rect.height <= bottom - 48.0);
+            }
+            if matches!(region.hit, UiHit::InspectorRow(_, _)) {
+                assert!(region.rect.x >= right);
+                assert!(region.rect.y + region.rect.height <= bottom);
+            }
+        }
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
+            .any(|region| matches!(region.hit, UiHit::SelectListedNode(_))));
+        screens::reset();
+    }
 }

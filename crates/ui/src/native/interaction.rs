@@ -110,6 +110,63 @@ enum PointerAction {
     },
     /// Marquee box selection over empty graph canvas.
     Marquee,
+    SourceDrag {
+        #[allow(dead_code)]
+        id: u64,
+    },
+    SourceResize {
+        id: u64,
+    },
+    ThemeSlider {
+        token: u8,
+        channel: u8,
+        track_x: i32,
+        track_w: i32,
+    },
+}
+
+fn widget_canvas_origin(hitmap: &HitMap, id: u64, x: i32, y: i32) -> Option<(f64, f64)> {
+    let point = Point::new(f64::from(x), f64::from(y));
+    let video = if hitmap.preview_video.contains(point) {
+        hitmap.preview_video
+    } else if hitmap.program_video.contains(point) {
+        hitmap.program_video
+    } else {
+        return None;
+    };
+    let region = hitmap.regions.iter().rev().find(|region| {
+        region.hit == UiHit::SourceMove(id)
+            && video.contains(Point::new(region.rect.x + 1.0, region.rect.y + 1.0))
+    })?;
+    if video.width <= 0.0 || video.height <= 0.0 {
+        return None;
+    }
+    let nx = ((region.rect.x - video.x) / video.width).clamp(0.0, 1.0);
+    let ny = ((region.rect.y - video.y) / video.height).clamp(0.0, 1.0);
+    Some((
+        nx * f64::from(hitmap.canvas_size.0.max(1)),
+        ny * f64::from(hitmap.canvas_size.1.max(1)),
+    ))
+}
+
+fn monitor_to_canvas(hitmap: &HitMap, x: i32, y: i32) -> Option<(f64, f64)> {
+    let point = Point::new(f64::from(x), f64::from(y));
+    let video = if hitmap.preview_video.contains(point) {
+        hitmap.preview_video
+    } else if hitmap.program_video.contains(point) {
+        hitmap.program_video
+    } else {
+        return None;
+    };
+    if video.width <= 0.0 || video.height <= 0.0 {
+        return None;
+    }
+    let nx = ((f64::from(x) - video.x) / video.width).clamp(0.0, 1.0);
+    let ny = ((f64::from(y) - video.y) / video.height).clamp(0.0, 1.0);
+    Some((
+        nx * f64::from(hitmap.canvas_size.0.max(1)),
+        ny * f64::from(hitmap.canvas_size.1.max(1)),
+    ))
 }
 
 fn clamp_window(hitmap: &HitMap, x: i32, y: i32) -> (i32, i32) {
@@ -492,6 +549,56 @@ impl Interaction {
             UiHit::SceneAdd => out.push_back(UiEvent::CreateScene),
             UiHit::SceneDup(id) => out.push_back(UiEvent::DuplicateScene(id)),
             UiHit::SceneRename(id) => out.push_back(UiEvent::BeginRenameScene(id)),
+            UiHit::SelectListedNode(id) => out.push_back(UiEvent::SelectNode(id)),
+            UiHit::SourceMove(id) => {
+                if let Some((cx, cy)) = monitor_to_canvas(hitmap, x, y) {
+                    out.push_back(UiEvent::BeginDrag {
+                        widget: id,
+                        x: cx,
+                        y: cy,
+                    });
+                    self.pointer = Some(PointerAction::SourceDrag { id });
+                }
+            }
+            UiHit::SourceResize(id) => {
+                self.pointer = Some(PointerAction::SourceResize { id });
+            }
+            UiHit::SourceHide(id) => {
+                out.push_back(UiEvent::SetSourceVisible {
+                    source: id,
+                    visible: false,
+                });
+            }
+            UiHit::ThemeToken(index) => {
+                if let Some(name) = theme::editor_tokens().get(index as usize) {
+                    theme::editor_begin();
+                    chrome::select_theme_token(name);
+                }
+            }
+            UiHit::ThemeSlider { token, channel } => {
+                let track = hitmap
+                    .regions
+                    .iter()
+                    .rev()
+                    .find(|region| region.hit == UiHit::ThemeSlider { token, channel })
+                    .map(|region| (region.rect.x as i32, region.rect.width as i32));
+                if let Some((track_x, track_w)) = track {
+                    screens::apply_theme_slider(token, channel, x, track_x, track_w);
+                    self.pointer = Some(PointerAction::ThemeSlider {
+                        token,
+                        channel,
+                        track_x,
+                        track_w,
+                    });
+                }
+            }
+            UiHit::ThemeApply => {
+                chrome::apply_theme_editor();
+            }
+            UiHit::ThemeCancel => {
+                chrome::close_theme_editor();
+                screens::close_overlays();
+            }
             UiHit::InspectorRow(control, action) => {
                 if let Some(node) = hitmap.inspector_node {
                     match action {
@@ -700,6 +807,45 @@ impl Interaction {
             };
             out.push_back(UiEvent::UpdateMarquee { x: gx, y: gy });
             self.redraw = true;
+            return;
+        }
+        if let PointerAction::SourceDrag { .. } = action {
+            if let Some((cx, cy)) = monitor_to_canvas(hitmap, x, y) {
+                if matches!(out.back(), Some(UiEvent::DragTo { .. })) {
+                    out.pop_back();
+                }
+                out.push_back(UiEvent::DragTo { x: cx, y: cy });
+            }
+            self.redraw = true;
+            return;
+        }
+        if let PointerAction::SourceResize { id } = *action {
+            if let (Some((cx, cy)), Some((ox, oy))) = (
+                monitor_to_canvas(hitmap, x, y),
+                widget_canvas_origin(hitmap, id, x, y),
+            ) {
+                if matches!(out.back(), Some(UiEvent::ResizeSource { source, .. }) if *source == id)
+                {
+                    out.pop_back();
+                }
+                out.push_back(UiEvent::ResizeSource {
+                    source: id,
+                    width: (cx - ox).max(16.0),
+                    height: (cy - oy).max(16.0),
+                });
+            }
+            self.redraw = true;
+            return;
+        }
+        if let PointerAction::ThemeSlider {
+            token,
+            channel,
+            track_x,
+            track_w,
+        } = *action
+        {
+            screens::apply_theme_slider(token, channel, x, track_x, track_w);
+            self.redraw = true;
         }
     }
 
@@ -710,9 +856,12 @@ impl Interaction {
                 PointerAction::NodalDrag { .. } => {
                     out.push_back(UiEvent::EndNodeDrag { commit: true })
                 }
+                PointerAction::SourceDrag { .. } => out.push_back(UiEvent::EndDrag),
                 PointerAction::Pan { .. }
                 | PointerAction::Panels { .. }
-                | PointerAction::DesignResize(_) => {}
+                | PointerAction::DesignResize(_)
+                | PointerAction::SourceResize { .. }
+                | PointerAction::ThemeSlider { .. } => {}
             }
 
             self.redraw = true;
@@ -993,6 +1142,26 @@ impl Interaction {
                 out.push_back(UiEvent::TogglePalette);
                 self.redraw = true;
                 return;
+            }
+            if screens::theme_editor_active() {
+                match key {
+                    Key::Backspace => {
+                        chrome::theme_editor_backspace();
+                        self.redraw = true;
+                        return;
+                    }
+                    Key::Enter => {
+                        let _ = chrome::commit_theme_token();
+                        theme::apply_draft();
+                        self.redraw = true;
+                        return;
+                    }
+                    Key::Char(ch) if chrome::theme_editor_char(ch) => {
+                        self.redraw = true;
+                        return;
+                    }
+                    _ => {}
+                }
             }
             if key == Key::Escape
                 && (screens::settings_open()

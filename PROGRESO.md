@@ -1,14 +1,17 @@
 # LiuCast: diagnóstico y avance del estudio
 
-Fecha de corte: 2027-01-01. Estado: **ramas de rebuild UI fusionadas en `ui-integracion`; la UI no está aprobada**.
+Fecha de corte: 2027-01-01. Estado: **rebuild UI e integración Blood en `main` local; la UI no está aprobada**.
 
 ## Estado actual y siguientes pasos
 
+- **`main` local.** Fast-forward a `ui-integracion` tras higiene.
+  Incluye Blood 0.0.30 y el rebuild UI. Sin push: las reglas del
+  proyecto lo prohíben. El checkout del usuario en `ui-nueva-casual`
+  no se tocó. La aprobación visual sigue pendiente.
 - **Integración UI.** Rama `ui-integracion` en
-  `/home/marcy/Desktop/liucast test/wt-ui-integracion`. El checkout
-  del usuario en `ui-nueva-casual` no se tocó. `liucast ui` abre una
-  ventana Wayland 1280×720. Studio Lite queda en `--studio-lite`.
-  No se analizaron capturas. La aprobación visual sigue pendiente.
+  `/home/marcy/Desktop/liucast test/wt-ui-integracion`. `liucast ui`
+  abre una ventana Wayland 1280×720. Studio Lite queda en
+  `--studio-lite`. No se analizaron capturas.
 - **Integración Blood.** Rama `integracion-blood` en
   `/home/marcy/Desktop/liucast test/wt-integracion-blood`.
 - [Motor DAG](docs/phase1-dag-obs.md): planificación hasta ABI v43, kernels
@@ -29,6 +32,32 @@ Fecha de corte: 2027-01-01. Estado: **ramas de rebuild UI fusionadas en `ui-inte
   probar. EMITIR sigue deshabilitado. Sin dependencias C nuevas.
 
 Las secciones numeradas conservan el historial, no el estado vigente.
+
+## 30. Higiene y fast-forward local de `main`
+
+2027-01-01. Worktree `/home/marcy/Desktop/liucast test/wt-ui-integracion`.
+Sin push, sin `.ok`, sin secretos, sin emisión real, sin analizar
+capturas y sin tocar el checkout sucio del usuario.
+
+Higiene posterior al cableado: Buscar (hit 39) ya no abre el registro
+de errores; Errores usa hit 54; la lista Fuentes tiene scroll y usa
+títulos de nodo; PREVIEW/PROGRAM muestran chrome de widget para
+mover, redimensionar y ocultar; Ajustes → Tema expone sliders RGB
+del editor de tokens. Studio Lite sigue rasterizando 1:1 a escala
+física 100. Clippy `type_complexity` en `monitor_wells` quedó
+factorizado.
+
+| Paso | verify | matrix |
+|---|---|---|
+| Higiene post-integración | PASS | 4/4 |
+
+`main` avanzó en local por fast-forward. `origin/main` no se actualizó.
+
+**probado:** tests UI 68, verify, matrix 4/4, hits de Buscar/Errores/
+Fuentes/sliders.
+**sin probar:** arrastre real de widgets en ventana nativa, Win32,
+ARM64 runtime, aspecto de capturas.
+**pendiente:** revisión humana. No se declara la UI aprobada.
 
 ## 29. Integración del rebuild UI en `ui-integracion`
 
@@ -71,10 +100,9 @@ pantalla completa, LUT A/B, ReorderScene, atajos y editor de tokens.
 
 Sigue deshabilitado con motivo: FADE, EMITIR, pantalla completa,
 reordenar escenas, LUT A/B, dual 9:16 (solo CLI), reasignar atajos,
-sliders de tokens, nodo ESCALA, selector de perfiles.
+nodo ESCALA, selector de perfiles.
 
-Pendiente de dueño: Buscar (hit 39) lo consume el registro de errores
-en `screens.rs`; Studio Lite sigue forzando `physical.scale = 100`;
+Pendiente de dueño: Studio Lite sigue forzando escala física 100;
 el banner stdout sigue anunciando atajos Lite; portal de captura;
 Win32 y ARM64 en runtime; nitidez de píxeles (sin análisis de imagen).
 

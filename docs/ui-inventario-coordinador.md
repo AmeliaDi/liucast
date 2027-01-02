@@ -633,7 +633,7 @@ the coordinator view after merging `ui-components`, `ui-render`,
 | FreeType coverage blend in `draw_text_ex` | done in code; pixel sharpness **sin probar** |
 | Casual preview via `preview.rs` | done in code |
 | `PREVIEW_MAX_*` 1920×1080 | done |
-| `MoveSource` / `ResizeSource` / `SetSourceVisible` in `main.rs` | engine wired; casual video-drag chrome still **missing** |
+| `MoveSource` / `ResizeSource` / `SetSourceVisible` in `main.rs` | engine wired; casual widget chrome on monitors **present+wired** after hygiene |
 | Spanish labels / Blood `glyph` | printable Unicode kept; live accent paint **sin probar** |
 | dlopen FreeType / Wayland | kept; no new Rust crates |
 
@@ -649,16 +649,17 @@ the coordinator view after merging `ui-components`, `ui-render`,
 | Scene create / rename / duplicate | **present+wired** (hits 32/33/34) |
 | Reorder scenes | **present+disabled**: motor sin ReorderScene |
 | Hide / lock layers | **present+wired** via layer hits |
-| Search / catalog | Tab / Ctrl+F **present+wired**; top-bar Buscar hit 39 is **swallowed** by error-log handler |
+| Search / catalog | Tab / Ctrl+F / Buscar hit 39 **present+wired**; Errores is hit 54 |
 | Inspector rows | **present+wired** with scroll; LUT A/B **present+disabled** |
 | Mixer system / solo / filters | **present+wired** |
 | Widgets beyond text | **present+wired** via search |
 | Settings pages | **present+wired** |
 | EMITIR | **present+disabled**: falta puente RTMPS local |
-| Theme toggle + `.lct` catalog | **present+wired**; live token sliders **present+disabled** |
+| Theme toggle + `.lct` catalog | **present+wired**; live RGB token sliders **present+wired** on Ajustes → Tema |
 | First use | **present+wired** as steps 1–4 |
 | Empty lists | copy present: capas, búsqueda, errores |
-| Move/resize source on video | engine wired; casual drag chrome **missing** |
+| Move/resize source on video | **present+wired** widget chrome on PREVIEW/PROGRAM; live drag **sin probar** |
+| Fuentes list | **present+wired** with scroll; rows use node titles |
 | Escala node | **present+disabled** |
 | Profile picker | **present+disabled**: usar `--workspace` |
 | Shortcut remap | **present+disabled** |
@@ -667,7 +668,7 @@ the coordinator view after merging `ui-components`, `ui-render`,
 
 | Item | Mark |
 |---|---|
-| `physical.scale = 100` in `nodal/mod.rs` | still forced |
+| `physical.scale = 100` in `nodal/mod.rs` | still forced; Lite rasters 1:1 at physical size |
 | Lite mix-strip / inspector clip / hit sizes | not re-walked this pass |
 
 ### Captures (saved, not opened)

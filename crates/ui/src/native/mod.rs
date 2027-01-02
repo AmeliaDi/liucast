@@ -262,6 +262,19 @@ pub(crate) enum UiHit {
     SceneAdd,
     SceneDup(u64),
     SceneRename(u64),
+    /// Casual fuentes list row; selects the engine node without starting a graph drag.
+    SelectListedNode(u64),
+    /// Widget chrome on PREVIEW/PROGRAM: move, resize, hide.
+    SourceMove(u64),
+    SourceResize(u64),
+    SourceHide(u64),
+    ThemeToken(u8),
+    ThemeSlider {
+        token: u8,
+        channel: u8,
+    },
+    ThemeApply,
+    ThemeCancel,
 }
 
 /// Action owned by one extended inspector row.
@@ -315,6 +328,12 @@ pub(crate) struct HitMap {
     pub inspector_steps: Vec<(InspectorControl, i32)>,
     pub inspector_codec: Option<u8>,
     pub search_at: (i32, i32),
+    /// Fitted PREVIEW video rect in window pixels; empty when the casual studio is closed.
+    pub preview_video: Rect,
+    /// Fitted PROGRAM video rect in window pixels.
+    pub program_video: Rect,
+    /// Active canvas size used to map monitor pointers onto widget coordinates.
+    pub canvas_size: (u32, u32),
 }
 
 impl Default for HitMap {
@@ -334,6 +353,9 @@ impl Default for HitMap {
             inspector_steps: Vec::new(),
             inspector_codec: None,
             search_at: (240, 280),
+            preview_video: Rect::default(),
+            program_video: Rect::default(),
+            canvas_size: (1920, 1080),
         }
     }
 }
@@ -595,7 +617,7 @@ fn centered_text(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fit_canvas(spec_width: u32, spec_height: u32, available: Rect) -> Rect {
+pub(crate) fn fit_canvas(spec_width: u32, spec_height: u32, available: Rect) -> Rect {
     // Robustness: a container squeezed to (near) zero by window resize or an
     // oversized panel must yield an empty, non-negative rect instead of one
     // with negative size that every downstream blit would have to re-guard.

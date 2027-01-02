@@ -41,6 +41,8 @@ struct ScreenState {
     program_actual: bool,
     inspector_scroll: usize,
     source_scroll: usize,
+    fuente_scroll: usize,
+    theme_token_scroll: usize,
     first_use_step: u8,
     errors: Vec<String>,
     last_status: String,
@@ -60,6 +62,8 @@ impl Default for ScreenState {
             program_actual: false,
             inspector_scroll: 0,
             source_scroll: 0,
+            fuente_scroll: 0,
+            theme_token_scroll: 0,
             first_use_step: 1,
             errors: Vec::new(),
             last_status: String::new(),
@@ -105,11 +109,15 @@ pub(crate) fn program_actual() -> bool {
 }
 
 pub(crate) fn toggle_settings() {
-    with_state(|state| {
+    let closing = with_state(|state| {
         state.settings_open = !state.settings_open;
         state.context_menu = None;
         state.error_log_open = false;
+        !state.settings_open
     });
+    if closing {
+        chrome::close_theme_editor();
+    }
 }
 
 pub(crate) fn close_overlays() {
@@ -118,6 +126,7 @@ pub(crate) fn close_overlays() {
         state.error_log_open = false;
         state.context_menu = None;
     });
+    chrome::close_theme_editor();
 }
 
 pub(crate) fn toggle_error_log() {
@@ -170,6 +179,26 @@ pub(crate) fn scroll_sources(delta: i32) {
     });
 }
 
+pub(crate) fn scroll_fuentes(delta: i32) {
+    with_state(|state| {
+        if delta < 0 {
+            state.fuente_scroll = state.fuente_scroll.saturating_sub((-delta) as usize);
+        } else {
+            state.fuente_scroll = state.fuente_scroll.saturating_add(delta as usize);
+        }
+    });
+}
+
+fn scroll_theme_tokens(delta: i32) {
+    with_state(|state| {
+        if delta < 0 {
+            state.theme_token_scroll = state.theme_token_scroll.saturating_sub((-delta) as usize);
+        } else {
+            state.theme_token_scroll = state.theme_token_scroll.saturating_add(delta as usize);
+        }
+    });
+}
+
 pub(crate) fn advance_first_use() {
     with_state(|state| {
         state.first_use_step = (state.first_use_step + 1).min(5);
@@ -205,10 +234,6 @@ pub(crate) fn handle_design_action(action: u32) -> bool {
             close_overlays();
             false
         }
-        39 => {
-            toggle_error_log();
-            true
-        }
         47 => {
             toggle_preview_actual();
             true
@@ -228,7 +253,23 @@ pub(crate) fn handle_design_action(action: u32) -> bool {
             true
         }
         54 => {
-            set_settings_page(11);
+            toggle_error_log();
+            true
+        }
+        287 => {
+            scroll_fuentes(-1);
+            true
+        }
+        288 => {
+            scroll_fuentes(1);
+            true
+        }
+        289 => {
+            scroll_theme_tokens(-1);
+            true
+        }
+        290 => {
+            scroll_theme_tokens(1);
             true
         }
         270..=281 => {
@@ -435,7 +476,9 @@ pub(crate) fn overlay_live(
 
     let dark = state[7] & 1 != 0;
     draw_monitor_tools(ui, snapshot, state, width, height, dark);
+    draw_source_chrome(ui, snapshot, state, width, height, dark);
     draw_scene_tools(ui, snapshot, state, width, height, dark);
+    draw_fuentes_list(ui, snapshot, state, width, height, dark);
     draw_source_tools(ui, snapshot, state, width, height, dark);
     draw_inspector_rows(ui, snapshot, state, width, height, dark);
     draw_mixer_extras(ui, snapshot, width, height, dark);
@@ -537,6 +580,234 @@ fn node_for_crop(snapshot: &UiSnapshot) -> Option<u64> {
     snapshot.selected_node
 }
 
+type MonitorWell = (i32, i32, i32, i32);
+
+fn monitor_wells(width: usize, monitors: i32) -> (MonitorWell, MonitorWell) {
+    let mw = ((width as i32) - 128 - 40) / 2;
+    let preview = (20, 86, mw - 16, monitors - 46);
+    let program = (width as i32 - mw - 12 + 8, 86, mw - 16, monitors - 46);
+    (preview, program)
+}
+
+fn canvas_spec(snapshot: &UiSnapshot) -> Option<(u32, u32)> {
+    snapshot
+        .canvases
+        .iter()
+        .find(|canvas| canvas.id == snapshot.active_canvas)
+        .map(|canvas| (canvas.width, canvas.height))
+}
+
+fn draw_source_chrome(
+    ui: &mut RenderedUi,
+    snapshot: &UiSnapshot,
+    state: [u32; 8],
+    width: usize,
+    height: usize,
+    dark: bool,
+) {
+    let (_bg, _raised, card, ink, muted, accent, program) = tokens(dark);
+    let ((px, py, pw, ph), (gx, gy, gw, gh)) = monitor_wells(width, state[2] as i32);
+    let Some((cw, ch)) = canvas_spec(snapshot) else {
+        ui.hitmap.preview_video = liucast_core::Rect::default();
+        ui.hitmap.program_video = liucast_core::Rect::default();
+        return;
+    };
+    let preview = super::super::fit_canvas(
+        cw,
+        ch,
+        liucast_core::Rect::new(f64::from(px), f64::from(py), f64::from(pw), f64::from(ph)),
+    );
+    let program_video = super::super::fit_canvas(
+        cw,
+        ch,
+        liucast_core::Rect::new(f64::from(gx), f64::from(gy), f64::from(gw), f64::from(gh)),
+    );
+    ui.hitmap.preview_video = preview;
+    ui.hitmap.program_video = program_video;
+    ui.hitmap.canvas_size = (cw, ch);
+    if snapshot.layout.widgets.is_empty() {
+        return;
+    }
+    for video in [preview, program_video] {
+        if video.width < 8.0 || video.height < 8.0 {
+            continue;
+        }
+        for widget in &snapshot.layout.widgets {
+            let Some(placement) = widget.placement(snapshot.active_canvas) else {
+                continue;
+            };
+            if !placement.visible {
+                continue;
+            }
+            let x = video.x + placement.rect.x * video.width;
+            let y = video.y + placement.rect.y * video.height;
+            let w = (placement.rect.width * video.width).max(8.0);
+            let h = (placement.rect.height * video.height).max(8.0);
+            let selected = snapshot.selected_widget == Some(widget.id);
+            let color = if selected { accent } else { program };
+            outline_rect(
+                ui, width, height, x as i32, y as i32, w as i32, h as i32, color,
+            );
+            label(
+                ui,
+                width,
+                height,
+                x as i32 + 4,
+                y as i32 + 2,
+                (w as i32 - 40).max(8),
+                ink,
+                widget_kind_label(widget.kind),
+            );
+            if placement.locked {
+                label(
+                    ui,
+                    width,
+                    height,
+                    x as i32 + 4,
+                    y as i32 + 16,
+                    (w as i32 - 8).max(8),
+                    muted,
+                    "bloqueado",
+                );
+                continue;
+            }
+            hit(
+                ui,
+                x as i32,
+                y as i32,
+                w as i32,
+                h as i32,
+                UiHit::SourceMove(widget.id),
+            );
+            let hx = (x + w - 12.0) as i32;
+            let hy = (y + h - 12.0) as i32;
+            fill(ui, width, height, hx, hy, 12, 12, card);
+            hit(ui, hx, hy, 12, 12, UiHit::SourceResize(widget.id));
+            button(
+                ui,
+                width,
+                height,
+                (x + w - 28.0) as i32,
+                y as i32,
+                24,
+                18,
+                card,
+                ink,
+                "O",
+                Some(UiHit::SourceHide(widget.id)),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn outline_rect(
+    ui: &mut RenderedUi,
+    width: usize,
+    height: usize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: u32,
+) {
+    fill(ui, width, height, x, y, w, 2, color);
+    fill(ui, width, height, x, y + h - 2, w, 2, color);
+    fill(ui, width, height, x, y, 2, h, color);
+    fill(ui, width, height, x + w - 2, y, 2, h, color);
+}
+
+fn draw_fuentes_list(
+    ui: &mut RenderedUi,
+    snapshot: &UiSnapshot,
+    state: [u32; 8],
+    width: usize,
+    height: usize,
+    dark: bool,
+) {
+    let (_bg, raised, card, ink, muted, accent, _program) = tokens(dark);
+    let top = 56 + state[2] as i32;
+    let bottom = height as i32 - 108;
+    let left = state[0] as i32;
+    let list_top = top + 188;
+    let list_bottom = bottom - 86;
+    fill(
+        ui,
+        width,
+        height,
+        12,
+        list_top,
+        left - 28,
+        (list_bottom - list_top).max(8),
+        raised,
+    );
+    let nodes = &snapshot.graph.nodes;
+    if nodes.is_empty() {
+        label(
+            ui,
+            width,
+            height,
+            16,
+            list_top + 8,
+            left - 36,
+            muted,
+            "Sin fuentes. Usa Anadir o Buscar.",
+        );
+        return;
+    }
+    let row_h = 28;
+    let visible = ((list_bottom - list_top - 24) / row_h).max(1) as usize;
+    let start = with_state(|s| s.fuente_scroll).min(nodes.len().saturating_sub(1));
+    if nodes.len() > visible {
+        button(
+            ui,
+            width,
+            height,
+            left - 80,
+            list_top,
+            28,
+            22,
+            card,
+            ink,
+            "^",
+            Some(UiHit::Design(287)),
+        );
+        button(
+            ui,
+            width,
+            height,
+            left - 48,
+            list_top,
+            28,
+            22,
+            card,
+            ink,
+            "v",
+            Some(UiHit::Design(288)),
+        );
+    }
+    for (index, node) in nodes.iter().skip(start).take(visible).enumerate() {
+        let y = list_top + 22 + index as i32 * row_h;
+        if y + row_h > list_bottom {
+            break;
+        }
+        let selected = snapshot.selected_node == Some(node.id);
+        button(
+            ui,
+            width,
+            height,
+            16,
+            y,
+            left - 36,
+            24,
+            if selected { accent } else { card },
+            if selected { 0x00ff_ffff } else { ink },
+            &ascii(&node.title),
+            Some(UiHit::SelectListedNode(node.id)),
+        );
+    }
+}
+
 fn draw_scene_tools(
     ui: &mut RenderedUi,
     snapshot: &UiSnapshot,
@@ -578,7 +849,7 @@ fn draw_source_tools(
     let left = state[0] as i32;
     let widgets = &snapshot.layout.widgets;
     let start = with_state(|s| s.source_scroll).min(widgets.len().saturating_sub(1));
-    let mut y = (height as i32 - 108) - 120;
+    let mut y = bottom - 80;
     fill(ui, width, height, 12, y - 18, left - 28, 16, raised);
     label(
         ui,
@@ -594,8 +865,8 @@ fn draw_source_tools(
             "Capas del lienzo"
         },
     );
-    for widget in widgets.iter().skip(start).take(3) {
-        if y + 36 >= bottom - 52 {
+    for widget in widgets.iter().skip(start).take(1) {
+        if y + 28 >= bottom - 50 {
             break;
         }
         let placement = widget.placement(snapshot.active_canvas);
@@ -745,7 +1016,7 @@ fn draw_inspector_rows(
     );
     let scroll = with_state(|s| s.inspector_scroll);
     let row_h = 28;
-    let visible = ((bottom - top - 210) / row_h).max(1) as usize;
+    let visible = ((bottom - top - 200) / row_h).max(1) as usize;
     button(
         ui,
         width,
@@ -774,7 +1045,7 @@ fn draw_inspector_rows(
     );
     for (index, &control) in inspector.rows.iter().skip(scroll).take(visible).enumerate() {
         let y = top + 176 + index as i32 * row_h;
-        if y + row_h > bottom - 12 {
+        if y + row_h > bottom - 16 {
             break;
         }
         label(
@@ -1562,6 +1833,10 @@ fn draw_settings(
             );
         }
         10 => {
+            theme::editor_begin();
+            if !chrome::snapshot().theme_editor_open {
+                chrome::open_theme_editor();
+            }
             let catalog = theme::catalog();
             for (i, (id, name)) in catalog.iter().enumerate().take(6) {
                 button(
@@ -1570,7 +1845,7 @@ fn draw_settings(
                     height,
                     x + 16,
                     body_y + i as i32 * 32,
-                    240,
+                    200,
                     28,
                     card,
                     ink,
@@ -1583,36 +1858,184 @@ fn draw_settings(
                 ui,
                 width,
                 height,
-                x + 272,
+                x + 228,
                 body_y,
-                160,
+                140,
                 32,
                 accent,
                 0x00ff_ffff,
                 "Guardar .lct",
                 Some(UiHit::ThemeSave),
             );
+            button(
+                ui,
+                width,
+                height,
+                x + 376,
+                body_y,
+                120,
+                32,
+                card,
+                ink,
+                "Aplicar",
+                Some(UiHit::ThemeApply),
+            );
+            button(
+                ui,
+                width,
+                height,
+                x + 504,
+                body_y,
+                120,
+                32,
+                card,
+                ink,
+                "Cancelar",
+                Some(UiHit::ThemeCancel),
+            );
             let active = theme::active();
             label(
                 ui,
                 width,
                 height,
-                x + 272,
-                body_y + 44,
-                w - 300,
+                x + 228,
+                body_y + 40,
+                w - 260,
                 ink,
                 &format!("Activo: {}", active.name),
             );
-            label(
+            let names = theme::editor_tokens();
+            let token_scroll =
+                with_state(|s| s.theme_token_scroll).min(names.len().saturating_sub(1));
+            let visible_tokens = 8usize;
+            button(
                 ui,
                 width,
                 height,
-                x + 16,
-                body_y + 200,
-                w - 32,
-                muted,
-                "Editor de tokens en vivo: las APIs actuales cambian y guardan temas .lct; no exponen sliders por token.",
+                x + 228,
+                body_y + 64,
+                28,
+                22,
+                card,
+                ink,
+                "^",
+                Some(UiHit::Design(289)),
             );
+            button(
+                ui,
+                width,
+                height,
+                x + 260,
+                body_y + 64,
+                28,
+                22,
+                card,
+                ink,
+                "v",
+                Some(UiHit::Design(290)),
+            );
+            let selected = chrome::snapshot().theme_editor_token;
+            for (row, name) in names
+                .iter()
+                .skip(token_scroll)
+                .take(visible_tokens)
+                .enumerate()
+            {
+                let index = token_scroll + row;
+                let row_y = body_y + 92 + row as i32 * 28;
+                let color = token_color(name);
+                button(
+                    ui,
+                    width,
+                    height,
+                    x + 228,
+                    row_y,
+                    140,
+                    24,
+                    if selected.as_deref() == Some(*name) {
+                        accent
+                    } else {
+                        card
+                    },
+                    if selected.as_deref() == Some(*name) {
+                        0x00ff_ffff
+                    } else {
+                        ink
+                    },
+                    name,
+                    Some(UiHit::ThemeToken(index as u8)),
+                );
+                fill(ui, width, height, x + 372, row_y + 2, 20, 20, color);
+            }
+            if let Some(name) = selected.as_deref() {
+                let color = token_color(name);
+                let channels = [
+                    ("R", ((color >> 16) & 0xff) as i32, 0u8),
+                    ("G", ((color >> 8) & 0xff) as i32, 1u8),
+                    ("B", (color & 0xff) as i32, 2u8),
+                ];
+                let token_index = names.iter().position(|item| *item == name).unwrap_or(0) as u8;
+                for (i, (label_ch, value, channel)) in channels.into_iter().enumerate() {
+                    let sy = body_y + 92 + i as i32 * 36;
+                    label(ui, width, height, x + 410, sy + 4, 16, ink, label_ch);
+                    let track_x = x + 430;
+                    let track_w = (w - 470).clamp(80, 280);
+                    fill(ui, width, height, track_x, sy + 10, track_w, 8, 0x00e7_dfd2);
+                    fill(
+                        ui,
+                        width,
+                        height,
+                        track_x,
+                        sy + 10,
+                        (value * track_w) / 255,
+                        8,
+                        accent,
+                    );
+                    hit(
+                        ui,
+                        track_x,
+                        sy,
+                        track_w,
+                        28,
+                        UiHit::ThemeSlider {
+                            token: token_index,
+                            channel,
+                        },
+                    );
+                    label(
+                        ui,
+                        width,
+                        height,
+                        track_x + track_w + 8,
+                        sy + 4,
+                        36,
+                        muted,
+                        &value.to_string(),
+                    );
+                }
+                let hex = chrome::snapshot().theme_editor_hex;
+                label(
+                    ui,
+                    width,
+                    height,
+                    x + 410,
+                    body_y + 208,
+                    w - 450,
+                    ink,
+                    &format!("Hex {hex}  escribe #RRGGBB"),
+                );
+            } else {
+                label(
+                    ui,
+                    width,
+                    height,
+                    x + 410,
+                    body_y + 96,
+                    w - 450,
+                    muted,
+                    "Elige un token para editar R, G y B.",
+                );
+            }
         }
         _ => {
             let errors = with_state(|s| s.errors.clone());
@@ -1644,11 +2067,51 @@ fn draw_settings(
     }
 }
 
+fn token_color(name: &str) -> u32 {
+    theme::editor_draft()
+        .and_then(|draft| draft.color_named(name))
+        .or_else(|| theme::editor_get(name))
+        .unwrap_or(0)
+}
+
+pub(crate) fn apply_theme_slider(token: u8, channel: u8, x: i32, track_x: i32, track_w: i32) {
+    let names = theme::editor_tokens();
+    let Some(name) = names.get(token as usize).copied() else {
+        return;
+    };
+    theme::editor_begin();
+    chrome::select_theme_token(name);
+    let color = token_color(name);
+    let span = track_w.max(1);
+    let value = (((x - track_x).clamp(0, span) * 255) / span) as u32;
+    let shift = match channel {
+        0 => 16,
+        1 => 8,
+        _ => 0,
+    };
+    let next = (color & !(0xff << shift)) | (value << shift);
+    if theme::editor_set(name, next).is_ok() {
+        theme::apply_draft();
+        chrome::select_theme_token(name);
+    }
+}
+
 fn draw_error_log(ui: &mut RenderedUi, width: usize, height: usize, dark: bool) {
     if !error_log_open() || settings_open() {
         return;
     }
     let (_bg, raised, card, ink, _muted, accent, program) = tokens(dark);
+    fill(
+        ui,
+        width,
+        height,
+        0,
+        0,
+        width as i32,
+        height as i32,
+        0x0066_5a4c,
+    );
+    hit(ui, 0, 0, width as i32, height as i32, UiHit::Design(401));
     let w = 480;
     let h = 240;
     let x = (width as i32 - w) / 2;
@@ -1899,4 +2362,120 @@ pub(crate) fn context_action(action: u32, snapshot_node: Option<u64>) -> Option<
 
 pub(crate) fn selected_node() -> Option<u64> {
     with_state(|state| state.selected_node)
+}
+
+pub(crate) fn theme_editor_active() -> bool {
+    settings_open() && with_state(|state| state.settings_page) == 10
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::UiHit;
+    use liucast_ui_core::UiCore;
+
+    #[test]
+    fn search_and_error_log_use_distinct_hits() {
+        reset();
+        assert!(!handle_design_action(39));
+        assert!(!error_log_open());
+        assert!(handle_design_action(54));
+        assert!(error_log_open());
+        close_overlays();
+        assert!(!error_log_open());
+    }
+
+    #[test]
+    fn live_overlay_exposes_search_fuentes_and_theme_slider_hits() {
+        reset();
+        theme::reset();
+        chrome::reset();
+        let snapshot = UiSnapshot::from_core(&UiCore::default());
+        let mut ui = RenderedUi {
+            pixels: vec![0; 1280 * 720],
+            hitmap: crate::native::HitMap {
+                window: (1280, 720),
+                ..crate::native::HitMap::default()
+            },
+        };
+        overlay_live(
+            &mut ui,
+            &snapshot,
+            [220, 250, 210, 0, 0, 100, 0, 0],
+            1280,
+            720,
+        );
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
+            .any(|region| matches!(region.hit, UiHit::SelectListedNode(_))));
+        toggle_settings();
+        set_settings_page(10);
+        chrome::select_theme_token("accent");
+        overlay_live(
+            &mut ui,
+            &snapshot,
+            [220, 250, 210, 0, 0, 100, 0, 0],
+            1280,
+            720,
+        );
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
+            .any(|region| matches!(region.hit, UiHit::ThemeSlider { .. })));
+        close_overlays();
+        chrome::close_theme_editor();
+        theme::reset();
+        reset();
+    }
+
+    #[test]
+    fn live_overlay_draws_widget_move_resize_hide_hits() {
+        reset();
+        let mut snapshot = UiSnapshot::from_core(&UiCore::default());
+        snapshot
+            .layout
+            .add(liucast_widget::Widget::new(
+                7,
+                liucast_widget::WidgetKind::Text,
+                liucast_widget::EventSource::new(0, liucast_widget::EventTopic::Chat),
+                vec![liucast_widget::WidgetPlacement::new(
+                    snapshot.active_canvas,
+                    liucast_widget::NormalizedRect::new(0.1, 0.1, 0.3, 0.2).unwrap(),
+                )],
+            ))
+            .unwrap();
+        let mut ui = RenderedUi {
+            pixels: vec![0; 1280 * 720],
+            hitmap: crate::native::HitMap {
+                window: (1280, 720),
+                ..crate::native::HitMap::default()
+            },
+        };
+        overlay_live(
+            &mut ui,
+            &snapshot,
+            [220, 250, 210, 0, 0, 100, 0, 0],
+            1280,
+            720,
+        );
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
+            .any(|region| region.hit == UiHit::SourceMove(7)));
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
+            .any(|region| region.hit == UiHit::SourceResize(7)));
+        assert!(ui
+            .hitmap
+            .regions
+            .iter()
+            .any(|region| region.hit == UiHit::SourceHide(7)));
+        reset();
+    }
 }

@@ -31,7 +31,11 @@ pub(super) fn render(
     let geometry = liucast_blood::studio_lite_geometry(
         width.min(MAX_WIDTH) as u32,
         height.min(MAX_HEIGHT) as u32,
-        workspace.scale_percent,
+        // Casual HiDPI: the backend already allocated a physical framebuffer and
+        // set `scale::percent()`. Blood logical shrink would require upscaling,
+        // which the rebuild spec forbids. Host scale 175/200 is also outside the
+        // Blood 100–150 geometry ABI, so Lite rasters 1:1 at the physical size.
+        100,
         [
             workspace.left_panel_width,
             workspace.right_panel_width,
@@ -39,13 +43,9 @@ pub(super) fn render(
         ],
     )
     .map_err(|error| UiError::Native(format!("geometria Studio Lite: {error}")))?;
-    // Present 1:1 at the physical window size. Blood still owns the geometry
-    // contract; the workstation raster never upscales or filters the framebuffer.
-    let mut physical = geometry;
-    physical.logical = physical.physical;
-    physical.scale = 100;
-    let mut rendered = render_logical(snapshot, physical)?;
+    let mut rendered = render_logical(snapshot, geometry)?;
     rendered.hitmap.presentation_percent = 100;
+    let _ = super::scale::percent();
     Ok(rendered)
 }
 
@@ -1150,7 +1150,10 @@ mod tests {
         let rendered = render(&UiSnapshot::from_core(&core), 1440, 900).unwrap();
         assert_eq!(rendered.pixels.len(), 1440 * 900);
         let map = rendered.hitmap;
+        // Physical 1:1 present, matching casual HiDPI. Host scale lives in
+        // `scale::percent()` for fonts, not in a logical framebuffer upscale.
         assert_eq!(map.presentation_percent, 100);
+        assert_eq!(map.window, (1440, 900));
         let control = StudioControl::Monitor(StudioMonitor::Widget);
         let center = map
             .regions
