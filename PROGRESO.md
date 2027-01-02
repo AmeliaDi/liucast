@@ -1,32 +1,60 @@
 # LiuCast: diagnóstico y avance del estudio
 
-Fecha de corte: 2027-01-01. Estado: **UI nueva navegable en rama `ui-nueva-casual`; pendiente de aprobación visual**.
+Fecha de corte: 2027-01-01. Estado: **migración Blood integrada en `integracion-blood`; UI nueva sigue en `ui-nueva-casual` pendiente de aprobación visual**.
 
 ## Estado actual y siguientes pasos
 
-- **UI nueva desde cero, pendiente de aprobación.** `liucast ui` abre el
-  estudio casual en Blood: fondo crema, tema oscuro carbón, PREVIEW y
-  PROGRAMA siempre visibles, CORTAR/FUNDIDO, nodos al centro, escenas y
-  fuentes a la izquierda, inspector a la derecha, mezclador, GRABAR y
-  EMITIR abajo. Studio Lite queda en `--studio-lite`. No se analizaron
-  las capturas de `docs/capturas/nueva-*.bmp`.
-- [Motor DAG](docs/phase1-dag-obs.md): planificación, dependencias, rutas y
-  expansión acotada de macros en Blood (hasta ABI v43). Falta edición de macros
-  tipadas en Studio y reconexión incremental del DAG durante grabación real;
-  el CUT compatible de la subcadena RGB no equivale a esa reconexión general.
+- **Integración Blood.** Rama `integracion-blood` en
+  `/home/marcy/Desktop/liucast test/wt-integracion-blood`. El checkout
+  del usuario en `ui-nueva-casual` no se tocó. `liucast ui` abre la UI
+  nueva; Studio Lite queda en `--studio-lite`. No se analizaron capturas.
+- [Motor DAG](docs/phase1-dag-obs.md): planificación hasta ABI v43, más
+  kernels v44–v55 cableados. Los llamadores de producción de esas reglas
+  siguen en Rust: una llamada FFI por operación pierde rendimiento frente
+  al cálculo local. Falta un lote ABI y retirar Rust solo si Blood iguala
+  tiempo y resultado.
 - [Widgets y salida](docs/phase3-native-widgets.md): perfiles reactivos,
   simulcast RTMPS probado en loopback autenticado y recuperación de GPU por
   fallo inyectado. Pendientes: emitir a proveedores reales, comprobar pérdida
   física de GPU y ejecutar en Windows ARM64.
-- **50 % en Blood: pendiente.** `cargo run -p xtask -- loc` midió Rust
-  76.251, Blood 2.460, Assembly 0: Blood **3,125 %**. Hacen falta
-  36.896 líneas no-Blood más. No se infló código para la cuota.
-- En este corte de UI: Blood check/test/lint PASS; `liucast-ui --lib`
-  45 pasan, 0 fallan, 3 ignoradas; headless de la UI nueva PASS; ventana
-  X11 abrió con backend nativo. `verify`/`matrix` completos no se
-  reejecutaron en esta entrega. EMITIR sigue deshabilitado.
+- **50 % en Blood: pendiente.** Antes: Rust 76.251, Blood 2.460,
+  **3,125357 %**. Después: Rust 76.513, Blood 3.122, Assembly 0,
+  Blood **3,920387 %**. Hacen falta 36.696 líneas no-Blood más. No se
+  infló código para la cuota ni se retiró Rust de producción.
+- En este corte: `xtask verify` PASS; `xtask matrix` 4/4 PASS; pruebas QA
+  de handoff PASS. Runtime Windows/ARM64 sigue sin probar. EMITIR sigue
+  deshabilitado.
 
 Las secciones numeradas conservan el historial, no el estado vigente.
+
+## 27. Migración Blood A/B, QA e integración
+
+2027-01-01. Rama **integracion-blood**. Sin push, sin `.ok`, sin secretos,
+sin emisión real y sin tocar el diseño de UI. Builds con
+`BLOOD_TOOLCHAIN=0.0.23`.
+
+Partición: A grafo/nodos/config/presets; B vídeo/audio/emisión/detección;
+QA reproducción. Archivos compartidos solo el coordinador.
+
+| Unión | verify | matrix |
+|---|---|---|
+| A | PASS | 4/4 |
+| B | PASS | 4/4 |
+| QA | PASS | 4/4 |
+| ABI v44–v55 | PASS | 4/4 |
+
+Errores corregidos, cada uno en commit propio: JSON `1e999`; base64 con
+bits de pad no canónicos; `rtmp://` sin host; `Rect::clamp_to` con NaN;
+coordenadas `x=1e20` al cargar grafo; pánico UTF-8 en chroma key; kernel
+RTMP que rechazaba CSID 0 y 1.
+
+No viable ahora: JSON/`.lcg`; geometría `f64` en ABI `u32`; `core` y
+`codec` `no_std`; frames, audio, SIMD, sockets, TLS, secretos y FFI de
+sistema; sustituir llamadores Rust mientras el FFI por operación sea más
+lento (20k conversiones: Blood ~681 µs, Rust ~8 µs).
+
+Sigue: lote ABI o kernels in-process; 50 % Blood; pin Blood 0.0.23 frente
+al 0.0.30 del host; runtime Windows/ARM64; aprobación visual de la UI.
 
 ## 26. UI nueva casual desde cero; pausa para aprobación
 

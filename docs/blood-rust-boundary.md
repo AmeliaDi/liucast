@@ -339,6 +339,15 @@ exportación independiente: `liucast_blood_dag_order_v1`. Solo transporta
 topología y clases de puerto; el mensaje v31 entrega también el puerto seco
 autorizado por paso. La compilación no se llama desde los hilos de medios.
 
+Los mensajes v44–v55 cubren reglas puras ya migradas a Blood: conversión y
+resolución de puertos, presets empaquetados, límites de parámetros,
+disponibilidad nominal, cabeceras FLV, plan de escala, backoff de
+reconexión, índices de GPU, cabecera ADTS y longitud del basic header RTMP.
+Ninguno recibe frames, audio ni secretos. Los llamadores de producción
+siguen en Rust mientras una llamada FFI por operación sea más lenta que la
+tabla o el cálculo local; la ABI queda disponible para comparar y para un
+lote posterior.
+
 La ABI de negocio tendrá operaciones equivalentes a:
 
 - `abi_version`
