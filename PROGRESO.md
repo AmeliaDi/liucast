@@ -1,6 +1,6 @@
 # LiuCast: diagnóstico y avance del estudio
 
-Fecha de corte: 2027-01-01. Estado: **rebuild UI e integración Blood en `main` local; la UI no está aprobada**.
+Fecha de corte: 2027-01-01. Estado: **higiene UI en `ui-integracion`; la UI no está aprobada**.
 
 ## Estado actual y siguientes pasos
 
@@ -23,15 +23,48 @@ Fecha de corte: 2027-01-01. Estado: **rebuild UI e integración Blood en `main` 
   simulcast RTMPS probado en loopback autenticado y recuperación de GPU por
   fallo inyectado. Pendientes: emitir a proveedores reales, comprobar pérdida
   física de GPU y ejecutar en Windows ARM64.
-- **50 % en Blood: pendiente.** Antes de este corte: Rust 76.513, Blood
-  3.122, **3,920387 %**. Después: Rust 76.624, Blood 3.198, Assembly 0,
-  Blood **4,006414 %**. Hacen falta 36.713 líneas no-Blood más. No se
-  infló código para la cuota ni se retiró Rust de producción.
+- **50 % en Blood: pendiente.** En este corte: Rust 83.653, Blood 3.341,
+  Assembly 0, Blood **3,840495 %**. Hacen falta 40.156 líneas no-Blood
+  más. No se infló código para la cuota ni se retiró Rust de producción.
 - En este corte: pin Blood **0.0.30**; `xtask verify` PASS; `xtask matrix`
-  4/4 PASS; pruebas QA de handoff PASS. Runtime Windows/ARM64 sigue sin
-  probar. EMITIR sigue deshabilitado. Sin dependencias C nuevas.
+  4/4 PASS. Runtime Windows/ARM64 sigue sin probar. EMITIR sigue
+  deshabilitado. Sin dependencias C nuevas.
 
 Las secciones numeradas conservan el historial, no el estado vigente.
+
+## 31. Recaptura tras higiene de bloqueos UI
+
+2027-01-01. Worktree `/home/marcy/Desktop/liucast test/wt-ui-integracion`.
+Blood 0.0.30. Sin push, sin `.ok`, sin secretos, sin emisión real, sin
+analizar capturas y sin tocar el checkout sucio del usuario.
+
+Se recapturaron los BMP `rebuild-*` desde el framebuffer 1280×720
+(`export_rebuild_ui_captures_without_opening`). `liucast ui --workspace
+rebuild-walk --mock` imprimió `backend=Wayland`. La ventana se cerró
+después. No se abrieron las capturas.
+
+| Archivo | Bytes |
+|---|---|
+| `docs/capturas/rebuild-inicio-1280x720.bmp` | 2.764.854 |
+| `docs/capturas/rebuild-estudio-1280x720.bmp` | 2.764.854 |
+| `docs/capturas/rebuild-ajustes-1280x720.bmp` | 2.764.854 |
+| `docs/capturas/rebuild-oscuro-1280x720.bmp` | 2.764.854 |
+| `docs/capturas/rebuild-estudio-disabled-1280x720.bmp` | 2.764.854 |
+
+| Paso | verify | matrix |
+|---|---|---|
+| Tras recaptura | PASS | 4/4 |
+
+Sigue deshabilitado con motivo: FADE, EMITIR, pantalla completa,
+reordenar escenas, LUT A/B, dual 9:16 (solo CLI), reasignar atajos,
+nodo ESCALA, selector de perfiles. El arrastre en vídeo cubre widgets
+del lienzo; una fuente de captura no tiene recuadro de widget.
+
+**probado:** verify, matrix 4/4, tests UI, ventana Wayland, BMP
+guardados.
+**sin probar:** arrastre real en ventana nativa, Win32, ARM64 runtime,
+fotograma de portal, aspecto de capturas.
+**pendiente:** revisión humana. No se declara la UI aprobada.
 
 ## 30. Higiene y fast-forward local de `main`
 

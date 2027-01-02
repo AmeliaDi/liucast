@@ -668,7 +668,7 @@ the coordinator view after merging `ui-components`, `ui-render`,
 
 | Item | Mark |
 |---|---|
-| `physical.scale = 100` in `nodal/mod.rs` | still forced; Lite rasters 1:1 at physical size |
+| Lite HiDPI | rasters 1:1 into the physical framebuffer, same path as casual; Blood geometry stays 100 because the buffer is already physical and 175/200 is outside the Lite ABI |
 | Lite mix-strip / inspector clip / hit sizes | not re-walked this pass |
 
 ### Captures (saved, not opened)

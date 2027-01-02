@@ -1016,6 +1016,58 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore]
+    fn export_rebuild_ui_captures_without_opening() {
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/capturas");
+        std::fs::create_dir_all(&directory).unwrap();
+        let live = UiSnapshot::from_core(&UiCore::default());
+        let estudio = transition(initial_state(), 24, 0, 0).unwrap();
+        let oscuro = transition(estudio, 40, 0, 0).unwrap();
+        let shots: [(&str, [u32; 8], bool, bool); 5] = [
+            ("rebuild-inicio-1280x720", initial_state(), false, false),
+            ("rebuild-estudio-1280x720", estudio, false, false),
+            ("rebuild-ajustes-1280x720", estudio, true, false),
+            ("rebuild-oscuro-1280x720", oscuro, false, false),
+            ("rebuild-estudio-disabled-1280x720", estudio, false, true),
+        ];
+        for (name, state, ajustes, disabled) in shots {
+            screens::reset();
+            if ajustes {
+                screens::toggle_settings();
+            }
+            let mut snapshot = live.clone();
+            if disabled {
+                snapshot.status =
+                    "FADE NO DISPONIBLE: falta compositor de transicion real; usa CUT".into();
+            }
+            let ui = render_live(&snapshot, state, 1280, 720).unwrap();
+            let w = 1280usize;
+            let h = 720usize;
+            let stride = (w * 3 + 3) & !3;
+            let mut bytes = vec![0; 54 + stride * h];
+            bytes[..2].copy_from_slice(b"BM");
+            let size = bytes.len() as u32;
+            bytes[2..6].copy_from_slice(&size.to_le_bytes());
+            bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+            bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+            bytes[18..22].copy_from_slice(&(w as u32).to_le_bytes());
+            bytes[22..26].copy_from_slice(&(h as u32).to_le_bytes());
+            bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+            bytes[28..30].copy_from_slice(&24u16.to_le_bytes());
+            for y in 0..h {
+                for x in 0..w {
+                    let p = ui.pixels[(h - y - 1) * w + x].to_le_bytes();
+                    let i = 54 + y * stride + x * 3;
+                    bytes[i..i + 3].copy_from_slice(&p[..3]);
+                }
+            }
+            std::fs::write(directory.join(format!("{name}.bmp")), bytes).unwrap();
+        }
+        screens::reset();
+    }
+
     fn lut_editor_snapshot() -> UiSnapshot {
         let mut core = UiCore::default();
         core.apply(UiCoreEvent::PaletteAdd(NodeKind::Filter(FilterKind::Lut)))
