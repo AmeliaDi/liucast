@@ -1,0 +1,99 @@
+=== vaapi-smoke ffprobe ===
+{
+    "streams": [
+        {
+            "index": 0,
+            "codec_name": "h264",
+            "codec_type": "video",
+            "width": 1280,
+            "height": 720,
+            "r_frame_rate": "30/1",
+            "avg_frame_rate": "1000/33",
+            "nb_read_packets": "60"
+        }
+    ],
+    "format": {
+        "nb_streams": 1,
+        "size": "627176"
+    }
+}
+=== gpu-recovery ffprobe ===
+{
+    "streams": [
+        {
+            "index": 0,
+            "codec_name": "h264",
+            "codec_type": "video",
+            "width": 640,
+            "height": 360,
+            "avg_frame_rate": "1000/33",
+            "nb_read_packets": "91"
+        },
+        {
+            "index": 1,
+            "codec_name": "pcm_s16le",
+            "codec_type": "audio",
+            "sample_rate": "48000",
+            "channels": 2,
+            "avg_frame_rate": "0/0",
+            "nb_read_packets": "152"
+        }
+    ],
+    "format": {
+        "nb_streams": 2,
+        "size": "2946270"
+    }
+}
+=== release record-live packets ===
+{
+    "streams": [
+        {
+            "index": 0,
+            "codec_name": "h264",
+            "width": 640,
+            "height": 360,
+            "avg_frame_rate": "1000/33",
+            "nb_read_packets": "32"
+        },
+        {
+            "index": 1,
+            "codec_name": "aac",
+            "sample_rate": "48000",
+            "channels": 2,
+            "avg_frame_rate": "0/0",
+            "nb_read_packets": "50"
+        }
+    ],
+    "format": {
+        "size": "853601"
+    }
+}
+=== dual portrait packets ===
+{
+    "streams": [
+        {
+            "index": 0,
+            "codec_name": "h264",
+            "width": 360,
+            "height": 640,
+            "avg_frame_rate": "1000/33",
+            "nb_read_packets": "31"
+        },
+        {
+            "index": 1,
+            "codec_name": "aac",
+            "avg_frame_rate": "0/0",
+            "nb_read_packets": "51"
+        }
+    ],
+    "format": {
+        "size": "843023"
+    }
+}
+=== hashes ===
+7962103fc6a7f0f901616535027a642a58d6cef81c2968d0928e6d15b1de7d89  qa/logs/cli/self-test-release.mkv
+6bfc80b186dc193279a3dcd1f7411f116e2bd3f9ec5b22be601678cf7c46f907  qa/logs/cli/record-live-synth-release.mkv
+9ade8e3f6c4eaf34b191225e3b44e4754cce2886f978b00540948a3fcda45fd6  qa/logs/cli/record-live-dual-land.mkv
+3fa6a9705e66b232cb4dc1b9db5a9319ad2df17ee6f2779f3e57ce4ea569f2a4  qa/logs/cli/record-live-dual-portrait.mkv
+ef90d0734f8412e75922f0eb014dc13d66a8a77c933fcb3d1ced0778da31a162  qa/logs/cli/vaapi-smoke.mkv
+2b796dc9187cbb101c82c5245e3ae3064b314308b94e7e027424e9eb736894c8  qa/logs/cli/gpu-recovery.mkv

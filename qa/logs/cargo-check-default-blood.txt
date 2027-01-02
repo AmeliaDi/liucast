@@ -1,0 +1,37 @@
+   Compiling liucast-blood v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/blood)
+error: failed to run custom build command for `liucast-blood v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/blood)`
+
+Caused by:
+  process didn't exit successfully: `/home/marcy/Desktop/liucast test/wt-qa-modulos/target/debug/build/liucast-blood/be7c0226b557d088/out/build_script_build` (exit status: 101)
+  --- stdout
+  cargo:rerun-if-changed=../../blood/engine/dag.blood
+  cargo:rerun-if-changed=../../blood/engine/ebml.blood
+  cargo:rerun-if-changed=../../blood/engine/isobmff.blood
+  cargo:rerun-if-changed=../../blood/engine/pacing.blood
+  cargo:rerun-if-changed=../../blood/engine/package.blood
+  cargo:rerun-if-changed=../../blood/core/design.blood
+  cargo:rerun-if-changed=../../blood/core/theme.blood
+  cargo:rerun-if-changed=../../blood/core/catalog.blood
+  cargo:rerun-if-changed=../../blood/core/tools.blood
+  cargo:rerun-if-changed=../../blood/core/graph.blood
+  cargo:rustc-check-cfg=cfg(blood_stub)
+  cargo:rustc-check-cfg=cfg(blood_skip_build)
+  cargo:rerun-if-env-changed=BLOOD
+  cargo:rerun-if-env-changed=LIOCAST_BLOOD_SKIP_BUILD
+  cargo:rerun-if-env-changed=LIB
+  cargo:rerun-if-env-changed=XWIN_CACHE_DIR
+  cargo:rerun-if-changed=../../blood/probe/probe.blood
+  cargo:rerun-if-changed=../../blood/probe/package.blood
+  cargo:rerun-if-changed=../../blood/probe-win/probe.blood
+  cargo:rerun-if-changed=../../blood/probe-win/package.blood
+  cargo:rerun-if-changed=../../blood/core/core.blood
+  cargo:rerun-if-changed=../../blood/core/studio.blood
+  cargo:rerun-if-changed=../../blood/core/package.blood
+  cargo:rerun-if-changed=../../blood/workspace.blood
+
+  --- stderr
+  blood: ../workspace.blood pins Blood 0.0.23, which is older than the minimum allowed checkout pin 0.0.30; raise the pin, or set BLOOD_TOOLCHAIN=0.0.23 (or BLOOD_TOOLCHAIN=local) if you trust this checkout; to upgrade, run `BLOOD_TOOLCHAIN=local blood rewrite --to 0.0.30 --from 0.0.23` (see `BLOOD_TOOLCHAIN=local blood guide upgrading`)
+
+  thread 'main' (328497) panicked at crates/blood/build.rs:136:9:
+  Blood runtime build failed for x86_64-unknown-linux-gnu with exit status: 2
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

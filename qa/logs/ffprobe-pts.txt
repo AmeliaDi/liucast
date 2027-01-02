@@ -1,0 +1,12 @@
+=== vaapi packet pts (first/last) ===
+packets=60
+first=0.000000,0.000000,0.033000,K__
+last=1.966000,1.966000,0.033000,___
+=== record-live packet pts ===
+packets=32
+first=0.000000,0.000000,0.033000
+last=1.033000,1.033000,0.033000
+=== mkvinfo duration? ===
+qa/logs/cli/vaapi-smoke.mkv bytes 627176 starts 1a45dfa3
+qa/logs/cli/record-live-synth-release.mkv bytes 853601 starts 1a45dfa3
+qa/logs/cli/self-test-release.mkv bytes 20844 starts 1a45dfa3

@@ -1,0 +1,380 @@
+   Compiling liucast-net v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/net)
+   Compiling liucast-rtmp v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/rtmp)
+   Compiling liucast-auth v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/auth)
+   Compiling liucast-transport v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/transport)
+   Compiling liucast-platform v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/platform)
+   Compiling liucast-graph v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/graph)
+   Compiling liucast-control v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/control)
+   Compiling liucast-ui-core v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/ui-core)
+   Compiling liucast-ui v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/ui)
+   Compiling liucast-app v0.2.0 (/home/marcy/Desktop/liucast test/wt-qa-modulos/crates/app)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 14.35s
+     Running unittests src/main.rs (target/debug/build/liucast-app/c5e1f95b5da07c81/out/liucast-c5e1f95b5da07c81)
+
+running 110 tests
+test blood_studio::tests::live_actions_edit_preview_and_preserve_program_until_cut ... ok
+test blood_studio::tests::panels_persist_and_mixer_actions_reach_engine_state ... ok
+test lut_editor::tests::cancellation_and_deleted_nodes_do_not_accept_stale_results ... ok
+test lut_editor::tests::clear_and_settings_use_real_node_parameters_without_touching_program ... ok
+test lut_editor::tests::invalid_missing_and_protected_files_leave_graph_unchanged ... ok
+test lut_editor::tests::rejects_oversized_files_and_symlinks_and_edits_utf8_as_whole_characters ... ok
+test lut_editor::tests::valid_file_commits_once_to_preview_and_preserves_program_and_history ... ok
+test oauth_renewal::tests::cancellation_before_grant_or_after_remote_rotation_discards_result ... ok
+test oauth_renewal::tests::missing_refresh_and_failed_or_expired_grants_never_return_publishable_tokens ... ok
+test oauth_renewal::tests::renewal_keeps_rotated_or_previous_refresh_and_bounds_both_lifetimes ... ok
+test oauth_session::tests::authorization_uses_real_loopback_pkce_and_keeps_credentials_out_of_ui ... ok
+test oauth_session::tests::cancelled_attempt_is_bounded_and_cannot_publish_stale_tokens ... ok
+test oauth_session::tests::changed_client_and_late_login_result_cannot_revive_an_old_session ... ok
+test oauth_session::tests::completed_attempt_saves_once_and_failures_do_not_claim_login ... ok
+test oauth_session::tests::config_input_is_bounded_and_invalid_second_field_cannot_partially_apply ... ok
+test oauth_session::tests::confirmed_removal_is_single_worker_irreversible_and_provider_scoped ... ok
+test oauth_session::tests::failed_cancelled_and_expired_sessions_stop_without_deleting_credentials ... ok
+test oauth_session::tests::partial_removal_reports_failure_without_secrets_and_can_be_retried ... ok
+test oauth_session::tests::periodic_validation_is_single_worker_never_saves_and_preserves_program ... ok
+test oauth_session::tests::public_config_applies_both_fields_without_login_and_cancel_preserves_clients ... ok
+test oauth_session::tests::removal_requires_confirmation_and_cancel_never_touches_credentials ... ok
+test oauth_session::tests::renewal_failures_cancellation_and_late_results_preserve_local_credentials ... ok
+test oauth_session::tests::renewal_validates_and_saves_one_rotated_credential_without_changing_studio ... ok
+test oauth_session::tests::restoration_is_single_worker_cancellable_and_rejects_late_publication ... ok
+test oauth_session::tests::restoration_reports_missing_rejected_and_empty_tokens_without_retry ... ok
+test oauth_session::tests::restoration_validates_joint_and_legacy_credentials_without_writes ... ok
+test oauth_session::tests::unconfigured_provider_and_invalid_public_id_fail_without_workers ... ok
+test oauth_session::tests::validation_rejects_wrong_client_expired_tokens_and_missing_channel ... ok
+test oauth_vigilance::tests::expiration_is_absolute_and_revalidation_cannot_extend_it ... ok
+test oauth_vigilance::tests::provider_lifetime_shortens_unknown_expiry_without_reviving_expired_tokens ... ok
+test oauth_vigilance::tests::unknown_expiry_still_requires_fresh_validation_and_invalid_tokens_fail ... ok
+test preflight::tests::capture_validation_requires_pipewire_video_and_alsa_audio ... ok
+test preflight::tests::credentials_come_from_secret_store_without_leaking_value ... ok
+test preflight::tests::external_policy_reports_test_override ... ok
+test preflight::tests::offline_profiles_verify_graph_feed_and_lut_without_devices ... ok
+test preflight::tests::output_parameter_validation_rejects_invalid_resolution_bitrate_and_idr ... ok
+test preflight::tests::parser_defaults_and_vertical_overrides ... ok
+test preflight::tests::real_preflight_host_checks ... ignored
+test preflight::tests::tls_check_is_fail_closed_and_uses_rtmps_endpoint ... ok
+test record_live::tests::audio_worker_aac_lc_with_flush_produces_valid_mkv ... ok
+test record_live::tests::background_handle_rejects_invalid_options_without_spawning ... ok
+test record_live::tests::blood_lut_editor_drives_compiled_preview_and_cut_filter_chain ... ok
+test record_live::tests::filter_chain_applies_chroma_key_luma_key_and_flattens_to_opaque_black ... ok
+test record_live::tests::filter_chain_applies_identity_and_swap_luts_in_place ... ok
+test record_live::tests::filter_chain_degrades_honestly_on_planar_frames ... ok
+test record_live::tests::filter_chain_lut_order_despues_moves_effects_out_of_the_encoder ... ok
+test record_live::tests::filter_chain_reads_graph_node_params_and_cli_wins ... ok
+test record_live::tests::filter_chain_reads_lut_node_params_and_cli_overrides ... ok
+test record_live::tests::gpu_probe_requires_a_switch_and_a_second_emitted_frame ... ok
+test record_live::tests::graph_option_loads_lcg_preset_for_the_gate ... ok
+test record_live::tests::injected_gpu_loss_switches_once_and_keeps_frame_timestamps ... ok
+test record_live::tests::latency_summary_quantiles ... ok
+test record_live::tests::live_audio_dag_preserves_six_channel_order_and_timestamps ... ok
+test record_live::tests::live_filter_dag_key_failure_preserves_dry_frame_and_recovers ... ok
+test record_live::tests::live_filter_dag_keys_before_a_channel_swapping_lut ... ok
+test record_live::tests::live_filter_dag_keys_padded_capture_without_replacing_the_buffer ... ok
+test record_live::tests::live_filter_dag_lut_failure_preserves_key_and_recovers_next_frame ... ok
+test record_live::tests::microphone_mix_reaches_encoded_pcm_and_muting_produces_silence ... ok
+test record_live::tests::packet_dispatch_never_waits_on_stream_lock_and_drains_in_order ... ok
+test record_live::tests::parser_accepts_graph_node_flags_and_rejects_bad_values ... ok
+test record_live::tests::parser_accepts_video_filter_flags_and_rejects_bad_values ... ok
+test record_live::tests::parser_defaults_and_validation ... ok
+test record_live::tests::pipeline_graph_gate_maps_node_flags_to_concrete_lanes ... ok
+test record_live::tests::portrait_worker_is_bounded_nonblocking_and_drains_in_timestamp_order ... ok
+test record_live::tests::preview_dag_adopts_prepared_filters_only_at_frame_boundary ... ok
+test record_live::tests::preview_rewire_drops_disconnected_color_stage_without_mutating_graph ... ok
+test record_live::tests::preview_rewire_follows_rgb_route_at_the_frame_boundary ... ok
+test record_live::tests::preview_sink_downscales_all_pixel_formats_and_swaps_buffers ... ok
+test record_live::tests::preview_sink_exposes_mic_peak_even_when_thumbnail_is_throttled ... ok
+test record_live::tests::preview_sink_publishes_audio_bars_for_the_microphone_node ... ok
+test record_live::tests::preview_sink_publishes_live_recording_metrics_with_encoder_label ... ok
+test record_live::tests::preview_sink_skips_contended_slots_and_recovers_on_the_next_sample ... ok
+test record_live::tests::primary_recording_health_accepts_clean_stats_and_rejects_any_drop ... ok
+test record_live::tests::program_cut_preserves_encoder_contract_and_switches_at_frame_boundary ... ok
+test record_live::tests::simulcast_delivery_gate_rejects_a_missing_or_idle_destination ... ok
+test record_live::tests::simulcast_requires_both_keys_and_rejects_raw_or_pcm_inputs ... ok
+test record_live::tests::spare_requires_matching_decoder_configuration_and_idr ... ok
+test record_live::tests::video_worker_degrades_portrait_lane_and_keeps_16x9_recording ... ok
+test stream_keys::tests::confirmed_save_is_single_worker_and_failure_requires_explicit_reentry ... ok
+test stream_keys::tests::denied_opening_latches_residual_input_without_a_form_or_side_effects ... ok
+test stream_keys::tests::input_is_bounded_and_provider_changes_clear_draft_without_store_access ... ok
+test stream_keys::tests::saves_only_selected_key_in_worker_and_keeps_secret_out_of_snapshots ... ok
+test tests::capability_commands_are_available ... video/h264: profile=high private=26 header=23 codec=avc1.640029
+video/h265: profile=main private=109 header=83 codec=hvc1.1.6.L120.B0
+video/av1: profile=main private=22 header=18 codec=av01.0.08M.08
+video/vp9: profile=profile0 private=14 header=0 codec=vp09.00.41.08
+video/raw-rgba: profile=raw private=0 header=0 codec=raw-rgba
+audio/aac-lc: private=2 header=0 codec=mp4a.40.2
+audio/opus: private=19 header=23 codec=opus
+audio/flac: private=42 header=42 codec=flac
+audio/pcm-s16le: private=0 header=0 codec=pcm-s16le
+encoder/vaapi: Live hardware=true codecs=h264+h265 — Mesa Gallium driver 26.3.3-arch3.1 for AMD Radeon RX 6600M (radeonsi, navi23, ACO, DRM 3.65, 7.4.0-3-cachyos): VA display, encode config/context and NV12 surfaces opened; real encoding is verified only by `vaapi-smoke`/hw-probe
+encoder/vulkan-video: Detected hardware=true codecs=h264+h265+av1 — Vulkan loader and DRM render node were found; video session is not implemented
+encoder/v4l2-m2m: Detected hardware=true codecs=h264+h265 — V4L2 video devices were found; M2M capability/session is not implemented
+encoder/nvenc: Unavailable hardware=true codecs=h264+h265 — NVENC runtime not found
+encoder/amf: Unavailable hardware=true codecs=h264+h265 — AMF runtime not found
+encoder/qsv: Detected hardware=true codecs=h264+h265 — Media SDK entry point was found; encode session is not implemented
+encoder/software: Live hardware=false codecs=raw-rgba+pcm-s16le+aac-lc — RAW video, PCM passthrough and AAC-LC encoding are live; other compressed codecs need a native backend
+capture/pipewire: Live video=true audio=false — PipeWire daemon and libpipewire detected; streams raw BGRx/RGBx frames from an explicit node
+capture/wayland-portal: Live video=true audio=false — Wayland session, session D-Bus and libdbus/libpipewire detected; obtains a PipeWire remote/node through ScreenCast
+capture/drm-kms: Live video=true audio=false — DRM card node accessible; snapshots active primary framebuffer when DRM master owns it (8-bit linear formats)
+capture/v4l2: Unavailable video=true audio=false — V4L2 device detected; streaming/ioctl capture is not implemented in this build
+capture/alsa: Live video=false audio=true — libasound and /dev/snd detected; captures interleaved S16_LE frames into the mixer
+capture/synthetic: Live video=true audio=true — deterministic RGBA/PCM source for tests and previews
+transport/Rtmp: Live — RTMP/FLV con publicacion confirmada y pruebas TCP loopback; ingesta de proveedor no validada
+transport/Rtmps: Live — RTMPS usa TLS 1.3 fail-closed con raices del sistema Linux; ingesta real no validada
+transport/Srt: Contract — codecs de paquetes SRT y estructuras de handshake implementados; faltan sesiones caller/listener
+transport/Whip: Contract — senalizacion SDP por HTTP y parseo offer/answer funcionan; ICE, DTLS y SRTP no implementados
+hw-profile: hw-08d314b7cb38b06c (cache: disabled — cache disabled)
+gpu 0000:03:00.0: AMD 1002:73ff (0000:03:00.0) [amdgpu] integrated=Some(false) vram=Some(8573157376) backends=Vaapi/Live,VulkanVideo/Detected,V4l2M2m/Detected,Amf/Unavailable
+  pcie: current=Some(16.0)xSome(16) max=Some(16.0)xSome(16) estimate=Some(31.507692) Gbps (Medium)
+gpu 0000:e8:00.0: AMD 1002:1681 (0000:e8:00.0) [amdgpu] integrated=Some(true) vram=Some(536870912) backends=Vaapi/Live,VulkanVideo/Detected,V4l2M2m/Detected,Amf/Unavailable
+  pcie: current=Some(16.0)xSome(16) max=Some(16.0)xSome(16) estimate=Some(31.507692) Gbps (Medium)
+recommendation: composition=Some("0000:e8:00.0") encoder=Some("0000:03:00.0") backend=Some(Vaapi)
+  profile twitch-youtube-1080p60: 1920x1080@60 h264 + aac-lc video=6000 kbps audio=160000 kbps [Verified]
+  profile tiktok-vertical-1080x1920-30: 1080x1920@30 h264 + aac-lc video=4500 kbps audio=128000 kbps [Verified]
+  verified h264 high device=/dev/dri/renderD128 frames=3
+warning: 2 profile(s) marked Verified after a real encoder session; unverified profiles remain targets
+applied profiles: 2
+  output 1: 1920x1080@60 h264 + aac-lc 6000 kbps
+  output 2: 1080x1920@30 h264 + aac-lc 4500 kbps
+platform/twitch: Twitch api=Public oauth=Some(Twitch) rtmps=true — Manual RTMP/RTMPS ingest is available; OAuth is for account APIs.
+platform/youtube: YouTube api=Public oauth=Some(YouTube) rtmps=true — Manual RTMP/RTMPS ingest is available; broadcast management needs OAuth.
+platform/tiktok: TikTok api=RequiresApproval oauth=Some(TikTok) rtmps=true — Live API and ingest access require approval; no public access is assumed.
+platform/rtmp: Custom RTMP api=Public oauth=None rtmps=false — Generic RTMP ingest with a manually supplied stream key.
+platform/rtmps: Custom RTMPS api=Public oauth=None rtmps=true — RTMPS uses fail-closed TLS 1.3 with Linux/Windows system roots; verify the ingest with `liucast preflight`.
+validation: ok
+https://id.twitch.tv/oauth2/authorize?response_type=code&client_id=client&redirect_uri=http%3A%2F%2F127.0.0.1%3A53682%2Fcallback&state=PwTpd99tqQPhyvdZrHEhWw&code_challenge=Vhz6S9Ve-aJIaJuPERGJmuUfyN8cdUCbW1onNNntc6Q&code_challenge_method=S256&scope=
+ok
+test tests::chat_dry_run_validates_args_without_opening_a_network_session ... chat: dry-run twitch user=bot channel=canal transport=wss://irc-ws.chat.twitch.tv:443 (TLS 1.3) duration_ms=60000 connector_id=1 token=present [REDACTED] (sin sesion de red)
+chat: note: Twitch chat has not been validated against a live server in tests
+chat: dry-run twitch user=bot channel=canal transport=irc.chat.twitch.tv:6697 (TLS 1.3) duration_ms=60000 connector_id=1 token=absent (sin sesion de red)
+chat: note: Twitch chat has not been validated against a live server in tests
+chat: dry-run youtube live_chat_id=chat-1 polling=liveChatMessages.list duration_ms=60000 connector_id=1 token=absent (sin sesion de red)
+chat: note: YouTube liveChatMessages has not been validated against the live API in tests
+ok
+test tests::chat_tiktok_is_honest_about_requiring_approval ... ok
+test tests::graph_commands_list_write_validate_and_migrate_lcg ... 16:9-twitch: 5 nodos, 5 cables, 1 salidas
+dual-16x9-9x16: 6 nodos, 7 cables, 2 salidas
+local-mkv-1min: 6 nodos, 7 cables, 2 salidas
+preset local-mkv-1min -> /tmp/liucast-self-test-318882-1798850018719288097.lcg
+grafo OK: 6 nodos, 7 cables, 6 pasos
+migrado -> /tmp/liucast-self-test-318882-1798850018720069101.lcg2
+grafo OK: 1 nodos, 0 cables, 1 pasos
+ok
+test tests::graph_validate_opens_typed_archives_and_rejects_unknown_macros ... DAG tipado OK: 0 macros, 1 pasos expandidos
+ok
+test tests::help_version_and_bad_commands_are_deterministic ... LiuCast 0.2.0 — portable Blood/Rust media architecture
+
+Usage:
+liucast probe                 Inspect target, GPU, Blood and capabilities
+liucast codecs                List codecs, profiles and generated headers
+liucast encoders              List encoder backends and live/detected state
+liucast capture               List capture backends and live/detected state
+liucast transports            List RTMP/RTMPS/SRT/WHIP availability
+liucast hw-probe [--refresh] [--json] [--apply]
+liucast hw-probe [--cache PATH] [--select-composition PCI]
+[--select-encoder PCI]
+Probe GPUs, cache profile and recommend outputs
+liucast platforms             List platform connectors and API requirements
+liucast platform validate --platform P --stream-key KEY [--ingest URL]
+[--vertical] [--credential-id ID]
+[--allow-synthetic] (test-only RAW override)
+liucast platform save-key --platform P (--stream-key KEY | --stream-key-stdin)
+[--keyring-service NAME]
+Store the stream key in the system keyring
+(--stream-key-stdin reads one line from stdin;
+the value is never echoed)
+liucast platform plan ...     Build an output config without connecting
+  liucast preflight --platform P [--ingest rtmps://...]
+Validate VA-API Verified encoder, PipeWire/ALSA,
+resolution/bitrate/IDR, TLS 1.3 handshake and
+keyring credentials before emitting
+liucast preflight --profile widgets --graph PATH --widgets PATH [--widget-events PATH]
+liucast preflight --profile assets --lut PATH
+liucast widget layout --output PATH
+liucast widget mock [--layout PATH]
+liucast widget snap --layout PATH --widget ID --canvas ID --x X --y Y
+Manage/mock widget layouts and drag snapping
+liucast replay test --output PATH
+Export a keyframe-aligned replay clip
+liucast graph list-presets    List built-in graph presets
+liucast graph preset NAME --output PATH.lcg
+Write a graph preset as .lcg (LIUCAST-GRAPH 2)
+liucast graph validate PATH   Validate a .lcg, legacy JSON v1 or typed DAG archive
+liucast graph migrate IN [--output OUT]
+Migrate legacy JSON v1 to .lcg v2
+liucast self-test [--output P]
+liucast runtime-test           Check native Blood kernels and a synthetic MKV
+liucast gpu-recovery-test PRIMARY_DRM SPARE_DRM NEW_MKV (Linux; inject encoder error)
+[--observe-device-error-ms N] Wait for a real encoder error instead
+Write and parse a synthetic MKV
+liucast record --synthetic [options]
+Run the synthetic capture/encoder/muxer path
+liucast record-live [options] Real 10s Linux recording: portal/PipeWire video,
+                                 ALSA audio, VA-API H.264 + AAC-LC (or PCM) audio, MKV + stats
+  liucast vaapi-smoke [options]  Encode 60-120 real H.264/H.265/AV1 frames to MKV on VA-API
+liucast video-smoke      Compose 16:9 + 9:16 canvases from one synthetic source,
+                                 convert both to NV12 and verify determinism
+liucast auth-url --provider P --client-id ID [--redirect-uri URI] [--scope S]
+Build an OAuth PKCE authorization URL
+liucast auth-token --provider P --client-id ID
+(--code CODE --verifier V | --refresh-token R)
+                                 Exchange tokens over verified TLS into keyring
+  liucast chat --platform twitch|youtube [--user LOGIN --channel CANAL]
+                                 [--live-chat-id ID] [--token TOKEN] [--raw-irc]
+                                 [--duration-ms N] [--dry-run] [--widget-events PATH]
+                                 Read live chat/alerts; optionally publish a rolling widget feed
+                                 (--token falls back to the OAuth keyring)
+  liucast ui [--workspace NAME] [--headless] [--mock] [--duration-ms N]
+                                 Open the native X11/Win32 node workspace.
+                                 Tab searches, wheel zooms, middle drag pans,
+                                 Ctrl+G groups, Ctrl+S saves layout, F6 cuts,
+                                 F5 records MKV on supported hosts. Named
+                                 workspaces save independent geometry and PREVIEW drafts.
+                                 --headless --duration-ms runs a render and RSS
+                                 stability loop without a window or capture
+  liucast ui [--headless] [--duration-ms N]
+                                 [--twitch-client-id PUBLIC_ID]
+                                 [--youtube-client-id PUBLIC_ID]
+                                 New casual studio: PREVIEW/PROGRAM, CUT, nodes
+                                 and local recording. Headless does not open
+                                 capture or network. F1 help, F2 login, F3 keys,
+                                 F4 LUT. Emit stays disabled until local RTMPS.
+  liucast ui --studio-lite       Previous workstation shell, kept for mock loops.
+                                 Tab catalog, +/- zoom, h/l pan, b bypass,
+                                 Ctrl+Z/Y history, Ctrl+S save, Esc close
+  liucast --version             Print version
+liucast --help                Print this help
+
+Record options:
+--output PATH                 Output file (default: temporary)
+--container mkv|flv|fmp4      Container (default: mkv)
+--video-codec raw|h264|h265|av1|vp9
+--audio-codec pcm|aac-lc|opus|flac
+--encoder auto|software|vaapi|vulkan|v4l2|nvenc|amf|qsv|media-foundation|dxgi
+--width N --height N --fps N  Video format (default: 64x36 at 10 fps)
+--sample-rate N --channels N  Audio format (default: 48000 Hz, stereo)
+--bitrate N                   Video bitrate in kbps (default 1000)
+--duration-ms N               Synthetic duration (default 1000)
+
+Record-live options (Linux):
+--output PATH                 Output MKV (default: temporary)
+--duration-ms N               Record duration (default: 10000)
+--fps N                       Video frame rate (default: 30)
+--bitrate N                   Video CBR kbps (default: 6000)
+--keyframe-interval N         IDR interval in frames (default: 30)
+--video-source auto|portal|pipewire|drm|synthetic
+  --pipewire-target NODE        PipeWire node id/name for --video-source pipewire
+  --audio-device NAME           ALSA PCM name (default: default)
+  --audio-capture alsa|synthetic
+                                 Audio capture backend (default: alsa)
+  --sample-rate N --channels N  Audio format (default: 48000 Hz, 2 channels)
+  --audio-codec aac|pcm          Audio codec (default: aac; opus/flac are contract only)
+  --audio-bitrate N             AAC-LC CBR bitrate in bps (default: 160000, 16000..=320000)
+  --width N --height N          Force target dimensions (default: native portal size)
+  --dual-output PATH            Second MKV (9:16) recorded in parallel
+  --dual-width N --dual-height N
+                                 Portrait canvas size (default: 1080x1920)
+  --dual-bitrate N              Portrait video CBR kbps (default: 6000)
+  --device PATH                 VA-API DRM render node (default: auto-detect)
+  --fallback-device PATH        Pre-open a second VA-API device for compatible H.264 recovery
+  --simulcast                   Publish the same H.264/AAC-LC to Twitch and YouTube over RTMPS
+  --require-simulcast-delivery   Finalize MKV, then require audio and video on one connection per destination
+  --queue-capacity N            liucast-stream queue capacity (default: 2048)
+--graph PATH                  Load a .lcg graph preset (must keep output nodes 4 and 6)
+--widgets PATH                Reload a widget profile for the overlay wired to output 4
+--widget-events PATH          Read a rolling, atomically replaced events document
+--lut PATH                    Apply a .cube LUT (1D or 3D, validated at parse)
+--lut-intensity N             LUT strength 0..=100 (%)
+--lut-space-in log|rec709     LUT input space (default rec709)
+--lut-space-out log|rec709    LUT output space (default rec709)
+--lut-order antes|despues     LUT before (default) or after TRAMA/RUIDO
+--lut-tetra si|no             Tetrahedral (default) or trilinear LUT interp.
+--chroma-key green|blue|#RRGGBB
+                                 Enable chroma key with the given key color
+--key-similarity N            Key tolerance 0..=100 (default 40)
+--key-smoothness N            Edge feather 0..=100 (default 20)
+--key-spill N                 Spill suppression 0..=100 (default 80)
+--key-luma-preserve N         Spill luma preservation 0..=100 (default 50)
+--key-clip-black N            Matte clip low 0..=255 (default 0)
+--key-clip-white N            Matte clip high 0..=255 (default 255)
+--key-mask-view si|no         Show the matte instead of the keyed frame
+--luma-key si|no              Add the luma key stage to the chroma key
+--luma-threshold N            Luma key threshold 0..=100 (default 30)
+--transfer sdr|pq|hlg         Output transfer metadata (default sdr)
+--colorspace bt709|bt2020     Output color matrix (default bt709)
+--range limitado|completo     Output color range (default limitado)
+--dither si|no                Bayer dither in the RGB->NV12 conversion
+--noise si|no                 Subtle noise in the RGB->NV12 conversion
+--bayer 4x4|8x8               Bayer pattern size (default 4x4)
+
+Preflight options:
+--platform P                  twitch|youtube|tiktok|rtmp|rtmps
+--ingest URL                  rtmps:// ingest URL (required for TLS 1.3 check)
+--width N --height N --fps N  Output video parameters
+--bitrate N --audio-bitrate N Video/audio bitrates
+--keyframe-interval N         IDR interval in frames (max 10 s)
+--credential-id ID            Output credential id (metadata only)
+--keyring-service NAME        Keyring service (default: org.liucast.LiuCast)
+--timeout-ms N                TLS/network timeout (default: 5000)
+--allow-synthetic             Test-only override; production blocks RAW/synthetic
+
+VA-API smoke options:
+--output PATH                 Output MKV (default: temporary)
+--frames N                    Real frames to encode, 60..=120 (default: 60)
+--width N --height N          Video dimensions (default: 1280x720)
+--fps 30|60                   Frame rate (default: 30)
+--bitrate N                   CBR bitrate in kbps (default: 2500)
+--keyframe-interval N         IDR interval in frames (default: 30)
+--device PATH                 DRM render node (default: auto-detect)
+--codec h264|hevc|av1         Codec to encode (default: h264)
+
+Without a live native encoder, compressed codecs fail explicitly; they are
+never replaced by a fake stream. RAW/PCM plus the internal AAC-LC audio encoder
+are the live reference paths.
+
+liucast 0.2.0
+ok
+test tests::platform_save_key_rejects_missing_or_empty_keys_without_touching_keyring ... ok
+test tests::prepare_ui_outputs_needs_keyring_keys_and_honours_output_format ... ok
+test tests::preview_filter_edit_keeps_capture_but_rejects_source_changes ... ok
+test tests::record_requires_synthetic_and_runs_raw_reference_path ... record: ok (video=raw audio=pcm encoder=software container=Mkv bytes=17272 duration=30.538136ms)
+record: ok (video=raw audio=aac-lc encoder=software container=Mkv bytes=33476 duration=312.763383ms)
+ok
+test tests::replay_command_exports_a_keyframe_aligned_clip ... replay: ok (16 packets, 16 blocks, 2442 bytes, 400..1100 ms)
+ok
+test tests::self_test_uses_a_caller_selected_path ... self-test: ok (2 tracks, 8 blocks, 20844 bytes, 120.485603ms)
+mkv: /tmp/liucast-self-test-318882-1798850019118895934.mkv
+ok
+test tests::stream_key_resolution_prefers_stdin_and_never_echoes_the_key ... ok
+test tests::ui_events_cover_tabs_layers_config_and_mute_without_network ... ok
+test tests::ui_events_toggle_chrome_canvas_and_widgets ... ok
+test tests::ui_graph_multi_selection_palette_and_inspector_events_apply_offline ... ok
+test tests::ui_graph_view_events_apply_preset_and_validate_without_network ... ok
+test tests::ui_headless_is_safe_and_mock_is_explicit ... ok
+test tests::ui_layout_round_trips_through_the_config_file ... ok
+test tests::ui_mixer_events_publish_live_microphone_and_master_controls ... ok
+test tests::vaapi_smoke_parser_enforces_real_encode_range_and_defaults ... ok
+test tests::video_smoke_composes_deterministic_dual_canvases ... video-smoke: backend=avx2 landscape=1920x1080 nv12=3110400 checksum=4b4365b5be8e9de2 portrait=1080x1920 nv12=3110400 checksum=ec810a7a394b217a
+video-smoke: deterministic=yes color=bt709-limited dither=off noise=off
+ok
+test tests::widget_commands_save_snap_and_mock_layouts ... widget layout: /tmp/liucast-self-test-318882-1798850022793522516.mkv
+snap: widget 1 canvas 1 -> x=0.0 y=6.0 w=537.6 h=594.0
+widget mock: 5 events, 3 widgets, no network
+  #1 Mock Chat: Chat(ChatMessage { author: "viewer", text: "Hola LiuCast", color: Some("#80c0ff"), badges: ["subscriber"] })
+  #2 Mock Alert: Alert(AlertEvent { kind: "follow", username: "new_viewer", message: "te ha seguido" })
+  #3 Mock Donation: Donation(DonationEvent { username: "supporter", amount_cents: 500, currency: "EUR", message: "para el directo" })
+  #4 Mock Metrics: Metrics(MetricsEvent { bitrate_bps: 6000000, dropped_frames: 0, viewers: Some(42) })
+  #5 Mock StreamState: StreamState(StreamStateEvent { live: true, platform: "mock", viewers: Some(42) })
+ok
+test widget_runtime::live::tests::bounded_shader_and_mask_change_only_the_receiving_branch ... ok
+test widget_runtime::live::tests::graph_compiles_widget_stack_mask_and_fanout ... ok
+test widget_runtime::live::tests::overlay_worker_keeps_last_good_profile_on_corruption_and_never_waits_for_slot ... ok
+test widget_shader::tests::fragment_subset_compiles_only_exact_safe_expressions ... ok
+test widget_shader::tests::liucast_program_preserves_opacity_and_instruction_boundaries ... ok
+
+test result: ok. 109 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 8.15s
+
+     Running tests/reconnect_mkv.rs (target/debug/build/liucast-app/3d8b986eec356ced/out/reconnect_mkv-3d8b986eec356ced)
+
+running 1 test
+test destination_drop_reconnects_with_backoff_while_other_outputs_and_mkv_stay_active ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+

@@ -1,0 +1,20 @@
+[package]
+name = "liucast-qa-modulos"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+liucast-audio = { path = "../crates/audio" }
+liucast-core = { path = "../crates/core" }
+liucast-encoding = { path = "../crates/encoding" }
+liucast-graph = { path = "../crates/graph" }
+liucast-stream = { path = "../crates/stream" }
+liucast-video = { path = "../crates/video" }
+liucast-codec = { path = "../crates/codec" }
+
+[[bin]]
+name = "qa-probe"
+path = "src/bin/qa_probe.rs"
